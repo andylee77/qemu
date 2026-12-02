@@ -681,19 +681,105 @@ static uint8_t *rtl_efuse_put(uint8_t *p, uint16_t offset,
     return p + len;
 }
 
+/* The 8188F's USB ids and MAC in the logical map */
+#define EEPROM_USB_IDS_8188F    0x00d0
+#define EEPROM_MAC_ADDR_8188F   0x00d7
+
 /*
- * The 8192F's and 8733B's drivers will not run on a blank efuse, so they
- * get a map. The 8733B's: TX power from the thermal meter (tpt_mode 0),
- * one antenna on path A, RFE 0, then the USB IDs and the MAC.
+ * Pack a logical efuse map into the physical efuse. Each 8-byte section
+ * that holds a programmed word (one not left at 0xffff) becomes a packet:
+ * a header naming the section and, in its low nibble, which of the four
+ * words are absent, then the words present. This is the layout the Realtek
+ * HAL reads back into the logical map, the same one rtl_efuse_put writes.
+ * A map whose packets do not fit the physical efuse is refused, not cut.
  */
-static void rtl_efuse_program(RtlCore *c)
+static bool rtl_efuse_pack(uint8_t *phys, size_t phys_size,
+                           const uint8_t *map, size_t map_len, Error **errp)
+{
+    uint8_t *p = phys;
+    uint8_t *end = phys + phys_size;
+
+    for (unsigned sec = 0; sec * 8 < map_len; sec++) {
+        const uint8_t *s = map + sec * 8;
+        uint8_t words = 0;
+        unsigned n;
+
+        for (unsigned w = 0; w < 4; w++) {
+            if (s[w * 2] != 0xff || s[w * 2 + 1] != 0xff) {
+                words |= 1 << w;
+            }
+        }
+        if (!words) {
+            continue;
+        }
+        n = (sec < 16 ? 1 : 2) + 2 * ctpop8(words);
+        if (p + n > end) {
+            error_setg(errp, "efuse map: section %u does not fit the "
+                       "%zu bytes of physical efuse", sec, phys_size);
+            return false;
+        }
+        if (sec < 16) {
+            *p++ = sec << 4 | (0x0f & ~words);
+        } else {
+            *p++ = (sec & 0x07) << 5 | 0x0f;
+            *p++ = (sec & 0x78) << 1 | (0x0f & ~words);
+        }
+        for (unsigned w = 0; w < 4; w++) {
+            if (words & (1 << w)) {
+                *p++ = s[w * 2];
+                *p++ = s[w * 2 + 1];
+            }
+        }
+    }
+    return true;
+}
+
+/*
+ * "efuse-file": a logical map as a driver reads it out, 1 to 512 bytes,
+ * 0xff for a byte left unprogrammed; a shorter one is padded with 0xff
+ */
+static bool rtl_efuse_load(const char *path, uint8_t *map, Error **errp)
+{
+    g_autofree char *buf = NULL;
+    g_autoptr(GError) gerr = NULL;
+    gsize len;
+
+    if (!g_file_get_contents(path, &buf, &len, &gerr)) {
+        error_setg(errp, "efuse-file: %s", gerr->message);
+        return false;
+    }
+    if (!len || len > RTL_EFUSE_SIZE) {
+        error_setg(errp, "efuse-file: %s holds %zu bytes, not 1 to %d",
+                   path, (size_t)len, RTL_EFUSE_SIZE);
+        return false;
+    }
+    memset(map, 0xff, RTL_EFUSE_SIZE);
+    memcpy(map, buf, len);
+    return true;
+}
+
+/*
+ * The 8188F, 8192F and 8733B drivers will not run on a blank efuse, so
+ * they get a map: the id, then what each part needs. The 8733B's: TX
+ * power from the thermal meter (tpt_mode 0), one antenna on path A, RFE 0,
+ * then the USB IDs and the MAC. The 8188F's: the USB IDs and the MAC. With
+ * "efuse-file" the dump replaces all of it, its id and MAC as they are.
+ */
+static bool rtl_efuse_program(RtlCore *c, Error **errp)
 {
     static const uint8_t id[2] = { 0x29, 0x81 };
     static const uint8_t rfe[2] = { RFE_TYPE_8192F, 0xff };
     static const uint8_t board_8733b[4] = { 0x00, 0x11, 0x00, 0xff };
     static const uint8_t usb_8733b[4] = { 0xda, 0x0b, 0x2b, 0xf7 };
+    static const uint8_t usb_8188f[4] = { 0xda, 0x0b, 0x79, 0xf1 };
     uint8_t *p = c->efuse;
+    uint8_t map[RTL_EFUSE_SIZE];
 
+    if (c->efuse_file) {
+        return rtl_efuse_load(c->efuse_file, map, errp) &&
+               rtl_efuse_pack(c->efuse, sizeof(c->efuse), map, sizeof(map),
+                              errp);
+    }
     switch (c->family) {
     case RTL_FAMILY_8192F:
         p = rtl_efuse_put(p, EEPROM_ID, id, sizeof(id));
@@ -708,9 +794,17 @@ static void rtl_efuse_program(RtlCore *c)
                           sizeof(usb_8733b));
         rtl_efuse_put(p, EEPROM_MAC_ADDR_8733BU, c->conf.macaddr.a, 6);
         break;
+    case RTL_FAMILY_8188F:
+        memset(map, 0xff, sizeof(map));
+        memcpy(map, id, sizeof(id));
+        memcpy(map + EEPROM_USB_IDS_8188F, usb_8188f, sizeof(usb_8188f));
+        memcpy(map + EEPROM_MAC_ADDR_8188F, c->conf.macaddr.a, 6);
+        return rtl_efuse_pack(c->efuse, sizeof(c->efuse), map, sizeof(map),
+                              errp);
     default:
         break;
     }
+    return true;
 }
 
 /* What the firmware does as it comes up */
@@ -1031,7 +1125,9 @@ bool rtl_core_realize(RtlCore *c, Error **errp)
     DeviceState *dev = c->dev;
 
     qemu_macaddr_default_if_unset(&c->conf.macaddr);
-    rtl_efuse_program(c);
+    if (!rtl_efuse_program(c, errp)) {
+        return false;
+    }
     c->nic = qemu_new_nic(&rtl_net_info, &c->conf,
                           object_get_typename(OBJECT(dev)), dev->id,
                           &dev->mem_reentrancy_guard, c);

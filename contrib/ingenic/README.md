@@ -1417,6 +1417,36 @@ and makes up one of its own. `rtl8733bu` is the family's Wi-Fi-only
 part at 0BDA:F72B, as the RTL8731BU in thingino's cameras enumerates:
 dual-band, no Bluetooth.
 
+The Realtek parts come up with a plain module's efuse: the id, what the
+driver needs of the part, the USB ids and `mac=`. The 8188F family
+(`rtl8188fu` and the SDIO `rtl8189fs`) carries only the id, the USB ids
+and the MAC. A camera whose firmware reads more of its efuse than that
+takes it from its own dump: `efuse-file=<path>` on any Realtek device is
+a logical map as a driver reads it out, 1 to 512 bytes with 0xff for a
+byte left unprogrammed (a shorter file is padded, a longer one or one
+whose packets do not fit the physical efuse is refused). It replaces the
+built-in map, so its id and MAC are the ones the guest reads and `mac=`
+is not overlaid.
+
+The dump comes from the camera: `iwpriv wlan0 efuse_get rmap,0,512` prints
+the logical map as hexadecimal bytes after a colon, the way a camera's own
+scripts read it; strip the `0x` and the spaces and turn the digits into
+bytes (`xxd -r -p`). A TP-Link Tapo camera such as the C210 (an
+RTL8188FTV) needs it: its `is_cal` script wants a `TP` magic at logical
+0x100 and compares the 20-byte device id at 0xea with the one in its own
+factory-info sector, writing the efuse's over it when they differ. The
+firmware also reads the chip's USB `idVendor`/`idProduct` from
+`/sys/bus/usb/devices/1-1/`, so the part has to be the first device on the
+OTG root port: give it `port=1` as above, or a hub answers there in its
+place and the firmware takes it for an unknown chip. The camera rejoins
+the network it was paired to, so its `ssid` and `psk` are that network's,
+not a fresh one's:
+
+```bash
+qemu-system-mipsel -M ingenic-t23 ... \
+    -device rtl8188fu,bus=usb-bus.0,port=1,efuse-file=c210-efuse.bin,ssid=...,psk=...
+```
+
 The Broadcom parts are FullMAC: the model plays their firmware, joining
 the access point itself and leaving the 4-way handshake to the camera's
 supplicant. They ask for service on the SDIO card interrupt, or, once

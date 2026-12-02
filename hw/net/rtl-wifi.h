@@ -36,6 +36,7 @@ struct RtlCore {
     RtlFamily family;
 
     NICConf conf;
+    char *efuse_file;               /* efuse-file: a logical map to use */
     NICState *nic;
     WifiAP ap;
     /* a station for the chip's own access point, given a backend */
@@ -68,6 +69,7 @@ struct RtlCore {
     DEFINE_NIC_PROPERTIES(_state, _core.conf),                              \
     DEFINE_PROP_STRING("ssid", _state, _core.ap.ssid),                      \
     DEFINE_PROP_STRING("psk", _state, _core.ap.psk),                        \
+    DEFINE_PROP_STRING("efuse-file", _state, _core.efuse_file),              \
     DEFINE_PROP_UINT8("channel", _state, _core.ap.channel, 6),              \
     DEFINE_PROP_MACADDR("bssid", _state, _core.ap.bssid),                   \
     DEFINE_PROP_NETDEV("client-netdev", _state, _core.client_conf.peers),   \
