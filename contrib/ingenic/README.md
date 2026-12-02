@@ -1131,6 +1131,19 @@ and makes up one of its own. `rtl8733bu` is the family's Wi-Fi-only
 part at 0BDA:F72B, as the RTL8731BU in thingino's cameras enumerates:
 dual-band, no Bluetooth.
 
+`rtl8188fu` is the RTL8188FTV of a TP-Link Tapo camera, the C210 among
+them. Its efuse carries a calibrated part's factory block: a `TP` magic
+the vendor firmware's `is_cal` check reads at logical 0x100, the device
+id and `US` region that match the camera's factory-info sector, and a
+single-model flag, so the check logs `wireless is cal` and the firmware
+brings `wlan0` up instead of looping on it. The per-unit MAC comes from
+`mac` (QEMU's 52:54:00 default otherwise). The firmware reads the chip's
+USB `idVendor`/`idProduct` from `/sys/bus/usb/devices/1-1/`, so the part
+has to be the first device on the OTG root port: give it `port=1` as
+above, or a hub answers there in its place and the firmware takes it for
+an unknown chip. The camera rejoins the network it was paired to, so its
+`ssid` and `psk` are that network's, not a fresh one's.
+
 The Broadcom parts are FullMAC: the model plays their firmware, joining
 the access point itself and leaving the 4-way handshake to the camera's
 supplicant. They signal on a GPIO of their own and are powered from

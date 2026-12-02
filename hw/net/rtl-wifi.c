@@ -681,10 +681,99 @@ static uint8_t *rtl_efuse_put(uint8_t *p, uint16_t offset,
     return p + len;
 }
 
+/* The 8188F MAC and the TP-Link factory block the camera's is_cal reads */
+#define EEPROM_MAC_ADDR_8188FU  0x00d7
+
 /*
- * The 8192F's and 8733B's drivers will not run on a blank efuse, so they
- * get a map. The 8733B's: TX power from the thermal meter (tpt_mode 0),
- * one antenna on path A, RFE 0, then the USB IDs and the MAC.
+ * A calibrated TP-Link C210 (RTL8188FTV), as its factory leaves the efuse
+ * logical map. Besides the Realtek id and the TX-power and thermal/xtal
+ * words the 8188F driver reads, it carries the TP-Link factory block the
+ * camera's rtl8188fu_is_cal check wants: a "TP" magic at 0x100 marking a
+ * calibrated part, the device id and region (US) that match the factory
+ * info sector, and a single-model flag at 0xdd whose first byte is not
+ * 0x3d, so the plain identity path runs. The per-unit MAC is overlaid from
+ * the NIC's own address. Everything here is a logical offset; the words go
+ * out as physical efuse packets below.
+ */
+static const struct {
+    uint16_t off;
+    uint8_t len;
+    uint8_t data[28];
+} rtl_c210_efuse[] = {
+    { 0x0000, 28, { 0x29, 0x81, 0x00, 0xfc, 0x0b, 0x00, 0x00, 0x00,
+                    0x00, 0x0c, 0x04, 0x4c, 0x10, 0x07, 0x00, 0x00,
+                    0x23, 0x22, 0x22, 0x22, 0x23, 0x23, 0x29, 0x29,
+                    0x28, 0x28, 0x27, 0x00 } },
+    { 0x00b8, 2,  { 0x20, 0x1a } },
+    { 0x00bb, 4,  { 0x00, 0x00, 0x00, 0x00 } },
+    { 0x00c1, 4,  { 0x11, 0x00, 0x10, 0x00 } },
+    { 0x00c8, 2,  { 0x00, 0x00 } },
+    /* USB vendor 0x0bda, product 0xf179, then the board option */
+    { 0x00d0, 7,  { 0xda, 0x0b, 0x79, 0xf1, 0x42, 0x66, 0x40 } },
+    /* single-model flag (not 0x3d) and its model words */
+    { 0x00dd, 12, { 0x04, 0x03, 0x46, 0x46, 0x04, 0x03, 0x46, 0x46,
+                    0x04, 0x03, 0x46, 0x46 } },
+    /* the 20-byte device id that matches the factory info sector */
+    { 0x00ea, 20, { 0x80, 0x21, 0x1a, 0x62, 0xe5, 0x18, 0xa7, 0x43,
+                    0x2e, 0xf1, 0x0a, 0x91, 0x4d, 0xb3, 0xe8, 0xb4,
+                    0x26, 0x12, 0x9f, 0x81 } },
+    /* region "US", then the "TP" calibrated-part magic */
+    { 0x00fe, 2,  { 0x55, 0x53 } },
+    { 0x0100, 2,  { 0x54, 0x50 } },
+    { 0x0130, 2,  { 0xc1, 0xb6 } },
+    { 0x013a, 2,  { 0x00, 0x11 } },
+};
+
+/*
+ * Pack a logical efuse map into the physical efuse. Each 8-byte section
+ * that holds a programmed word (one not left at 0xffff) becomes a packet:
+ * a header naming the section and, in its low nibble, which of the four
+ * words are absent, then the words present. This is the layout the Realtek
+ * HAL reads back into the logical map, the same one rtl_efuse_put writes.
+ */
+static void rtl_efuse_pack(uint8_t *phys, size_t phys_size,
+                           const uint8_t *map, size_t map_len)
+{
+    uint8_t *p = phys;
+    uint8_t *end = phys + phys_size;
+
+    for (unsigned sec = 0; sec * 8 < map_len; sec++) {
+        const uint8_t *s = map + sec * 8;
+        uint8_t words = 0;
+
+        for (unsigned w = 0; w < 4; w++) {
+            if (s[w * 2] != 0xff || s[w * 2 + 1] != 0xff) {
+                words |= 1 << w;
+            }
+        }
+        if (!words) {
+            continue;
+        }
+        if (sec < 16) {
+            if (p >= end) {
+                return;
+            }
+            *p++ = sec << 4 | (0x0f & ~words);
+        } else {
+            if (p + 2 > end) {
+                return;
+            }
+            *p++ = (sec & 0x07) << 5 | 0x0f;
+            *p++ = (sec & 0x78) << 1 | (0x0f & ~words);
+        }
+        for (unsigned w = 0; w < 4; w++) {
+            if ((words & (1 << w)) && p + 2 <= end) {
+                *p++ = s[w * 2];
+                *p++ = s[w * 2 + 1];
+            }
+        }
+    }
+}
+
+/*
+ * The 8192F's, 8733B's and 8188F's drivers will not run on a blank efuse,
+ * so they get a map. The 8733B's: TX power from the thermal meter
+ * (tpt_mode 0), one antenna on path A, RFE 0, then the USB IDs and the MAC.
  */
 static void rtl_efuse_program(RtlCore *c)
 {
@@ -693,6 +782,7 @@ static void rtl_efuse_program(RtlCore *c)
     static const uint8_t board_8733b[4] = { 0x00, 0x11, 0x00, 0xff };
     static const uint8_t usb_8733b[4] = { 0xda, 0x0b, 0x2b, 0xf7 };
     uint8_t *p = c->efuse;
+    uint8_t map[RTL_EFUSE_SIZE];
 
     switch (c->family) {
     case RTL_FAMILY_8192F:
@@ -707,6 +797,15 @@ static void rtl_efuse_program(RtlCore *c)
         p = rtl_efuse_put(p, EEPROM_USB_IDS_8733BU, usb_8733b,
                           sizeof(usb_8733b));
         rtl_efuse_put(p, EEPROM_MAC_ADDR_8733BU, c->conf.macaddr.a, 6);
+        break;
+    case RTL_FAMILY_8188F:
+        memset(map, 0xff, sizeof(map));
+        for (size_t i = 0; i < ARRAY_SIZE(rtl_c210_efuse); i++) {
+            memcpy(map + rtl_c210_efuse[i].off, rtl_c210_efuse[i].data,
+                   rtl_c210_efuse[i].len);
+        }
+        memcpy(map + EEPROM_MAC_ADDR_8188FU, c->conf.macaddr.a, 6);
+        rtl_efuse_pack(c->efuse, sizeof(c->efuse), map, sizeof(map));
         break;
     default:
         break;
