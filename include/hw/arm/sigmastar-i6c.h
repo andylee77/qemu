@@ -21,8 +21,11 @@
 #include "hw/misc/sstar-aesdma.h"
 #include "hw/misc/sstar-cmdq.h"
 #include "hw/misc/sstar-fsp.h"
+#include "hw/misc/sstar-isp.h"
 #include "hw/misc/sstar-miu-mmu.h"
 #include "hw/misc/sstar-riu.h"
+#include "hw/misc/sstar-scl.h"
+#include "hw/misc/sstar-vif.h"
 #include "hw/net/sstar-emac.h"
 #include "hw/rtc/sstar-rtcpwc.h"
 #include "hw/sd/sstar-fcie.h"
@@ -98,6 +101,9 @@ struct SigmaStarI6CMachineState {
     SStarMiuMmuState miu_mmu;
     MemoryRegion miu_cpu;
     SStarCmdqState cmdq;
+    SStarVifState vif;
+    SStarIspState isp;
+    SStarSclState scl;
     OrIRQState miic_irq;
     MemoryRegion imi;
     MemoryRegion *dram_alias;

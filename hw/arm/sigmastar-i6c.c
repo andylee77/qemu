@@ -25,7 +25,9 @@
  *               (EHCI) at bank 0x1424 and its PHY at 0x1421, the
  *               I2C masters (MIIC) at banks 0x1114 to 0x1116, the
  *               command queues (CMDQ) at 0x1120, 0x1123-0x1129 and
- *               0x1360-0x1363, the MIU MMU at 0x1659
+ *               0x1360-0x1363, the MIU MMU at 0x1659, the video
+ *               input: VIF 0x1308-0x130A, ISP 0x1302-0x1304, SCL
+ *               0x1210-0x1211
  *   0x1F343C00  the EMAC's 32-bit register view
  *   0x20000000  DRAM (MIU0), the part's in-package size, repeated up to
  *   0x50000000  the rest of the decode, through the MIU MMU's table
@@ -463,6 +465,61 @@ static void i6c_cmdq_init(SigmaStarI6CMachineState *s)
     }
 }
 
+/*
+ * The video input path, VIF -> ISP -> SCL in real time, one frame clock
+ * (the VIF's, at the image sensor's rate): VIF banks 0x1308-0x130A on
+ * main intc IRQ 57, ISP banks 0x1302-0x1304 on IRQ 25, SCL banks 0x1210
+ * and 0x1211 on IRQs 20, 58, 59 and 61 (instances 0-3). The ISP's and
+ * the SCL's frame events reach the CMDQ trigger bus.
+ */
+#define I6C_VIF_BANK        0x1308
+#define I6C_VIF_LINE        57
+#define I6C_ISP_BANK        0x1302
+#define I6C_ISP_LINE        25
+#define I6C_SCL_BANK        0x1210
+
+static const int i6c_scl_lines[SSTAR_SCL_INSTANCES] = { 20, 58, 59, 61 };
+
+static void i6c_video_init(SigmaStarI6CMachineState *s)
+{
+    DeviceState *vif, *isp, *scl, *cmdq = DEVICE(&s->cmdq);
+
+    object_initialize_child(OBJECT(s), "vif", &s->vif, TYPE_SSTAR_VIF);
+    object_initialize_child(OBJECT(s), "isp", &s->isp, TYPE_SSTAR_ISP);
+    object_initialize_child(OBJECT(s), "scl", &s->scl, TYPE_SSTAR_SCL);
+    vif = DEVICE(&s->vif);
+    isp = DEVICE(&s->isp);
+    scl = DEVICE(&s->scl);
+    sysbus_realize(SYS_BUS_DEVICE(vif), &error_fatal);
+    sysbus_realize(SYS_BUS_DEVICE(isp), &error_fatal);
+    sysbus_realize(SYS_BUS_DEVICE(scl), &error_fatal);
+    i6c_riu_map(SYS_BUS_DEVICE(vif), I6C_VIF_BANK, 0);
+    i6c_riu_map(SYS_BUS_DEVICE(isp), I6C_ISP_BANK, 0);
+    i6c_riu_map(SYS_BUS_DEVICE(scl), I6C_SCL_BANK, 0);
+    sysbus_connect_irq(SYS_BUS_DEVICE(vif), 0,
+                       i6c_intc_line(s, false, I6C_VIF_LINE));
+    sysbus_connect_irq(SYS_BUS_DEVICE(isp), 0,
+                       i6c_intc_line(s, false, I6C_ISP_LINE));
+    for (int i = 0; i < SSTAR_SCL_INSTANCES; i++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(scl), i,
+                           i6c_intc_line(s, false, i6c_scl_lines[i]));
+        qdev_connect_gpio_out_named(scl, "trig", i,
+                                    qdev_get_gpio_in_named(cmdq, "event",
+                                        SSTAR_CMDQ_EV_SC_TRIG0 + i));
+    }
+    for (int i = 0; i < 2; i++) {
+        qdev_connect_gpio_out_named(vif, "frame", i,
+                                    qdev_get_gpio_in_named(isp, "frame", i));
+        qdev_connect_gpio_out_named(isp, "out", i,
+                                    qdev_get_gpio_in_named(scl, "frame", i));
+    }
+    for (int i = 0; i < SSTAR_ISP_NUM_CMDQ_EV; i++) {
+        qdev_connect_gpio_out_named(isp, "cmdq", i,
+                                    qdev_get_gpio_in_named(cmdq, "event",
+                                        SSTAR_CMDQ_EV_ISP_DONE + i));
+    }
+}
+
 /* The UARTs' MPLL clock, 172.8 MHz */
 #define I6C_UART_CLK_HZ     172800000
 
@@ -794,6 +851,7 @@ static void i6c_init(MachineState *machine)
     i6c_miic_init(s);
     i6c_miu_mmu_init(s, machine);
     i6c_cmdq_init(s);
+    i6c_video_init(s);
     /*
      * Below the flash window the bus answers: the vendor U-Boot reads
      * address 0 (a NULL string) and goes on. What is there, the boot
