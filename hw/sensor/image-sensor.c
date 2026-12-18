@@ -1074,6 +1074,29 @@ static const ImageSensorExposure image_sensor_sc431hai_exposure = {
 };
 
 /*
+ * IMX335 (the SigmaStar Infinity6C driver): the gain code at 0x30e9 bits
+ * 2:0 and 0x30e8 in 0.3 dB steps; a shutter, the lines being VMAX at
+ * 0x3031:0x3030 less SHR0 at 0x305a:0x3059:0x3058, held by REGHOLD 0x3001
+ * as the IMX307's. VMAX's bits 19:16 at 0x3032 are 0 in the driver's
+ * modes. ref is 45% of the 4950 lines of the 25 fps mode
+ */
+static uint32_t image_sensor_imx335_gain(ImageSensorState *s)
+{
+    uint32_t code = (s->regs[0x30e9] & 7) << 8 | s->regs[0x30e8];
+
+    return lround(1024 * pow(10, code * 0.3 / 20));
+}
+
+static const ImageSensorExposure image_sensor_imx335_exposure = {
+    .hold = IMAGE_SENSOR_HOLD_GROUP, .hold_reg = 0x3001, .hold_open = 0x01,
+    .hold_close = 0x00,
+    .it = { { 0x3058, 0xff, 0 }, { 0x3059, 0xff, 8 }, { 0x305a, 0x0f, 16 } },
+    .gain = image_sensor_imx335_gain,
+    .ref = 2200,                /* not confirmed on silicon */
+    .vts = { 0x3031, 0x3030 },
+};
+
+/*
  * A two-exposure (DOL) WDR mode: on while @mode reads @on, which a write
  * of @reset_val to @reset (the part's soft reset) clears; each exposure's
  * integration time in lines, (high & 0x3f) << 8 | low
@@ -1564,6 +1587,21 @@ static const ImageSensorModel image_sensor_models[] = {
       .lines = 1800, .lines_fps = 25,
       .line_time = &image_sensor_sc431hai_line,
       .bayer = IMAGE_SENSOR_BGGR },
+    /*
+     * The SigmaStar Infinity6C boards' sensors, as their SigmaStar drivers
+     * run them. The first mode of each is the driver's 30 fps one, or its
+     * 25 fps one where it has none.
+     */
+    /*
+     * The driver reads no ID: its table (0x3003, 0x3033 = 0x00) is never
+     * compared. Standby at 0x3000; RGGB
+     */
+    { "imx335",  0x1a, 2, 0,     { { 0x3003, 0x00 }, { 0x3033, 0x00 } },
+      0x3000, 0x01, true,
+      .exposure = &image_sensor_imx335_exposure,
+      .lines = 4950, .lines_fps = 25,
+      .line_time = &image_sensor_imx335_line,
+      .bayer = IMAGE_SENSOR_RGGB },
 };
 
 /*

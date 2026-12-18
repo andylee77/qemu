@@ -571,3 +571,21 @@ static const ImageSensorLineTime image_sensor_ov2710_line = {
     .modes = image_sensor_ov2710_line_modes,
     .n = ARRAY_SIZE(image_sensor_ov2710_line_modes),
 };
+
+/*
+ * IMX335 (the SigmaStar Infinity6C driver): its 2-lane 25 fps table, told
+ * by INCKSEL1 to INCKSEL4 (0x314c, 0x315a, 0x3168, 0x316a) for a 27 MHz
+ * clock and LANEMODE 0x3a01 = 0x01, runs HMAX 600 (0x3035:0x3034) at the
+ * driver's line time of 8.08 us: 4950 lines x 25 fps. Its frame length is
+ * VMAX 0x3031:0x3030
+ */
+static const ImageSensorLineMode image_sensor_imx335_line_modes[] = {
+    { IMAGE_SENSOR_PART_NONE, 600, 123750, { 0xb0, 0x02, 0x8f, 0x7e, 0x01 } },
+};
+
+static const ImageSensorLineTime image_sensor_imx335_line = {
+    .hts = { 0x3035, 0x3034 }, .vts = { 0x3031, 0x3030 },
+    .sig = { 0x314c, 0x315a, 0x3168, 0x316a, 0x3a01 }, .nsig = 5,
+    .modes = image_sensor_imx335_line_modes,
+    .n = ARRAY_SIZE(image_sensor_imx335_line_modes),
+};
