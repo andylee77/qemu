@@ -766,6 +766,7 @@ config SIGMASTAR_I6C
     depends on TCG && ARM
     select ARM_GICV3
     select SERIAL_MM
+    select SSTAR_AESDMA
     select SSTAR_BDMA
     select SSTAR_EMAC
     select SSTAR_FCIE

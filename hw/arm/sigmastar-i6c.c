@@ -20,7 +20,8 @@
  *               apart: UART0 (the console) at 0x1F221000, UART1 at
  *               0x1F221200 and the FUART at 0x1F220400
  *               the SD host (FCIE IP 1) at bank 0x1410, the EMAC
- *               at banks 0x1510 and 0x1518, the RTC at PM bank 0x0034
+ *               at banks 0x1510 and 0x1518, the RTC at PM bank 0x0034,
+ *               the crypto engine at bank 0x1122
  *   0x1F343C00  the EMAC's 32-bit register view
  *   0x20000000  DRAM (MIU0), the part's in-package size, repeated up to
  *   0x50000000  the MIU MMU's window and the rest of the decode: reads 0
@@ -314,6 +315,23 @@ static void i6c_rtcpwc_init(SigmaStarI6CMachineState *s)
     sysbus_realize(sbd, &error_fatal);
     i6c_riu_map(sbd, I6C_RTCPWC_BANK, 0);
     sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, I6C_RTCPWC_LINE));
+}
+
+/* The crypto engine (AESDMA): bank 0x1122, main intc IRQ 23 */
+#define I6C_AESDMA_BANK     0x1122
+#define I6C_AESDMA_LINE     23
+
+static void i6c_aesdma_init(SigmaStarI6CMachineState *s)
+{
+    SysBusDevice *sbd;
+
+    object_initialize_child(OBJECT(s), "aesdma", &s->aesdma,
+                            TYPE_SSTAR_AESDMA);
+    sbd = SYS_BUS_DEVICE(&s->aesdma);
+    qdev_prop_set_uint64(DEVICE(sbd), "dram-base", I6C_DRAM_BASE);
+    sysbus_realize(sbd, &error_fatal);
+    i6c_riu_map(sbd, I6C_AESDMA_BANK, 0);
+    sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, I6C_AESDMA_LINE));
 }
 
 /* The UARTs' MPLL clock, 172.8 MHz */
@@ -647,6 +665,7 @@ static void i6c_init(MachineState *machine)
     i6c_emac_init(s);
     i6c_fcie_init(s);
     i6c_rtcpwc_init(s);
+    i6c_aesdma_init(s);
     /*
      * Below the flash window the bus answers: the vendor U-Boot reads
      * address 0 (a NULL string) and goes on. What is there, the boot

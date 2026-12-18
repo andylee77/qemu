@@ -16,6 +16,7 @@
 #include "hw/dma/sstar-bdma.h"
 #include "hw/intc/arm_gicv3.h"
 #include "hw/intc/sstar-intc.h"
+#include "hw/misc/sstar-aesdma.h"
 #include "hw/misc/sstar-fsp.h"
 #include "hw/misc/sstar-riu.h"
 #include "hw/net/sstar-emac.h"
@@ -85,6 +86,7 @@ struct SigmaStarI6CMachineState {
     SStarEmacState emac;
     SStarFcieState fcie;
     SStarRtcpwcState rtcpwc;
+    SStarAesdmaState aesdma;
     MemoryRegion imi;
     MemoryRegion *dram_alias;
     MemoryRegion uart_usr[I6C_NUM_UARTS];
