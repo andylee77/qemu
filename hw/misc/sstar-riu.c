@@ -41,6 +41,9 @@
  *   EMAC0 (0x1510) 0x04       the MAC's SR, low half: bit 2 (IDLE)
  *                             always reads 1, so a PHY management frame
  *                             ends at once; no PHY answers
+ *   FCIE (0x1410, 0x1413) 0x3F  the SD hosts' soft reset: bits 3:1
+ *                             (MIU, MIE, MCU in reset) read 1 while bit 0
+ *                             (active low) is 0, and 0 once it is 1
  *   MIU_DIG (0x1012) 0x70     DRAM self-test (BIST): a write of bit 0
  *                             (start) ends it at once, bit 15 (done) set
  *                             and bits 14:13 (fail) clear
@@ -68,6 +71,8 @@
 #define BANK_L3BRIDGE           0x1022
 #define BANK_MIUPLL             0x1031
 #define BANK_CPUPLL             0x1032
+#define BANK_FCIE1              0x1410
+#define BANK_FCIE0              0x1413
 #define BANK_UTMI               0x1421
 #define BANK_EMAC0              0x1510
 #define BANK_MIU_PROTECT        0x1659
@@ -82,6 +87,10 @@
 #define UTMI_CAL_END            0x0002
 #define MAILBOX_PARTNAME        IDX(BANK_MAILBOX, 0x0f)
 #define MIU_PROTECT_DDR_SIZE    IDX(BANK_MIU_PROTECT, 0x0d)
+#define FCIE1_RST               IDX(BANK_FCIE1, 0x3f)
+#define FCIE0_RST               IDX(BANK_FCIE0, 0x3f)
+#define FCIE_SOFT_RST           0x0001      /* active low */
+#define FCIE_RST_STS            0x000e
 #define EMAC_SR                 IDX(BANK_EMAC0, 0x04)
 #define EMAC_SR_IDLE            0x0004
 #define MIU_BIST_CTRL           IDX(BANK_MIU_DIG, 0x70)
@@ -124,6 +133,11 @@ static uint16_t riu_reg_read(SStarRiuState *s, uint32_t idx)
         return s->regs[idx] | UTMI_CAL_END;
     case EMAC_SR:
         return s->regs[idx] | EMAC_SR_IDLE;
+    case FCIE0_RST:
+    case FCIE1_RST:
+        /* The status bits show the reset held by bit 0, at once */
+        return (s->regs[idx] & ~FCIE_RST_STS) |
+               (s->regs[idx] & FCIE_SOFT_RST ? 0 : FCIE_RST_STS);
     default:
         return s->regs[idx];
     }
