@@ -1,5 +1,10 @@
 # See docs/devel/tracing.rst for syntax documentation.
 
+# sstar-miu-mmu.c
+sstar_miu_mmu_ctrl(uint16_t ctrl) "ctrl 0x%04x"
+sstar_miu_mmu_map(unsigned entry, unsigned page) "entry 0x%03x -> page 0x%03x"
+sstar_miu_mmu_invalid(uint64_t addr) "no page for MIU 0x%" PRIx64
+
 # allwinner-cpucfg.c
 allwinner_cpucfg_cpu_reset(uint8_t cpu_id, uint32_t reset_addr) "id %u, reset_addr 0x%" PRIx32
 allwinner_cpucfg_read(uint64_t offset, uint64_t data, unsigned size) "offset 0x%" PRIx64 " data 0x%" PRIx64 " size %" PRIu32

@@ -20,6 +20,7 @@
 #include "hw/intc/sstar-intc.h"
 #include "hw/misc/sstar-aesdma.h"
 #include "hw/misc/sstar-fsp.h"
+#include "hw/misc/sstar-miu-mmu.h"
 #include "hw/misc/sstar-riu.h"
 #include "hw/net/sstar-emac.h"
 #include "hw/rtc/sstar-rtcpwc.h"
@@ -37,7 +38,7 @@
 #define I6C_RIU_SIZE        0x00400000
 #define I6C_DRAM_BASE       0x20000000
 #define I6C_DRAM_WINDOW     0x80000000
-#define I6C_MIU_MMU_BASE    0x50000000
+#define I6C_DRAM_REPEAT_END 0x50000000
 #define I6C_IMI_BASE        0xA0000000
 #define I6C_IMI_SIZE        0x0003C000
 
@@ -93,6 +94,7 @@ struct SigmaStarI6CMachineState {
     SStarAesdmaState aesdma;
     SStarUhcState uhc;
     SStarMiicState miic[I6C_NUM_MIIC];
+    SStarMiuMmuState miu_mmu;
     OrIRQState miic_irq;
     MemoryRegion imi;
     MemoryRegion *dram_alias;

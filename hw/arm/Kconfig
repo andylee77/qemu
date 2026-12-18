@@ -773,6 +773,7 @@ config SIGMASTAR_I6C
     select SSTAR_FSP
     select SSTAR_INTC
     select SSTAR_MIIC
+    select SSTAR_MIU_MMU
     select SSTAR_RIU
     select IMAGE_SENSOR
     select OR_IRQ
