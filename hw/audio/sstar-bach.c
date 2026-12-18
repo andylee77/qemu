@@ -105,13 +105,13 @@ static unsigned bach_frame_bytes(SStarBachState *s)
     return s->regs[R_MONO] & MONO_WR ? 2 : 4;
 }
 
-static uint64_t bach_base(SStarBachState *s)
+static uint64_t bach_wdma1_ring_base(SStarBachState *s)
 {
     return (uint64_t)extract32(s->regs[R_WR_BASE_HI], 0, 15) << 16 |
            extract32(s->regs[R_WR_CTRL], 0, 12) << 4;
 }
 
-static uint32_t bach_size(SStarBachState *s)
+static uint32_t bach_wdma1_ring_bytes(SStarBachState *s)
 {
     return s->regs[R_WR_BUF_SIZE] * 16;
 }
@@ -125,7 +125,7 @@ static uint16_t bach_raw(SStarBachState *s)
     return (LOCALBUF + s->level) / 16;
 }
 
-static uint16_t bach_flags(SStarBachState *s)
+static uint16_t bach_dma_flags_value(SStarBachState *s)
 {
     uint16_t raw = bach_raw(s);
     uint16_t v = FL_RD_IDLE;
@@ -142,9 +142,9 @@ static uint16_t bach_flags(SStarBachState *s)
     return v;
 }
 
-static void bach_update(SStarBachState *s)
+static void bach_irq_line_update(SStarBachState *s)
 {
-    uint16_t fl = bach_flags(s);
+    uint16_t fl = bach_dma_flags_value(s);
     uint16_t ctrl = s->regs[R_DMA_CTRL];
     bool on = ((fl & FL_WR_TRIG) && (ctrl & CTRL_WR_TRIG_EN)) ||
               ((fl & FL_WR_FULL) && (ctrl & CTRL_WR_FULL_EN));
@@ -156,8 +156,8 @@ static void bach_update(SStarBachState *s)
 static void bach_capture(SStarBachState *s, uint64_t n)
 {
     unsigned fb = bach_frame_bytes(s);
-    uint32_t size = bach_size(s);
-    uint64_t base = bach_base(s);
+    uint32_t size = bach_wdma1_ring_bytes(s);
+    uint64_t base = bach_wdma1_ring_base(s);
     uint8_t buf[CHUNK * 4];
 
     if (!size) {
@@ -202,7 +202,7 @@ static void bach_capture(SStarBachState *s, uint64_t n)
 }
 
 /* Bring the ring up to the virtual clock */
-static void bach_sync(SStarBachState *s)
+static void bach_ring_fill_to_now(SStarBachState *s)
 {
     uint64_t due;
 
@@ -241,8 +241,8 @@ static void bach_start(SStarBachState *s)
     bach_clock_restart(s);
     ingenic_mic_open(&s->mic_src, s->audio_be, s->rate);
     ingenic_mic_set_active(&s->mic_src, true);
-    trace_sstar_bach_start(s->rate, bach_base(s), bach_size(s),
-                           bach_frame_bytes(s));
+    trace_sstar_bach_start(s->rate, bach_wdma1_ring_base(s),
+                           bach_wdma1_ring_bytes(s), bach_frame_bytes(s));
 }
 
 static void bach_stop(SStarBachState *s)
@@ -253,12 +253,12 @@ static void bach_stop(SStarBachState *s)
     trace_sstar_bach_stop(s->frames, s->level);
 }
 
-static void bach_tick(void *opaque)
+static void bach_wdma1_timer_cb(void *opaque)
 {
     SStarBachState *s = opaque;
 
-    bach_sync(s);
-    bach_update(s);
+    bach_ring_fill_to_now(s);
+    bach_irq_line_update(s);
     bach_schedule(s);
 }
 
@@ -269,7 +269,7 @@ static void bach_tick(void *opaque)
 static void bach_schedule(SStarBachState *s)
 {
     unsigned fb = bach_frame_bytes(s);
-    uint32_t size = bach_size(s);
+    uint32_t size = bach_wdma1_ring_bytes(s);
     uint32_t thr = s->regs[R_WR_OVERRUN] * 16;
     uint64_t k = MAX(s->rate / 200, 1);
 
@@ -335,7 +335,7 @@ static void bach_reg_write(SStarBachState *s, unsigned reg, uint16_t v)
     }
 }
 
-static uint64_t bach_read(void *opaque, hwaddr addr, unsigned size)
+static uint64_t bach_bank_read(void *opaque, hwaddr addr, unsigned size)
 {
     SStarBachState *s = SSTAR_BACH(opaque);
     unsigned reg = SSTAR_RIU_REG(addr);
@@ -343,17 +343,17 @@ static uint64_t bach_read(void *opaque, hwaddr addr, unsigned size)
 
     switch (reg) {
     case R_FLAGS:
-        bach_sync(s);
-        v = bach_flags(s);
-        bach_update(s);
+        bach_ring_fill_to_now(s);
+        v = bach_dma_flags_value(s);
+        bach_irq_line_update(s);
         break;
     case R_WR_LEVEL:
-        bach_sync(s);
+        bach_ring_fill_to_now(s);
         if (s->regs[R_WR_CTRL] & WR_LATCH) {
             s->latched = bach_raw(s);
         }
         v = s->latched;
-        bach_update(s);
+        bach_irq_line_update(s);
         break;
     default:
         v = s->regs[reg];
@@ -371,15 +371,15 @@ static void bach_write(void *opaque, hwaddr addr, uint64_t value,
         return;
     }
     /* What came before the write is written under the old settings */
-    bach_sync(s);
+    bach_ring_fill_to_now(s);
     bach_reg_write(s, reg, sstar_riu_slot_write(s->regs[reg], addr, size,
                                                 value));
-    bach_update(s);
+    bach_irq_line_update(s);
     bach_schedule(s);
 }
 
 static const MemoryRegionOps bach_ops = {
-    .read = bach_read,
+    .read = bach_bank_read,
     .write = bach_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 1, .max_access_size = 4 },
@@ -403,7 +403,7 @@ static void bach_reset_hold(Object *obj, ResetType type)
 
 static void bach_reset_exit(Object *obj, ResetType type)
 {
-    bach_update(SSTAR_BACH(obj));
+    bach_irq_line_update(SSTAR_BACH(obj));
 }
 
 static void bach_init(Object *obj)
@@ -415,7 +415,7 @@ static void bach_init(Object *obj)
                           SSTAR_BACH_IOSIZE);
     sysbus_init_mmio(sbd, &s->iomem);
     sysbus_init_irq(sbd, &s->irq);
-    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, bach_tick, s);
+    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, bach_wdma1_timer_cb, s);
 }
 
 static void bach_realize(DeviceState *dev, Error **errp)
