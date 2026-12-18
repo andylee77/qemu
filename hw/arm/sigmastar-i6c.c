@@ -19,7 +19,8 @@
  *               the UARTs are 16550s with their registers 8 bytes
  *               apart: UART0 (the console) at 0x1F221000, UART1 at
  *               0x1F221200 and the FUART at 0x1F220400
- *               the EMAC at banks 0x1510 and 0x1518
+ *               the SD host (FCIE IP 1) at bank 0x1410, the EMAC
+ *               at banks 0x1510 and 0x1518
  *   0x1F343C00  the EMAC's 32-bit register view
  *   0x20000000  DRAM (MIU0), the part's in-package size, repeated up to
  *   0x50000000  the MIU MMU's window and the rest of the decode: reads 0
@@ -262,6 +263,41 @@ static void i6c_emac_init(SigmaStarI6CMachineState *s)
                                         I6C_RIU_REG(I6C_EMAC_PHY_BANK, 0),
                                         sysbus_mmio_get_region(sbd, 2), 1);
     sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, I6C_EMAC_LINE));
+}
+
+/*
+ * The SD host the boards use, FCIE IP 1: banks 0x1410 to 0x1412, main
+ * intc IRQ 54, its card detect on GPIO pad 22 (low: a card is in). It
+ * takes the first -drive if=sd.
+ */
+#define I6C_FCIE_BANK       0x1410
+#define I6C_FCIE_LINE       54
+#define I6C_FCIE_CDZ_PAD    22
+
+static void i6c_fcie_init(SigmaStarI6CMachineState *s)
+{
+    DriveInfo *di = drive_get(IF_SD, 0, 0);
+    SysBusDevice *sbd;
+    DeviceState *card;
+
+    object_initialize_child(OBJECT(s), "fcie", &s->fcie, TYPE_SSTAR_FCIE);
+    sbd = SYS_BUS_DEVICE(&s->fcie);
+    qdev_prop_set_uint64(DEVICE(sbd), "dram-base", I6C_DRAM_BASE);
+    sysbus_realize(sbd, &error_fatal);
+    i6c_riu_map(sbd, I6C_FCIE_BANK, 0);
+    sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, I6C_FCIE_LINE));
+    qdev_connect_gpio_out_named(DEVICE(sbd), "cdz", 0,
+                                qdev_get_gpio_in_named(DEVICE(&s->riu),
+                                                       "pad-in",
+                                                       I6C_FCIE_CDZ_PAD));
+    if (di) {
+        card = qdev_new(TYPE_SD_CARD);
+        qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(di),
+                                &error_fatal);
+        qdev_realize_and_unref(card, qdev_get_child_bus(DEVICE(sbd),
+                                                        "sd-bus"),
+                               &error_fatal);
+    }
 }
 
 /* The UARTs' MPLL clock, 172.8 MHz */
@@ -593,6 +629,7 @@ static void i6c_init(MachineState *machine)
     i6c_fsp_init(s);
     i6c_bdma_init(s);
     i6c_emac_init(s);
+    i6c_fcie_init(s);
     /*
      * Below the flash window the bus answers: the vendor U-Boot reads
      * address 0 (a NULL string) and goes on. What is there, the boot

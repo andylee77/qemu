@@ -63,6 +63,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(SStarRiuState, SSTAR_RIU)
 #define SSTAR_RIU_BANK_REGS     0x80
 #define SSTAR_RIU_NUM_REGS      (SSTAR_RIU_NUM_BANKS * SSTAR_RIU_BANK_REGS)
 #define SSTAR_RIU_SIZE          (SSTAR_RIU_NUM_REGS * 4)
+/* GPIO pads 0 to 23, whose input level the machine drives */
+#define SSTAR_RIU_NUM_PAD_IN    24
 
 struct SStarRiuState {
     /*< private >*/
@@ -73,6 +75,7 @@ struct SStarRiuState {
     uint64_t dram_size;         /* the part's DRAM, for the MIU registers */
     uint32_t package;           /* 0: QFN88, 1: QFN128 */
 
+    uint32_t pad_in;            /* levels of pads 0-23, bit n pad n */
     uint16_t regs[SSTAR_RIU_NUM_REGS];
 };
 

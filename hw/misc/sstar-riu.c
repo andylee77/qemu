@@ -38,9 +38,12 @@
  *                             reads 1, with the result in bits 15:4
  *   PM_SLEEP (0x000E) 0x2E    a write whose low byte is 0x79 resets the
  *                             chip
- *   FCIE (0x1410, 0x1413) 0x3F  the SD hosts' soft reset: bits 3:1
+ *   FCIE0 (0x1413) 0x3F       the first SD host's soft reset: bits 3:1
  *                             (MIU, MIE, MCU in reset) read 1 while bit 0
  *                             (active low) is 0, and 0 once it is 1
+ *   PADGPIO (0x103E) 0x00-0x17  pads 0 to 23: bit 0 reads the level on
+ *                             the device's "pad-in" input n, high when
+ *                             nothing drives it
  *   MIU_DIG (0x1012) 0x70     DRAM self-test (BIST): a write of bit 0
  *                             (start) ends it at once, bit 15 (done) set
  *                             and bits 14:13 (fail) clear
@@ -68,7 +71,7 @@
 #define BANK_L3BRIDGE           0x1022
 #define BANK_MIUPLL             0x1031
 #define BANK_CPUPLL             0x1032
-#define BANK_FCIE1              0x1410
+#define BANK_PADGPIO            0x103e
 #define BANK_FCIE0              0x1413
 #define BANK_UTMI               0x1421
 #define BANK_MIU_PROTECT        0x1659
@@ -83,7 +86,6 @@
 #define UTMI_CAL_END            0x0002
 #define MAILBOX_PARTNAME        IDX(BANK_MAILBOX, 0x0f)
 #define MIU_PROTECT_DDR_SIZE    IDX(BANK_MIU_PROTECT, 0x0d)
-#define FCIE1_RST               IDX(BANK_FCIE1, 0x3f)
 #define FCIE0_RST               IDX(BANK_FCIE0, 0x3f)
 #define FCIE_SOFT_RST           0x0001      /* active low */
 #define FCIE_RST_STS            0x000e
@@ -126,11 +128,16 @@ static uint16_t riu_reg_read(SStarRiuState *s, uint32_t idx)
     case UTMI_CAL:
         return s->regs[idx] | UTMI_CAL_END;
     case FCIE0_RST:
-    case FCIE1_RST:
         /* The status bits show the reset held by bit 0, at once */
         return (s->regs[idx] & ~FCIE_RST_STS) |
                (s->regs[idx] & FCIE_SOFT_RST ? 0 : FCIE_RST_STS);
     default:
+        if (idx >= IDX(BANK_PADGPIO, 0) &&
+            idx < IDX(BANK_PADGPIO, SSTAR_RIU_NUM_PAD_IN)) {
+            unsigned pad = idx - IDX(BANK_PADGPIO, 0);
+
+            return deposit32(s->regs[idx], 0, 1, extract32(s->pad_in, pad, 1));
+        }
         return s->regs[idx];
     }
 }
@@ -192,6 +199,23 @@ static void sstar_riu_reset_hold(Object *obj, ResetType type)
     s->regs[MIU_PROTECT_DDR_SIZE] = ctz64(s->dram_size) - 20;
 }
 
+static void sstar_riu_set_pad(void *opaque, int n, int level)
+{
+    SStarRiuState *s = SSTAR_RIU(opaque);
+
+    s->pad_in = deposit32(s->pad_in, n, 1, level);
+}
+
+static void sstar_riu_init(Object *obj)
+{
+    SStarRiuState *s = SSTAR_RIU(obj);
+
+    /* not confirmed on silicon: an undriven pad reads high */
+    s->pad_in = MAKE_64BIT_MASK(0, SSTAR_RIU_NUM_PAD_IN);
+    qdev_init_gpio_in_named(DEVICE(obj), sstar_riu_set_pad, "pad-in",
+                            SSTAR_RIU_NUM_PAD_IN);
+}
+
 static void sstar_riu_realize(DeviceState *dev, Error **errp)
 {
     SStarRiuState *s = SSTAR_RIU(dev);
@@ -211,10 +235,11 @@ static void sstar_riu_realize(DeviceState *dev, Error **errp)
 
 static const VMStateDescription vmstate_sstar_riu = {
     .name = TYPE_SSTAR_RIU,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(regs, SStarRiuState, SSTAR_RIU_NUM_REGS),
+        VMSTATE_UINT32_V(pad_in, SStarRiuState, 2),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -239,6 +264,7 @@ static const TypeInfo sstar_riu_type_info = {
     .name = TYPE_SSTAR_RIU,
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(SStarRiuState),
+    .instance_init = sstar_riu_init,
     .class_init = sstar_riu_class_init,
 };
 
