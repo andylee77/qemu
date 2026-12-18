@@ -169,19 +169,66 @@ static void i6c_timer_init(SigmaStarI6CMachineState *s)
 static const struct {
     hwaddr base;
     int line;                   /* main intc IRQ line */
-} i6c_uarts[] = {
+} i6c_uarts[I6C_NUM_UARTS] = {
     { 0x1F221000, 34 },         /* UART0, the console */
     { 0x1F221200, 28 },         /* UART1 */
     { 0x1F220400, 47 },         /* FUART */
 };
 
+/*
+ * USR, in the 16550's scratch slot (offset 0x38): bit 0 busy, bit 1 TX
+ * FIFO not full, bit 2 TX FIFO empty. The vendor drivers poll it before
+ * each byte and before a line-control change. Transmission here does not
+ * take line time, so the core is never busy.
+ */
+#define I6C_UART_USR        0x38
+#define USR_TFNF            BIT(1)
+#define USR_TFE             BIT(2)
+#define LSR_THRE            0x20
+
+static uint64_t i6c_uart_usr_read(void *opaque, hwaddr addr, unsigned size)
+{
+    SerialState *ser = &SERIAL_MM(opaque)->serial;
+    uint32_t usr = 0;
+
+    if (addr) {
+        return 0;
+    }
+    if (!fifo8_is_full(&ser->xmit_fifo)) {
+        usr |= USR_TFNF;
+    }
+    if (ser->lsr & LSR_THRE) {
+        usr |= USR_TFE;
+    }
+    return usr;
+}
+
+static void i6c_uart_usr_write(void *opaque, hwaddr addr, uint64_t value,
+                               unsigned size)
+{
+}
+
+static const MemoryRegionOps i6c_uart_usr_ops = {
+    .read = i6c_uart_usr_read,
+    .write = i6c_uart_usr_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
 static void i6c_uart_init(SigmaStarI6CMachineState *s)
 {
     for (int i = 0; i < ARRAY_SIZE(i6c_uarts); i++) {
-        serial_mm_init(get_system_memory(), i6c_uarts[i].base, 3,
-                       i6c_intc_line(s, false, i6c_uarts[i].line),
-                       I6C_UART_CLK_HZ / 16, serial_hd(i),
-                       DEVICE_LITTLE_ENDIAN);
+        SerialMM *smm = serial_mm_init(get_system_memory(), i6c_uarts[i].base,
+                                       3, i6c_intc_line(s, false,
+                                                        i6c_uarts[i].line),
+                                       I6C_UART_CLK_HZ / 16, serial_hd(i),
+                                       DEVICE_LITTLE_ENDIAN);
+
+        memory_region_init_io(&s->uart_usr[i], OBJECT(smm), &i6c_uart_usr_ops,
+                              smm, "sigmastar.uart-usr", 4);
+        memory_region_add_subregion_overlap(get_system_memory(),
+                                            i6c_uarts[i].base + I6C_UART_USR,
+                                            &s->uart_usr[i], 2);
     }
 }
 

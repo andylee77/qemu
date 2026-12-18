@@ -49,6 +49,8 @@
 #define I6C_SPI_IRQ(k)      (32 + (k))
 #define I6C_SPI_FIQ(k)      (160 + (k))
 
+#define I6C_NUM_UARTS       3
+
 #define TYPE_SIGMASTAR_I6C_MACHINE MACHINE_TYPE_NAME("sigmastar-i6c")
 OBJECT_DECLARE_TYPE(SigmaStarI6CMachineState, SigmaStarI6CMachineClass,
                     SIGMASTAR_I6C_MACHINE)
@@ -70,6 +72,7 @@ struct SigmaStarI6CMachineState {
     SStarRiuState riu;
     SStarTimerState timer;
     MemoryRegion imi;
+    MemoryRegion uart_usr[I6C_NUM_UARTS];
     struct arm_boot_info binfo;
 };
 
