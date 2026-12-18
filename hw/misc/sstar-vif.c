@@ -25,9 +25,11 @@
  *
  * The frame clock is here: video input 0's image sensor (this tree's
  * image-sensor model, on the board's I2C) sets the period, its frame rate
- * from the frame length the guest wrote. Each frame starts with a frame
- * boundary at the sensor, and, while channel 0 is enabled, raises source
- * 0 of channel 0 and pulses the "frame" output 0; four fifths of a period
+ * from the frame length the guest wrote, at the line rate its mode has
+ * under the SigmaStar driver (IMAGE_SENSOR_PART_I6C). Each frame starts
+ * with a frame boundary at the sensor, and, while channel 0 is enabled,
+ * raises source 0 of channel 0 and pulses the "frame" output 0; four fifths
+ * of a period
  * later, source 1 and output 1 mark its end. The ISP takes the frame from
  * those outputs. No pixel reaches memory: the VIF feeds the ISP in real
  * time.
@@ -91,7 +93,7 @@ static void vif_frame(void *opaque)
             trace_sstar_vif_frame(s->frame_no, "end");
             vif_raise(s, SRC_FRAME_LATE, SSTAR_VIF_FRAME_END);
         }
-        period = sensor ? image_sensor_frame_ns(sensor, IMAGE_SENSOR_PART_NONE)
+        period = sensor ? image_sensor_frame_ns(sensor, IMAGE_SENSOR_PART_I6C)
                         : NO_SENSOR_NS;
         timer_mod(s->timer, MAX(now, s->frame_began + period));
         return;
@@ -100,7 +102,7 @@ static void vif_frame(void *opaque)
         timer_mod(s->timer, now + NO_SENSOR_NS);
         return;
     }
-    period = image_sensor_frame_ns(sensor, IMAGE_SENSOR_PART_NONE);
+    period = image_sensor_frame_ns(sensor, IMAGE_SENSOR_PART_I6C);
     s->frame_began = now;
     if (!image_sensor_frame_start(sensor, s->frame_no + 1)) {
         s->frame_no++;
