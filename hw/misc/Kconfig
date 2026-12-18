@@ -216,6 +216,9 @@ config AUX
     bool
     select I2C
 
+config SSTAR_RIU
+    bool
+
 config UNIMP
     bool
 

@@ -150,7 +150,12 @@ static void i6c_init(MachineState *machine)
                            I6C_IMI_SIZE, &error_fatal);
     memory_region_add_subregion(sysmem, I6C_IMI_BASE, &s->imi);
 
-    create_unimplemented_device("sigmastar.riu", I6C_RIU_BASE, I6C_RIU_SIZE);
+    object_initialize_child(OBJECT(machine), "riu", &s->riu, TYPE_SSTAR_RIU);
+    qdev_prop_set_uint64(DEVICE(&s->riu), "dram-size", machine->ram_size);
+    qdev_prop_set_uint32(DEVICE(&s->riu), "package", sc->package);
+    sysbus_realize(SYS_BUS_DEVICE(&s->riu), &error_fatal);
+    /* Modelled blocks map over it */
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->riu), 0, I6C_RIU_BASE, -1);
     create_unimplemented_device("sigmastar.nor-xiu", I6C_NOR_BASE,
                                 I6C_NOR_SIZE);
 
@@ -180,6 +185,7 @@ static void i6c_ssc377d_class_init(ObjectClass *oc, const void *data)
 
     sc->part = "SSC377D";
     sc->dram_size = 128 * MiB;
+    sc->package = 0;
     mc->desc = "SigmaStar SSC377D (Infinity6C, Cortex-A35, 128 MiB)";
     mc->default_ram_size = sc->dram_size;
 }

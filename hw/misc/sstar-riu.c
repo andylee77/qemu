@@ -1,0 +1,204 @@
+/*
+ * SigmaStar Infinity6C RIU: register storage, chip identity, boot polls
+ *
+ * Copyright (c) 2026 andylee77 <andylee77@users.noreply.github.com>
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+/*
+ * The RIU at 0x1F000000 holds 0x2000 banks of 128 16-bit registers, each
+ * register in a 4-byte slot (PM banks 0x0000-0x0FFF, the rest from
+ * 0x1F200000). This device is the whole window; modelled blocks map over
+ * it. Registers here hold what is written, reset to 0 except:
+ *
+ *   PMTOP (0x001E) 0x00     device ID 0xF9
+ *   DIDKEY (0x0038) 0x70    boot strap: SPI NOR, skip SD (0x0A02)
+ *   MAILBOX (0x1004) 0x0F   package in bits 12:11
+ *   ATOP (0x1010), MIUPLL (0x1031), MIU_DIG (0x1012), MIU protect
+ *   (0x1659): the DRAM set-up the IPL leaves
+ *   OTP2 (0x101F) 0x0A, 0x0B   trim values
+ *   CPU PLL (0x1032) 0x19, 0x60, 0x61   the post divider and the boot
+ *   frequency word the boot chain leaves
+ *
+ * and these behave:
+ *   L3 bridge (0x1022) 0x10   MIU pipe flush status; bit 12 (done) always
+ *                             reads 1, as a model's stores land in order
+ *   CPU PLL (0x1032) 0x5D     bit 0 (LPF done) always reads 1
+ *   PM_SLEEP (0x000E) 0x2E    a write whose low byte is 0x79 resets the
+ *                             chip
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/log.h"
+#include "qemu/module.h"
+#include "qemu/units.h"
+#include "qapi/error.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/misc/sstar-riu.h"
+#include "migration/vmstate.h"
+#include "system/runstate.h"
+
+#define IDX(bank, reg)          ((bank) * SSTAR_RIU_BANK_REGS + (reg))
+
+#define BANK_PM_SLEEP           0x000e
+#define BANK_PMTOP              0x001e
+#define BANK_DIDKEY             0x0038
+#define BANK_MAILBOX            0x1004
+#define BANK_ATOP               0x1010
+#define BANK_MIU_DIG            0x1012
+#define BANK_OTP2               0x101f
+#define BANK_L3BRIDGE           0x1022
+#define BANK_MIUPLL             0x1031
+#define BANK_CPUPLL             0x1032
+#define BANK_MIU_PROTECT        0x1659
+
+#define PM_SLEEP_RESET          IDX(BANK_PM_SLEEP, 0x2e)
+#define PM_SLEEP_RESET_KEY      0x79
+#define L3_FLUSH_STATUS         IDX(BANK_L3BRIDGE, 0x10)
+#define L3_FLUSH_STATUS_VAL     0x7f00      /* bit 12: done */
+#define CPUPLL_LPF_STATUS       IDX(BANK_CPUPLL, 0x5d)
+#define CPUPLL_LPF_DONE         0x0001
+#define MAILBOX_PARTNAME        IDX(BANK_MAILBOX, 0x0f)
+#define MIU_PROTECT_DDR_SIZE    IDX(BANK_MIU_PROTECT, 0x0d)
+
+static const struct {
+    uint32_t idx;
+    uint16_t value;
+} riu_presets[] = {
+    { IDX(BANK_PMTOP, 0x00), 0x00f9 },          /* soc_id 249 */
+    { IDX(BANK_PMTOP, 0x01), 0x0000 },          /* chip version U01 */
+    { IDX(BANK_PMTOP, 0x67), 0x0000 },          /* revision 1 */
+    { IDX(BANK_DIDKEY, 0x70), 0x0a02 },
+    { IDX(BANK_OTP2, 0x0a), 0x011e },
+    { IDX(BANK_OTP2, 0x0b), 0x00e4 },
+    /* DDR frequency set, spread spectrum off: nonzero, the MI divides */
+    { IDX(BANK_ATOP, 0x14), 0x8000 },
+    { IDX(BANK_ATOP, 0x18), 0x71dc },
+    { IDX(BANK_ATOP, 0x19), 0x001a },
+    { IDX(BANK_MIUPLL, 0x03), 0x022c },
+    { IDX(BANK_MIU_DIG, 0x01), 0x02a3 },
+    /* 800 MHz at post divider 2; not confirmed on silicon at boot */
+    { IDX(BANK_CPUPLL, 0x19), 0x0001 },
+    { IDX(BANK_CPUPLL, 0x60), 0x1eb8 },
+    { IDX(BANK_CPUPLL, 0x61), 0x0045 },
+};
+
+static uint16_t riu_reg_read(SStarRiuState *s, uint32_t idx)
+{
+    switch (idx) {
+    case L3_FLUSH_STATUS:
+        return L3_FLUSH_STATUS_VAL;
+    case CPUPLL_LPF_STATUS:
+        return s->regs[idx] | CPUPLL_LPF_DONE;
+    default:
+        return s->regs[idx];
+    }
+}
+
+static uint64_t sstar_riu_read(void *opaque, hwaddr addr, unsigned size)
+{
+    SStarRiuState *s = SSTAR_RIU(opaque);
+
+    return sstar_riu_slot_read(riu_reg_read(s, SSTAR_RIU_REG(addr)), addr,
+                               size);
+}
+
+static void sstar_riu_write(void *opaque, hwaddr addr, uint64_t value,
+                            unsigned size)
+{
+    SStarRiuState *s = SSTAR_RIU(opaque);
+    uint32_t idx = SSTAR_RIU_REG(addr);
+    uint16_t v = sstar_riu_slot_write(s->regs[idx], addr, size, value);
+
+    switch (idx) {
+    case L3_FLUSH_STATUS:
+        return;
+    case PM_SLEEP_RESET:
+        s->regs[idx] = v;
+        if ((addr & 3) == 0 && (v & 0xff) == PM_SLEEP_RESET_KEY) {
+            qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+        }
+        return;
+    default:
+        s->regs[idx] = v;
+    }
+}
+
+static const MemoryRegionOps sstar_riu_ops = {
+    .read = sstar_riu_read,
+    .write = sstar_riu_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void sstar_riu_reset_hold(Object *obj, ResetType type)
+{
+    SStarRiuState *s = SSTAR_RIU(obj);
+
+    memset(s->regs, 0, sizeof(s->regs));
+    for (int i = 0; i < ARRAY_SIZE(riu_presets); i++) {
+        s->regs[riu_presets[i].idx] = riu_presets[i].value;
+    }
+    s->regs[MAILBOX_PARTNAME] = deposit32(0, 11, 2, s->package);
+    /* DRAM size = 2^(20 + n) bytes */
+    s->regs[MIU_PROTECT_DDR_SIZE] = ctz64(s->dram_size) - 20;
+}
+
+static void sstar_riu_realize(DeviceState *dev, Error **errp)
+{
+    SStarRiuState *s = SSTAR_RIU(dev);
+
+    if (s->dram_size < MiB || !is_power_of_2(s->dram_size)) {
+        error_setg(errp, "dram-size must be a power of two of 1 MiB or more");
+        return;
+    }
+    if (s->package > 3) {
+        error_setg(errp, "package must be 0 to 3");
+        return;
+    }
+    memory_region_init_io(&s->iomem, OBJECT(dev), &sstar_riu_ops, s,
+                          TYPE_SSTAR_RIU, SSTAR_RIU_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
+}
+
+static const VMStateDescription vmstate_sstar_riu = {
+    .name = TYPE_SSTAR_RIU,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16_ARRAY(regs, SStarRiuState, SSTAR_RIU_NUM_REGS),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const Property sstar_riu_props[] = {
+    DEFINE_PROP_UINT64("dram-size", SStarRiuState, dram_size, 128 * MiB),
+    DEFINE_PROP_UINT32("package", SStarRiuState, package, 0),
+};
+
+static void sstar_riu_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+    ResettableClass *rc = RESETTABLE_CLASS(oc);
+
+    dc->realize = sstar_riu_realize;
+    dc->vmsd = &vmstate_sstar_riu;
+    device_class_set_props(dc, sstar_riu_props);
+    rc->phases.hold = sstar_riu_reset_hold;
+}
+
+static const TypeInfo sstar_riu_type_info = {
+    .name = TYPE_SSTAR_RIU,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(SStarRiuState),
+    .class_init = sstar_riu_class_init,
+};
+
+static void sstar_riu_register_types(void)
+{
+    type_register_static(&sstar_riu_type_info);
+}
+
+type_init(sstar_riu_register_types)

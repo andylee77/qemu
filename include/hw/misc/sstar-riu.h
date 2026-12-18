@@ -11,6 +11,8 @@
 
 #include "exec/hwaddr.h"
 #include "qemu/bitops.h"
+#include "hw/core/sysbus.h"
+#include "qom/object.h"
 
 /*
  * Register r of a bank sits at byte r * 4. A 16-bit or 32-bit access at
@@ -52,5 +54,26 @@ static inline uint16_t sstar_riu_slot_write(uint16_t reg, hwaddr addr,
     }
     return value;
 }
+
+#define TYPE_SSTAR_RIU "sstar-riu"
+OBJECT_DECLARE_SIMPLE_TYPE(SStarRiuState, SSTAR_RIU)
+
+/* Banks 0x0000 to 0x1FFF, 128 registers each */
+#define SSTAR_RIU_NUM_BANKS     0x2000
+#define SSTAR_RIU_BANK_REGS     0x80
+#define SSTAR_RIU_NUM_REGS      (SSTAR_RIU_NUM_BANKS * SSTAR_RIU_BANK_REGS)
+#define SSTAR_RIU_SIZE          (SSTAR_RIU_NUM_REGS * 4)
+
+struct SStarRiuState {
+    /*< private >*/
+    SysBusDevice parent_obj;
+    /*< public >*/
+
+    MemoryRegion iomem;
+    uint64_t dram_size;         /* the part's DRAM, for the MIU registers */
+    uint32_t package;           /* 0: QFN88, 1: QFN128 */
+
+    uint16_t regs[SSTAR_RIU_NUM_REGS];
+};
 
 #endif /* HW_MISC_SSTAR_RIU_H */
