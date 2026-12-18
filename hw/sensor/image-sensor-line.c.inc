@@ -34,7 +34,7 @@ static const ImageSensorLineMode image_sensor_gc4653_line_modes[] = {
 };
 
 static const ImageSensorLineTime image_sensor_gc4653_line = {
-    .hts = { 0x342, 0x343 },
+    .hts = { 0x342, 0x343 }, .vts = { 0x340, 0x341 },
     .sig = { 0x324, 0x326, 0x335, 0x336 }, .nsig = 4,
     .modes = image_sensor_gc4653_line_modes,
     .n = ARRAY_SIZE(image_sensor_gc4653_line_modes),
