@@ -12,6 +12,8 @@
 #include "hw/core/boards.h"
 #include "hw/arm/boot.h"
 #include "target/arm/cpu.h"
+#include "hw/intc/arm_gicv3.h"
+#include "hw/intc/sstar-intc.h"
 #include "qom/object.h"
 
 /* CPU physical map */
@@ -30,6 +32,16 @@
 
 /* 192 SPIs: INTIDs 32 to 223 */
 #define I6C_GIC_NUM_IRQ     224
+
+/* PPIs, as INTIDs */
+#define I6C_PPI_MAINT       25  /* not confirmed on silicon */
+#define I6C_PPI_HYP_TIMER   26
+#define I6C_PPI_VIRT_TIMER  27
+#define I6C_PPI_SEC_TIMER   29
+#define I6C_PPI_NS_TIMER    30
+
+/* The PMU's line: one of SPI 10, 16, 22 and 28; not confirmed on silicon */
+#define I6C_SPI_PMU         10
 
 /* Main intc lines reach the GIC as SPI 32 + k (IRQ) and 160 + k (FIQ) */
 #define I6C_SPI_IRQ(k)      (32 + (k))
@@ -50,6 +62,8 @@ struct SigmaStarI6CMachineState {
     MachineState parent_obj;
 
     ARMCPU cpu;
+    GICv3State gic;
+    SStarIntcState intc;
     MemoryRegion imi;
     struct arm_boot_info binfo;
 };

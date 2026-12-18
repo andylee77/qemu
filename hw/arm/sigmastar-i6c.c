@@ -13,6 +13,7 @@
  *
  * Physical map:
  *   0x14000000  SPI NOR read window, 32 MiB
+ *   0x16000000  GICv3: distributor, one redistributor at +0x40000
  *   0x1F000000  RIU, 4 MiB: banks 0x0000-0x0FFF (PM), 0x1000-0x1FFF
  *   0x20000000  DRAM (MIU0), the part's in-package size
  *   0xA0000000  IMI SRAM, 240 KiB
@@ -27,7 +28,9 @@
 #include "qapi/error.h"
 #include "hw/arm/sigmastar-i6c.h"
 #include "hw/core/boards.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/misc/unimp.h"
+#include "qobject/qlist.h"
 #include "system/address-spaces.h"
 #include "system/system.h"
 #include "target/arm/cpu-qom.h"
@@ -58,6 +61,72 @@ static void i6c_cpu_init(SigmaStarI6CMachineState *s)
     qdev_realize(DEVICE(cpuobj), NULL, &error_fatal);
 }
 
+static void i6c_gic_init(SigmaStarI6CMachineState *s)
+{
+    DeviceState *gicdev;
+    DeviceState *cpudev = DEVICE(&s->cpu);
+    SysBusDevice *gicsbd;
+    QList *redist_region_count = qlist_new();
+    /* PPIs follow the SPIs among the GIC's inputs, indexed by INTID */
+    int ppi = I6C_GIC_NUM_IRQ - GIC_INTERNAL;
+    static const int timer_ppis[] = {
+        [GTIMER_PHYS] = I6C_PPI_NS_TIMER,
+        [GTIMER_VIRT] = I6C_PPI_VIRT_TIMER,
+        [GTIMER_HYP] = I6C_PPI_HYP_TIMER,
+        [GTIMER_SEC] = I6C_PPI_SEC_TIMER,
+    };
+
+    object_initialize_child(OBJECT(s), "gic", &s->gic, gicv3_class_name());
+    gicdev = DEVICE(&s->gic);
+    gicsbd = SYS_BUS_DEVICE(&s->gic);
+    qdev_prop_set_uint32(gicdev, "revision", 3);
+    qdev_prop_set_uint32(gicdev, "num-cpu", 1);
+    qdev_prop_set_uint32(gicdev, "num-irq", I6C_GIC_NUM_IRQ);
+    qdev_prop_set_bit(gicdev, "has-security-extensions", true);
+    qlist_append_int(redist_region_count, 1);
+    qdev_prop_set_array(gicdev, "redist-region-count", redist_region_count);
+    object_property_set_link(OBJECT(gicdev), "sysmem",
+                             OBJECT(get_system_memory()), &error_fatal);
+    sysbus_realize(gicsbd, &error_fatal);
+    sysbus_mmio_map(gicsbd, 0, I6C_GICD_BASE);
+    sysbus_mmio_map(gicsbd, 1, I6C_GICR_BASE);
+
+    for (int i = 0; i < ARRAY_SIZE(timer_ppis); i++) {
+        qdev_connect_gpio_out(cpudev, i,
+                              qdev_get_gpio_in(gicdev, ppi + timer_ppis[i]));
+    }
+    qdev_connect_gpio_out_named(cpudev, "gicv3-maintenance-interrupt", 0,
+                                qdev_get_gpio_in(gicdev,
+                                                 ppi + I6C_PPI_MAINT));
+    qdev_connect_gpio_out_named(cpudev, "pmu-interrupt", 0,
+                                qdev_get_gpio_in(gicdev, I6C_SPI_PMU));
+    sysbus_connect_irq(gicsbd, 0, qdev_get_gpio_in(cpudev, ARM_CPU_IRQ));
+    sysbus_connect_irq(gicsbd, 1, qdev_get_gpio_in(cpudev, ARM_CPU_FIQ));
+    sysbus_connect_irq(gicsbd, 2, qdev_get_gpio_in(cpudev, ARM_CPU_VIRQ));
+    sysbus_connect_irq(gicsbd, 3, qdev_get_gpio_in(cpudev, ARM_CPU_VFIQ));
+}
+
+static void i6c_intc_init(SigmaStarI6CMachineState *s)
+{
+    DeviceState *gicdev = DEVICE(&s->gic);
+    SysBusDevice *sbd;
+
+    object_initialize_child(OBJECT(s), "intc", &s->intc, TYPE_SSTAR_INTC);
+    sbd = SYS_BUS_DEVICE(&s->intc);
+    sysbus_realize(sbd, &error_fatal);
+    memory_region_add_subregion_overlap(get_system_memory(),
+                                        I6C_RIU_REG(0x1009,
+                                                    SSTAR_INTC_REG_FIRST),
+                                        sysbus_mmio_get_region(sbd, 0), 1);
+    for (int k = 0; k < SSTAR_INTC_NUM_IRQ; k++) {
+        sysbus_connect_irq(sbd, k, qdev_get_gpio_in(gicdev, I6C_SPI_IRQ(k)));
+    }
+    for (int k = 0; k < SSTAR_INTC_NUM_FIQ; k++) {
+        sysbus_connect_irq(sbd, SSTAR_INTC_FIQ_BASE + k,
+                           qdev_get_gpio_in(gicdev, I6C_SPI_FIQ(k)));
+    }
+}
+
 static void i6c_init(MachineState *machine)
 {
     SigmaStarI6CMachineState *s = SIGMASTAR_I6C_MACHINE(machine);
@@ -73,6 +142,8 @@ static void i6c_init(MachineState *machine)
     object_initialize_child(OBJECT(machine), "cpu", &s->cpu,
                             ARM_CPU_TYPE_NAME("cortex-a35"));
     i6c_cpu_init(s);
+    i6c_gic_init(s);
+    i6c_intc_init(s);
 
     memory_region_add_subregion(sysmem, I6C_DRAM_BASE, machine->ram);
     memory_region_init_ram(&s->imi, NULL, "sigmastar.imi",

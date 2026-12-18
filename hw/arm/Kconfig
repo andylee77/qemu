@@ -764,6 +764,8 @@ config SIGMASTAR_I6C
     bool
     default y
     depends on TCG && ARM
+    select ARM_GICV3
+    select SSTAR_INTC
     select UNIMP
 
 config AXIADO_SOC

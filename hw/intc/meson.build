@@ -19,6 +19,7 @@ system_ss.add(when: 'CONFIG_ARM_GICV5', if_true: files(
 system_ss.add(when: 'CONFIG_ALLWINNER_A10_PIC', if_true: files('allwinner-a10-pic.c'))
 system_ss.add(when: 'CONFIG_INGENIC_INTC', if_true: files('ingenic-intc.c'))
 system_ss.add(when: 'CONFIG_INGENIC_XBURST2_CCU', if_true: files('ingenic-xburst2-ccu.c'))
+system_ss.add(when: 'CONFIG_SSTAR_INTC', if_true: files('sstar-intc.c'))
 system_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files('aspeed_vic.c'))
 system_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files('aspeed_intc.c'))
 system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_gic.c', 'exynos4210_combiner.c'))
