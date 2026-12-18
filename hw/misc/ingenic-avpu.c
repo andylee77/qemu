@@ -267,21 +267,6 @@ static void avpu_job_free(IngenicAvpuJob *j)
     g_free(j);
 }
 
-void ingenic_avpu_escape(GByteArray *out, const uint8_t *p, size_t n)
-{
-    static const uint8_t epb = 3;
-    int zeros = 0;
-
-    for (size_t i = 0; i < n; i++) {
-        if (zeros >= 2 && p[i] <= 3) {
-            g_byte_array_append(out, &epb, 1);
-            zeros = 0;
-        }
-        g_byte_array_append(out, &p[i], 1);
-        zeros = p[i] ? 0 : zeros + 1;
-    }
-}
-
 static int32_t sext(uint32_t v, int bits)
 {
     return (int32_t)(v << (32 - bits)) >> (32 - bits);

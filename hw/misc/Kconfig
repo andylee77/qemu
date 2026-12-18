@@ -357,6 +357,11 @@ config INGENIC_HOLD
 config INGENIC_AVPU
     bool
     select INGENIC_HOLD
+    select INGENIC_AVPU_H264
+
+# The H.264 coder (slice data and NAL escaping), for any encoder model
+config INGENIC_AVPU_H264
+    bool
 
 config INGENIC_HELIX
     bool
