@@ -607,3 +607,20 @@ static const ImageSensorLineTime image_sensor_imx415_line = {
     .modes = image_sensor_imx415_line_modes,
     .n = ARRAY_SIZE(image_sensor_imx415_line_modes),
 };
+
+/*
+ * SC438HAI (the SigmaStar Infinity6C driver): its one 2688x1520 table,
+ * told by the PLL's 0x36e9 to 0x36ed as it leaves them, runs a line
+ * length of 1875 (0x320c:0x320d) at the driver's 20.834 us line: 1600
+ * lines x 30 fps. Its frame length is 0x320e:0x320f
+ */
+static const ImageSensorLineMode image_sensor_sc438hai_line_modes[] = {
+    { IMAGE_SENSOR_PART_NONE, 1875, 48000, { 0x44, 0x0a, 0x0c, 0x43, 0xaa } },
+};
+
+static const ImageSensorLineTime image_sensor_sc438hai_line = {
+    .hts = { 0x320c, 0x320d }, .vts = { 0x320e, 0x320f },
+    .sig = { 0x36e9, 0x36ea, 0x36eb, 0x36ec, 0x36ed }, .nsig = 5,
+    .modes = image_sensor_sc438hai_line_modes,
+    .n = ARRAY_SIZE(image_sensor_sc438hai_line_modes),
+};

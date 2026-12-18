@@ -1120,6 +1120,42 @@ static const ImageSensorExposure image_sensor_imx415_exposure = {
 };
 
 /*
+ * SC438HAI (the SigmaStar Infinity6C driver): the analog coarse code at
+ * 0x3e08 (0x00 1x, 0x01 2x, 0x80 2.53x, doubling at 0x81, 0x83, 0x87 and
+ * 0x8f) times the fine gain at 0x3e09 over 0x20, times the digital gain:
+ * 0x3e06 bits 2:0, ones from the bottom, each doubling, and 0x3e07 over
+ * 0x80. The lines are whole, in bits 19:4 of 0x3e00:0x3e01:0x3e02, with
+ * no group hold. ref is 45% of the 1600 lines of the 30 fps mode
+ */
+static uint32_t image_sensor_sc438hai_gain(ImageSensorState *s)
+{
+    static const struct {
+        uint8_t reg;
+        uint16_t gain;
+    } coarse[] = {
+        { 0x00, 1024 }, { 0x01, 2048 }, { 0x80, 2591 }, { 0x81, 5181 },
+        { 0x83, 10362 }, { 0x87, 20725 }, { 0x8f, 41451 },
+    };
+    uint64_t g = 1024;
+
+    for (int i = 0; i < ARRAY_SIZE(coarse); i++) {
+        if (coarse[i].reg == s->regs[0x3e08]) {
+            g = coarse[i].gain;
+        }
+    }
+    g = g * MAX(s->regs[0x3e09], 0x20) / 0x20;
+    g <<= ctz32(~extract32(s->regs[0x3e06], 0, 3));
+    return g * MAX(s->regs[0x3e07], 0x80) / 0x80;
+}
+
+static const ImageSensorExposure image_sensor_sc438hai_exposure = {
+    .it = { { 0x3e00, 0x0f, 16 }, { 0x3e01, 0xff, 8 }, { 0x3e02, 0xf0, 0 } },
+    .frac_bits = 4,
+    .gain = image_sensor_sc438hai_gain,
+    .ref = 720,                 /* not confirmed on silicon */
+};
+
+/*
  * A two-exposure (DOL) WDR mode: on while @mode reads @on, which a write
  * of @reset_val to @reset (the part's soft reset) clears; each exposure's
  * integration time in lines, (high & 0x3f) << 8 | low
@@ -1637,6 +1673,17 @@ static const ImageSensorModel image_sensor_models[] = {
       .lines = 2250, .lines_fps = 30,
       .line_time = &image_sensor_imx415_line,
       .bayer = IMAGE_SENSOR_GBRG },
+    /*
+     * 0x3107, 0x3108 = 0xce, 0x78; 0x8037 reads 0x0f for the vendor's own
+     * module, which checks it before its table. BGGR
+     */
+    { "sc438hai", 0x30, 2, 0,    { { 0x3107, 0xce }, { 0x3108, 0x78 },
+                                   { 0x8037, 0x0f } },
+      0x0100, 0x01,
+      .exposure = &image_sensor_sc438hai_exposure,
+      .lines = 1600, .lines_fps = 30,
+      .line_time = &image_sensor_sc438hai_line,
+      .bayer = IMAGE_SENSOR_BGGR },
 };
 
 /*
