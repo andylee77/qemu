@@ -236,6 +236,9 @@ config SSTAR_VIF
 config SSTAR_ISP
     bool
 
+config SSTAR_SCL
+    bool
+
     bool
 
 config UNIMP
