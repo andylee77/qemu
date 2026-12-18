@@ -764,7 +764,7 @@ config SIGMASTAR_I6C
     bool
     default y
     depends on TCG && ARM
-    select ARM_GICV3
+    select ARM_GIC
     select SERIAL_MM
     select SSTAR_AESDMA
     select SSTAR_BACH
