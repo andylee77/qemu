@@ -1531,7 +1531,11 @@ static const ImageSensorModel image_sensor_models[] = {
      * of its own (no tuning file for the part in the SDK), the ISP's
      * default stands.
      */
-    /* 0x03f0, 0x03f1, 0x03f2 = 0x86, 0x13, 0x23; SRGGB10 in every mode */
+    /*
+     * 0x03f0, 0x03f1, 0x03f2 = 0x86, 0x13, 0x23; SRGGB10 in every mode. The
+     * SigmaStar Infinity6C's GC8613 driver reads 0x03f0 and 0x03f2 and
+     * writes the same registers: it runs on this model
+     */
     { "gc8613a", 0x31, 2, 0,     { { 0x03f0, 0x86 }, { 0x03f1, 0x13 },
                                    { 0x03f2, 0x23 } },
       0x0100, 0x01,

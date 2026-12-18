@@ -289,9 +289,15 @@ static const ImageSensorLineTime image_sensor_ov9712_line = {
  * GC8613A (PRJ010 driver): the 2-lane modes run one pixel clock (HTS x VTS x
  * FPS = 54 MHz, 1200 x 2250 x 20 and 800 x 2250 x 30 and 800 x 4500 x 15),
  * the 4-lane one another (632 x 4628 x 30); 0x0114 tells them apart, 0x01
- * and 0x03. The rate is lines a second at the line length shown
+ * and 0x03. The rate is lines a second at the line length shown.
+ *
+ * The SigmaStar Infinity6C's GC8613 driver runs its one mode, 3840x2160 on
+ * 4 lanes, with 0x0114 = 0x03 too, but at 800 x 2250 x 30 (its line time is
+ * 14.814 us): a mode of that part alone, so that the Ingenic drivers' 4-lane
+ * mode keeps its rate
  */
 static const ImageSensorLineMode image_sensor_gc8613a_line_modes[] = {
+    { IMAGE_SENSOR_PART_I6C, 800, 67500, { 0x03 } },
     { IMAGE_SENSOR_PART_NONE, 800, 67500, { 0x01 } },
     { IMAGE_SENSOR_PART_NONE, 632, 138840, { 0x03 } },
 };
