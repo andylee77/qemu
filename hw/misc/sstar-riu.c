@@ -34,6 +34,8 @@
  *   L3 bridge (0x1022) 0x10   MIU pipe flush status; bit 12 (done) always
  *                             reads 1, as a model's stores land in order
  *   CPU PLL (0x1032) 0x5D     bit 0 (LPF done) always reads 1
+ *   UTMI (0x1421) 0x1E        USB PHY calibration; bit 1 (CA_END) always
+ *                             reads 1, with the result in bits 15:4
  *   PM_SLEEP (0x000E) 0x2E    a write whose low byte is 0x79 resets the
  *                             chip
  */
@@ -60,6 +62,7 @@
 #define BANK_L3BRIDGE           0x1022
 #define BANK_MIUPLL             0x1031
 #define BANK_CPUPLL             0x1032
+#define BANK_UTMI               0x1421
 #define BANK_MIU_PROTECT        0x1659
 
 #define PM_SLEEP_RESET          IDX(BANK_PM_SLEEP, 0x2e)
@@ -68,6 +71,8 @@
 #define L3_FLUSH_STATUS_VAL     0x7f00      /* bit 12: done */
 #define CPUPLL_LPF_STATUS       IDX(BANK_CPUPLL, 0x5d)
 #define CPUPLL_LPF_DONE         0x0001
+#define UTMI_CAL                IDX(BANK_UTMI, 0x1e)
+#define UTMI_CAL_END            0x0002
 #define MAILBOX_PARTNAME        IDX(BANK_MAILBOX, 0x0f)
 #define MIU_PROTECT_DDR_SIZE    IDX(BANK_MIU_PROTECT, 0x0d)
 
@@ -91,6 +96,8 @@ static const struct {
     { IDX(BANK_CPUPLL, 0x19), 0x0001 },
     { IDX(BANK_CPUPLL, 0x60), 0x1eb8 },
     { IDX(BANK_CPUPLL, 0x61), 0x0045 },
+    /* USB PHY calibration result, bits 15:4 */
+    { IDX(BANK_UTMI, 0x1e), 0x69a0 },
 };
 
 static uint16_t riu_reg_read(SStarRiuState *s, uint32_t idx)
@@ -100,6 +107,8 @@ static uint16_t riu_reg_read(SStarRiuState *s, uint32_t idx)
         return L3_FLUSH_STATUS_VAL;
     case CPUPLL_LPF_STATUS:
         return s->regs[idx] | CPUPLL_LPF_DONE;
+    case UTMI_CAL:
+        return s->regs[idx] | UTMI_CAL_END;
     default:
         return s->regs[idx];
     }
