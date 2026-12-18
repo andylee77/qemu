@@ -16,6 +16,12 @@
  * the frame's end (VIF source 1, ISP output done, scaler frame done),
  * counts in the ISP's frame counters, and completes a CMDQ wait on
  * SC_LV_TRIG0. A disabled VIF channel or ISP stops the frames there.
+ *
+ * At a frame's end the scaler writes the sensor's picture, NV12, into
+ * each enabled output port's luma and chroma blocks (bank 0x1253 + port,
+ * the enable in bank 0x125D reg 0x03) with the block's pitch, and the
+ * ISP its AE statistics (bank 0x131B) as a mid-grey scene. With the MIU
+ * MMU off, MIU addresses are the DRAM's offsets.
  */
 
 #include "qemu/osdep.h"
@@ -65,6 +71,17 @@
 #define RING_MIU            0x00100000
 #define JOB                 0x121E
 #define FENCE               0x58
+
+#define PORT(p, r)          REG(0x1253 + (p), (r))
+#define PORT_EN             REG(0x125D, 0x03)
+#define OUT_Y               0x00400000
+#define OUT_C               0x00410000
+#define OUT_W               64
+#define OUT_H               32
+#define OUT_PITCH           128
+
+#define STA(r)              REG(0x131B, (r))
+#define AE_MIU              0x00500000
 
 #define MS                  1000000LL
 #define FRAME               33333333LL      /* 30 frames a second */
@@ -228,6 +245,83 @@ static void test_cmdq_trigger(void)
     qtest_quit(qts);
 }
 
+static void port_block(QTestState *qts, int k, uint32_t addr, int lines)
+{
+    int r = k * 0x20;
+
+    qtest_writew(qts, PORT(0, r + 0x02), OUT_PITCH / 16);
+    qtest_writew(qts, PORT(0, r + 0x03), lines);
+    qtest_writew(qts, PORT(0, r + 0x05), OUT_W);
+    qtest_writew(qts, PORT(0, r + 0x06), addr >> 4 & 0xffff);
+    qtest_writew(qts, PORT(0, r + 0x07), addr >> 20);
+}
+
+static void test_output(void)
+{
+    QTestState *qts = video_start();
+    uint8_t row[OUT_PITCH];
+    bool any = false;
+
+    port_block(qts, 0, OUT_Y, OUT_H);
+    port_block(qts, 1, OUT_C, OUT_H / 2);
+    qtest_memset(qts, DRAM + OUT_Y, 0xaa, OUT_PITCH * OUT_H);
+    qtest_memset(qts, DRAM + OUT_C, 0xaa, OUT_PITCH * OUT_H);
+
+    /* Not enabled: nothing written */
+    qtest_clock_step(qts, 101 * MS + FRAME);
+    qtest_memread(qts, DRAM + OUT_Y, row, OUT_PITCH);
+    g_assert_cmpuint(row[0], ==, 0xaa);
+
+    /* Enabled: each line's width, not the pitch's rest */
+    qtest_writew(qts, PORT_EN, 0x11);
+    qtest_clock_step(qts, FRAME);
+    for (int y = 0; y < OUT_H; y++) {
+        qtest_memread(qts, DRAM + OUT_Y + y * OUT_PITCH, row, OUT_PITCH);
+        for (int x = 0; x < OUT_W; x++) {
+            any |= row[x] != 0xaa;
+        }
+        g_assert_cmpuint(row[OUT_W], ==, 0xaa);
+        g_assert_cmpuint(row[OUT_PITCH - 1], ==, 0xaa);
+    }
+    g_assert_true(any);
+    any = false;
+    for (int y = 0; y < OUT_H / 2; y++) {
+        qtest_memread(qts, DRAM + OUT_C + y * OUT_PITCH, row, OUT_PITCH);
+        for (int x = 0; x < OUT_W; x++) {
+            any |= row[x] != 0xaa;
+        }
+        g_assert_cmpuint(row[OUT_W], ==, 0xaa);
+    }
+    g_assert_true(any);
+    qtest_memread(qts, DRAM + OUT_C + OUT_H / 2 * OUT_PITCH, row, OUT_PITCH);
+    g_assert_cmpuint(row[0], ==, 0xaa);
+    qtest_quit(qts);
+}
+
+static void test_statistics(void)
+{
+    QTestState *qts = video_start();
+    uint8_t ae[0x1000];
+
+    qtest_writew(qts, STA(0x08), AE_MIU >> 4 & 0xffff);
+    qtest_writew(qts, STA(0x09), AE_MIU >> 20);
+    qtest_memset(qts, DRAM + AE_MIU, 0, sizeof(ae) + 16);
+
+    /* AE off: nothing */
+    qtest_clock_step(qts, 101 * MS + FRAME);
+    qtest_memread(qts, DRAM + AE_MIU, ae, sizeof(ae));
+    g_assert_cmpuint(ae[0], ==, 0);
+
+    qtest_writew(qts, STA(0x02), 0x1111);
+    qtest_clock_step(qts, FRAME);
+    qtest_memread(qts, DRAM + AE_MIU, ae, sizeof(ae));
+    for (int i = 0; i < sizeof(ae); i++) {
+        g_assert_cmpuint(ae[i], ==, 0x80);
+    }
+    g_assert_cmpuint(qtest_readb(qts, DRAM + AE_MIU + sizeof(ae)), ==, 0);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -236,6 +330,8 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/video/rate", test_rate);
     qtest_add_func("/sigmastar-i6c/video/gates", test_gates);
     qtest_add_func("/sigmastar-i6c/video/cmdq_trigger", test_cmdq_trigger);
+    qtest_add_func("/sigmastar-i6c/video/output", test_output);
+    qtest_add_func("/sigmastar-i6c/video/statistics", test_statistics);
 
     return g_test_run();
 }
