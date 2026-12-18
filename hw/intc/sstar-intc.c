@@ -20,7 +20,8 @@
  *
  * FIQ group, lines 0 to 31, to GIC SPI 160 + k: latched. A rising edge of
  * the input (a falling one where the polarity bit is set) sets a request
- * that holds until a 1 is written to its clear bit. A request drives its
+ * that holds until a 1 is written to its clear bit; a change of polarity
+ * is not an edge. A request drives its
  * SPI while the line's mask bit is clear.
  *   0x44-0x45  mask (1 = masked)
  *   0x48-0x49  polarity (1 = falling edge)
@@ -60,12 +61,6 @@ static uint64_t intc_reg64(SStarIntcState *s, unsigned reg)
     return intc_reg32(s, reg) | (uint64_t)intc_reg32(s, reg + 2) << 32;
 }
 
-/* The FIQ inputs as the edge detector sees them, polarity applied */
-static uint32_t intc_fiq_active(SStarIntcState *s)
-{
-    return s->fiq_level ^ intc_reg32(s, REG_FIQ_POL);
-}
-
 static void intc_update(SStarIntcState *s)
 {
     uint64_t irq = (s->irq_level[0] ^ intc_reg64(s, REG_IRQ_POL)) &
@@ -80,10 +75,14 @@ static void intc_update(SStarIntcState *s)
     }
 }
 
-/* Latch the FIQ lines that went active since @before */
+/* Latch the FIQ lines whose input made the edge their polarity selects */
 static void intc_fiq_edges(SStarIntcState *s, uint32_t before)
 {
-    s->fiq_latch |= intc_fiq_active(s) & ~before;
+    uint32_t rose = s->fiq_level & ~before;
+    uint32_t fell = before & ~s->fiq_level;
+    uint32_t pol = intc_reg32(s, REG_FIQ_POL);
+
+    s->fiq_latch |= (rose & ~pol) | (fell & pol);
 }
 
 static void sstar_intc_set_irq(void *opaque, int n, int level)
@@ -95,7 +94,7 @@ static void sstar_intc_set_irq(void *opaque, int n, int level)
 
         *w = deposit64(*w, n % 64, 1, !!level);
     } else {
-        uint32_t before = intc_fiq_active(s);
+        uint32_t before = s->fiq_level;
 
         n -= SSTAR_INTC_FIQ_BASE;
         s->fiq_level = deposit32(s->fiq_level, n, 1, !!level);
@@ -127,15 +126,11 @@ static void sstar_intc_write(void *opaque, hwaddr addr, uint64_t value,
     unsigned reg = SSTAR_INTC_REG_FIRST + SSTAR_RIU_REG(addr);
     uint16_t v = sstar_riu_slot_write(intc_is_clear_reg(reg) ? 0 :
                                       s->regs[R(reg)], addr, size, value);
-    uint32_t before = intc_fiq_active(s);
 
     if (intc_is_clear_reg(reg)) {
         s->fiq_latch &= ~((uint32_t)v << ((reg - REG_FIQ_CLR) * 16));
     } else {
         s->regs[R(reg)] = v;
-        if (reg == REG_FIQ_POL || reg == REG_FIQ_POL + 1) {
-            intc_fiq_edges(s, before);
-        }
     }
     intc_update(s);
 }
