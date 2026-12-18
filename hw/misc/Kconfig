@@ -359,9 +359,14 @@ config INGENIC_AVPU
     bool
     select INGENIC_HOLD
     select INGENIC_AVPU_H264
+    select INGENIC_AVPU_JPEG
 
 # The H.264 coder (slice data and NAL escaping), for any encoder model
 config INGENIC_AVPU_H264
+    bool
+
+# The baseline JPEG coder (DCT, quantizer, Huffman scan), for any encoder
+config INGENIC_AVPU_JPEG
     bool
 
 config INGENIC_HELIX
