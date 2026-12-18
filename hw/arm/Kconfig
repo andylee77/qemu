@@ -772,7 +772,10 @@ config SIGMASTAR_I6C
     select SSTAR_FCIE
     select SSTAR_FSP
     select SSTAR_INTC
+    select SSTAR_MIIC
     select SSTAR_RIU
+    select IMAGE_SENSOR
+    select OR_IRQ
     select SSTAR_RTCPWC
     select SSTAR_URDMA
     select SSTAR_TIMER

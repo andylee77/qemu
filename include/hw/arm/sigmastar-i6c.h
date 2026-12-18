@@ -14,6 +14,8 @@
 #include "target/arm/cpu.h"
 #include "hw/char/sstar-urdma.h"
 #include "hw/dma/sstar-bdma.h"
+#include "hw/i2c/sstar-miic.h"
+#include "hw/core/or-irq.h"
 #include "hw/intc/arm_gicv3.h"
 #include "hw/intc/sstar-intc.h"
 #include "hw/misc/sstar-aesdma.h"
@@ -61,6 +63,7 @@
 
 #define I6C_NUM_UARTS       3
 #define I6C_NUM_BDMA        2
+#define I6C_NUM_MIIC        3
 
 #define TYPE_SIGMASTAR_I6C_MACHINE MACHINE_TYPE_NAME("sigmastar-i6c")
 OBJECT_DECLARE_TYPE(SigmaStarI6CMachineState, SigmaStarI6CMachineClass,
@@ -89,6 +92,8 @@ struct SigmaStarI6CMachineState {
     SStarRtcpwcState rtcpwc;
     SStarAesdmaState aesdma;
     SStarUhcState uhc;
+    SStarMiicState miic[I6C_NUM_MIIC];
+    OrIRQState miic_irq;
     MemoryRegion imi;
     MemoryRegion *dram_alias;
     MemoryRegion uart_usr[I6C_NUM_UARTS];
