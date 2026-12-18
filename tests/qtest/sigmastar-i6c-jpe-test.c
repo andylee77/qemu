@@ -1,0 +1,314 @@
+/*
+ * QTest testcase for the SigmaStar Infinity6C's JPEG encoder (JPE)
+ *
+ * Copyright (c) 2026 andylee77 <andylee77@users.noreply.github.com>
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+/*
+ * The JPE's registers at bank 0x1232 (main intc IRQ 29), with the MIU MMU
+ * off (MIU addresses are the DRAM's offsets). A 64x32 NV12 picture with
+ * its quantisation tables in memory is coded into an output buffer: the
+ * scan and EOI from OUT_START on, the bytes before it left alone; at the
+ * end reg 0x00 bit 0 clears, IRQ_STATUS bit 0 raises the interrupt until
+ * it is cleared, regs 0x63-0x68 hold OUT_START, the last 16-byte unit and
+ * the byte count, and the result record at reg 0x60's address holds the
+ * status, the start, the end, the cycles and the count. 4:2:2 and 4:2:0
+ * scans of a picture whose chroma varies by row differ. An output buffer
+ * too small gets nothing and status bit 4. A CMDQ job waiting on
+ * JPE0_TRIG (group B slot 0) goes on when the picture is done.
+ */
+
+#include "qemu/osdep.h"
+#include "libqtest.h"
+
+#define RIU                 0x1F000000
+#define REG(bank, r)        (RIU + (bank) * 0x200 + (r) * 4)
+#define FIELD(bank, r)      ((bank) * 0x80 + (r))
+#define INTC_IRQ_MASK(k)    REG(0x1009, 0x54 + (k) / 16)
+#define SPI_IRQ(k)          (32 + (k))
+#define JPE_LINE            29
+
+#define JPE_BANK            0x1232
+#define JPE(r)              REG(JPE_BANK, (r))
+#define CTRL                0x00
+#define WIDTH               0x01
+#define HEIGHT              0x02
+#define MODE                0x03
+#define IN_Y                0x08
+#define IN_C                0x0a
+#define Y_PITCH             0x0c
+#define C_PITCH             0x0d
+#define IRQ_MASK            0x20
+#define IRQ_CLR             0x21
+#define IRQ_STATUS          0x22
+#define IRQ_MASK2           0x28
+#define IRQ_CLR2            0x29
+#define QTABLE              0x40
+#define OUT_ROOM            0x49
+#define OUTBUF_CTRL         0x50
+#define OUT_START           0x51
+#define OUT_END             0x53
+#define RECORD              0x60
+#define RES_START           0x63
+#define RES_END             0x65
+#define RES_COUNT           0x67
+
+#define DONE                0x0001
+#define OFLOW               0x0010
+
+#define DRAM                0x20000000
+#define SRC                 0x00400000
+#define TABLES              0x00500000
+#define REC                 0x00500100
+#define OUT                 0x00600000
+#define ROOM                0x280
+#define OUT_SIZE            0x10000
+#define W                   64
+#define H                   32
+
+/* CMDQ engine 4 (group B), its trigger bus slot 0 on JPE0_TRIG */
+#define CMDQ4(r)            REG(0x1126, (r))
+#define RING_MIU            0x00100000
+#define RING_SIZE           0x1000
+#define WRITE(f, v, keep)   (0x10000000ULL << 32 | (uint64_t)(f) << 32 | \
+                             (uint32_t)(v) << 16 | (keep))
+#define WAIT(slots)         (0x20000000ULL << 32 | (~(slots) & 0xffff))
+#define NOP                 0ULL
+#define DUMMY               0x78
+#define JPE0_TRIG           12
+
+static void set_addr(QTestState *qts, int reg, uint64_t a)
+{
+    qtest_writew(qts, JPE(reg), a >> 4 & 0xffff);
+    qtest_writew(qts, JPE(reg + 1), a >> 20);
+}
+
+static uint32_t get32(QTestState *qts, int reg)
+{
+    return qtest_readw(qts, JPE(reg)) |
+           (uint32_t)qtest_readw(qts, JPE(reg + 1)) << 16;
+}
+
+static QTestState *jpe_start(void)
+{
+    QTestState *qts = qtest_init("-machine ssc377d");
+    uint8_t qt[0x100];
+
+    qtest_irq_intercept_in(qts, "/machine/gic");
+    qtest_writew(qts, INTC_IRQ_MASK(JPE_LINE),
+                 0xffff & ~(1 << (JPE_LINE % 16)));
+
+    /* The source: a ramp in luma, chroma changing by row */
+    for (int y = 0; y < H; y++) {
+        uint8_t row[W];
+
+        for (int x = 0; x < W; x++) {
+            row[x] = 16 + x * 2 + y;
+        }
+        qtest_memwrite(qts, DRAM + SRC + y * W, row, W);
+    }
+    for (int y = 0; y < H / 2; y++) {
+        qtest_memset(qts, DRAM + SRC + W * H + y * W, 64 + y * 8, W);
+    }
+    /* The tables: luma then chroma, zigzag order */
+    for (int i = 0; i < sizeof(qt); i++) {
+        qt[i] = i < 64 ? 4 + i / 4 : 8 + (i - 64) / 4;
+    }
+    qtest_memwrite(qts, DRAM + TABLES, qt, sizeof(qt));
+
+    qtest_memset(qts, DRAM + OUT, 0xaa, OUT_SIZE);
+    qtest_writew(qts, JPE(WIDTH), W);
+    qtest_writew(qts, JPE(HEIGHT), H);
+    set_addr(qts, IN_Y, SRC);
+    set_addr(qts, IN_C, SRC + W * H);
+    qtest_writew(qts, JPE(Y_PITCH), W / 16);
+    qtest_writew(qts, JPE(C_PITCH), W / 16);
+    qtest_writew(qts, JPE(IRQ_MASK), 0);
+    qtest_writew(qts, JPE(IRQ_MASK2), 0x3e);
+    qtest_writew(qts, JPE(QTABLE), 1);
+    set_addr(qts, QTABLE + 1, TABLES);
+    qtest_writew(qts, JPE(OUT_ROOM), ROOM);
+    qtest_writew(qts, JPE(OUTBUF_CTRL), 1);
+    set_addr(qts, OUT_START, OUT + ROOM);
+    set_addr(qts, OUT_END, OUT + OUT_SIZE - 16);
+    qtest_writew(qts, JPE(RECORD), 1);
+    set_addr(qts, RECORD + 1, REC);
+    return qts;
+}
+
+/* The reset pulse, the interrupt state cleared, then the start */
+static void fire(QTestState *qts, uint16_t mode)
+{
+    qtest_writew(qts, JPE(IRQ_CLR), 0x1f);
+    qtest_writew(qts, JPE(IRQ_CLR2), 0x1f);
+    qtest_writew(qts, JPE(MODE), mode);
+    qtest_writew(qts, JPE(CTRL), 0x0000);
+    qtest_writew(qts, JPE(CTRL), 0x0002);
+    qtest_writew(qts, JPE(CTRL), 0x0003);
+}
+
+/* Wait for the picture's end; the status, 0 if none comes */
+static uint16_t wait_end(QTestState *qts)
+{
+    for (int i = 0; i < 2000; i++) {
+        uint16_t st = qtest_readw(qts, JPE(IRQ_STATUS));
+
+        if (st) {
+            return st;
+        }
+        g_usleep(5000);
+    }
+    return 0;
+}
+
+/* The picture's bytes: no marker but stuffing inside, EOI at the end */
+static uint32_t check_scan(QTestState *qts)
+{
+    uint32_t len = get32(qts, RES_COUNT);
+    g_autofree uint8_t *b = g_malloc(len);
+    uint8_t room[ROOM];
+
+    g_assert_cmpuint(len, >, 2);
+    g_assert_cmpuint(len, <, OUT_SIZE - ROOM);
+    qtest_memread(qts, DRAM + OUT + ROOM, b, len);
+    for (uint32_t i = 0; i + 2 < len; i++) {
+        if (b[i] == 0xff) {
+            g_assert_cmphex(b[i + 1], ==, 0);
+        }
+    }
+    g_assert_cmphex(b[len - 2], ==, 0xff);
+    g_assert_cmphex(b[len - 1], ==, 0xd9);
+    g_assert_cmphex(qtest_readb(qts, DRAM + OUT + ROOM + len), ==, 0xaa);
+    qtest_memread(qts, DRAM + OUT, room, ROOM);
+    for (int i = 0; i < ROOM; i++) {
+        g_assert_cmphex(room[i], ==, 0xaa);
+    }
+    return len;
+}
+
+static void test_regs(void)
+{
+    QTestState *qts = qtest_init("-machine ssc377d");
+
+    qtest_writew(qts, JPE(0x45), 0x1234);
+    g_assert_cmphex(qtest_readw(qts, JPE(0x45)), ==, 0x1234);
+    qtest_writew(qts, JPE(IRQ_CLR), 0x1f);
+    g_assert_cmphex(qtest_readw(qts, JPE(IRQ_CLR)), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, JPE(IRQ_STATUS)), ==, 0);
+    /* Out of reset, not started */
+    qtest_writew(qts, JPE(CTRL), 0x00f2);
+    g_assert_cmphex(qtest_readw(qts, JPE(CTRL)), ==, 0x00f2);
+    qtest_quit(qts);
+}
+
+static void test_picture(void)
+{
+    QTestState *qts = jpe_start();
+    uint32_t len, rec[5];
+
+    fire(qts, 0x0010);
+    g_assert_cmphex(wait_end(qts), ==, DONE);
+    g_assert_true(qtest_get_irq(qts, SPI_IRQ(JPE_LINE)));
+    g_assert_cmphex(qtest_readw(qts, JPE(CTRL)), ==, 0x0002);
+
+    len = check_scan(qts);
+    g_assert_cmphex(get32(qts, RES_START), ==, (OUT + ROOM) >> 4);
+    g_assert_cmphex(get32(qts, RES_END), ==, (OUT + ROOM + len - 1) >> 4);
+
+    for (int i = 0; i < ARRAY_SIZE(rec); i++) {
+        rec[i] = qtest_readl(qts, DRAM + REC + i * 4);
+    }
+    g_assert_cmphex(rec[0], ==, DONE);
+    g_assert_cmphex(rec[1], ==, (OUT + ROOM) >> 4);
+    g_assert_cmphex(rec[2], ==, (OUT + ROOM + len - 1) >> 4);
+    g_assert_cmpuint(rec[4], ==, len);
+
+    /* Masked, then cleared */
+    qtest_writew(qts, JPE(IRQ_MASK), 0x3f);
+    g_assert_false(qtest_get_irq(qts, SPI_IRQ(JPE_LINE)));
+    qtest_writew(qts, JPE(IRQ_MASK), 0);
+    g_assert_true(qtest_get_irq(qts, SPI_IRQ(JPE_LINE)));
+    qtest_writew(qts, JPE(IRQ_CLR), DONE);
+    g_assert_cmphex(qtest_readw(qts, JPE(IRQ_STATUS)), ==, 0);
+    g_assert_false(qtest_get_irq(qts, SPI_IRQ(JPE_LINE)));
+    qtest_quit(qts);
+}
+
+static void test_sampling(void)
+{
+    QTestState *qts = jpe_start();
+    uint32_t len422, len420;
+
+    fire(qts, 0x0010);
+    g_assert_cmphex(wait_end(qts), ==, DONE);
+    len422 = check_scan(qts);
+
+    qtest_memset(qts, DRAM + OUT, 0xaa, OUT_SIZE);
+    fire(qts, 0x0000);
+    g_assert_cmphex(wait_end(qts), ==, DONE);
+    len420 = check_scan(qts);
+    /* twice the chroma blocks */
+    g_assert_cmpuint(len422, >, len420);
+    qtest_quit(qts);
+}
+
+static void test_overflow(void)
+{
+    QTestState *qts = jpe_start();
+
+    set_addr(qts, OUT_END, OUT + ROOM);
+    fire(qts, 0x0010);
+    g_assert_cmphex(wait_end(qts), ==, OFLOW);
+    g_assert_true(qtest_get_irq(qts, SPI_IRQ(JPE_LINE)));
+    g_assert_cmphex(qtest_readb(qts, DRAM + OUT + ROOM), ==, 0xaa);
+    qtest_quit(qts);
+}
+
+static void test_cmdq(void)
+{
+    QTestState *qts = jpe_start();
+    uint64_t cmds[] = {
+        WAIT(1 << 0),
+        WRITE(FIELD(0x1126, DUMMY), 0x5a5a, 0),
+    };
+    uint32_t wp = RING_MIU;
+
+    qtest_writew(qts, CMDQ4(0x60), 0x0100 | JPE0_TRIG);
+    qtest_writew(qts, CMDQ4(0x04), RING_MIU >> 4 & 0xffff);
+    qtest_writew(qts, CMDQ4(0x05), RING_MIU >> 20);
+    qtest_writew(qts, CMDQ4(0x06), (RING_MIU + RING_SIZE - 16) >> 4 & 0xffff);
+    qtest_writew(qts, CMDQ4(0x07), (RING_MIU + RING_SIZE - 16) >> 20);
+    qtest_writew(qts, CMDQ4(0x02), 0x0004);
+    qtest_writew(qts, CMDQ4(0x31), 0);
+    qtest_writew(qts, CMDQ4(0x31), 1);
+    for (int i = 0; i < ARRAY_SIZE(cmds); i++, wp += 8) {
+        qtest_writel(qts, DRAM + wp, cmds[i]);
+        qtest_writel(qts, DRAM + wp + 4, cmds[i] >> 32);
+    }
+    qtest_writew(qts, CMDQ4(0x08), wp >> 4 & 0xffff);
+    qtest_writew(qts, CMDQ4(0x09), wp >> 20);
+    qtest_writew(qts, CMDQ4(0x03), 0x0002);
+    qtest_clock_step(qts, 1);
+    g_assert_cmphex(qtest_readw(qts, CMDQ4(DUMMY)), ==, 0);
+
+    fire(qts, 0x0010);
+    g_assert_cmphex(wait_end(qts), ==, DONE);
+    qtest_clock_step(qts, 1);
+    g_assert_cmphex(qtest_readw(qts, CMDQ4(DUMMY)), ==, 0x5a5a);
+    qtest_quit(qts);
+}
+
+int main(int argc, char **argv)
+{
+    g_test_init(&argc, &argv, NULL);
+
+    qtest_add_func("/sigmastar-i6c/jpe/regs", test_regs);
+    qtest_add_func("/sigmastar-i6c/jpe/picture", test_picture);
+    qtest_add_func("/sigmastar-i6c/jpe/sampling", test_sampling);
+    qtest_add_func("/sigmastar-i6c/jpe/overflow", test_overflow);
+    qtest_add_func("/sigmastar-i6c/jpe/cmdq", test_cmdq);
+
+    return g_test_run();
+}

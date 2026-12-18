@@ -19,7 +19,8 @@
  *
  * At a frame's end the scaler writes the sensor's picture, NV12, into
  * each enabled output port's luma and chroma blocks (bank 0x1253 + port,
- * each block's enable in its reg 0x00) with the block's pitch, and the
+ * each block's enable in its reg 0x00) with the block's pitch, the ring
+ * port and a frame port alike, and the
  * ISP its AE statistics (bank 0x131B) as a mid-grey scene. With the MIU
  * MMU off, MIU addresses are the DRAM's offsets.
  */
@@ -299,6 +300,55 @@ static void test_output(void)
     qtest_quit(qts);
 }
 
+/*
+ * A frame port (port 1, reg 0x00 without bit 15): written while the
+ * job's enables are set, left alone once they are cleared
+ */
+static void test_frame_port(void)
+{
+    QTestState *qts = video_start();
+    uint8_t row[OUT_PITCH];
+    bool any = false;
+
+    for (int k = 0; k < 2; k++) {
+        uint32_t addr = k ? OUT_C : OUT_Y;
+        int r = k * 0x20;
+
+        qtest_writew(qts, PORT(1, r + 0x02), OUT_PITCH / 16);
+        qtest_writew(qts, PORT(1, r + 0x03), k ? OUT_H / 2 : OUT_H);
+        qtest_writew(qts, PORT(1, r + 0x04), OUT_PITCH / 16);
+        qtest_writew(qts, PORT(1, r + 0x05), OUT_W);
+        qtest_writew(qts, PORT(1, r + 0x06), addr >> 4 & 0xffff);
+        qtest_writew(qts, PORT(1, r + 0x07), addr >> 20);
+        qtest_writew(qts, PORT(1, r + 0x00), PORT_EN);
+    }
+    qtest_memset(qts, DRAM + OUT_Y, 0xaa, OUT_PITCH * OUT_H);
+    qtest_memset(qts, DRAM + OUT_C, 0xaa, OUT_PITCH * OUT_H);
+    qtest_clock_step(qts, 101 * MS + FRAME);
+    for (int y = 0; y < OUT_H; y++) {
+        qtest_memread(qts, DRAM + OUT_Y + y * OUT_PITCH, row, OUT_PITCH);
+        for (int x = 0; x < OUT_W; x++) {
+            any |= row[x] != 0xaa;
+        }
+        g_assert_cmpuint(row[OUT_W], ==, 0xaa);
+    }
+    g_assert_true(any);
+    qtest_memread(qts, DRAM + OUT_C, row, OUT_PITCH);
+    g_assert_cmpuint(row[0], !=, 0xaa);
+
+    /* The next job gives the port no buffer */
+    qtest_writew(qts, PORT(1, 0x00), 0);
+    qtest_writew(qts, PORT(1, 0x20), 0);
+    qtest_memset(qts, DRAM + OUT_Y, 0xaa, OUT_PITCH * OUT_H);
+    qtest_memset(qts, DRAM + OUT_C, 0xaa, OUT_PITCH * OUT_H);
+    qtest_clock_step(qts, 2 * FRAME);
+    qtest_memread(qts, DRAM + OUT_Y, row, OUT_PITCH);
+    g_assert_cmpuint(row[0], ==, 0xaa);
+    qtest_memread(qts, DRAM + OUT_C, row, OUT_PITCH);
+    g_assert_cmpuint(row[0], ==, 0xaa);
+    qtest_quit(qts);
+}
+
 static void test_statistics(void)
 {
     QTestState *qts = video_start();
@@ -332,6 +382,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/video/gates", test_gates);
     qtest_add_func("/sigmastar-i6c/video/cmdq_trigger", test_cmdq_trigger);
     qtest_add_func("/sigmastar-i6c/video/output", test_output);
+    qtest_add_func("/sigmastar-i6c/video/frame_port", test_frame_port);
     qtest_add_func("/sigmastar-i6c/video/statistics", test_statistics);
 
     return g_test_run();
