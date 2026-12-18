@@ -19,6 +19,7 @@
 #include "hw/intc/arm_gicv3.h"
 #include "hw/intc/sstar-intc.h"
 #include "hw/misc/sstar-aesdma.h"
+#include "hw/misc/sstar-cmdq.h"
 #include "hw/misc/sstar-fsp.h"
 #include "hw/misc/sstar-miu-mmu.h"
 #include "hw/misc/sstar-riu.h"
@@ -96,6 +97,7 @@ struct SigmaStarI6CMachineState {
     SStarMiicState miic[I6C_NUM_MIIC];
     SStarMiuMmuState miu_mmu;
     MemoryRegion miu_cpu;
+    SStarCmdqState cmdq;
     OrIRQState miic_irq;
     MemoryRegion imi;
     MemoryRegion *dram_alias;

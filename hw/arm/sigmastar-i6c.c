@@ -23,7 +23,9 @@
  *               at banks 0x1510 and 0x1518, the RTC at PM bank 0x0034,
  *               the crypto engine at bank 0x1122, the USB host
  *               (EHCI) at bank 0x1424 and its PHY at 0x1421, the
- *               I2C masters (MIIC) at banks 0x1114 to 0x1116
+ *               I2C masters (MIIC) at banks 0x1114 to 0x1116, the
+ *               command queues (CMDQ) at 0x1120, 0x1123-0x1129 and
+ *               0x1360-0x1363, the MIU MMU at 0x1659
  *   0x1F343C00  the EMAC's 32-bit register view
  *   0x20000000  DRAM (MIU0), the part's in-package size, repeated up to
  *   0x50000000  the rest of the decode, through the MIU MMU's table
@@ -427,9 +429,38 @@ static void i6c_miu_mmu_init(SigmaStarI6CMachineState *s,
 }
 
 /* The bus masters' view of memory, through the MIU MMU */
-static G_GNUC_UNUSED MemoryRegion *i6c_miu(SigmaStarI6CMachineState *s)
+static MemoryRegion *i6c_miu(SigmaStarI6CMachineState *s)
 {
     return sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->miu_mmu), 1);
+}
+
+/*
+ * The command queues: twelve engines on their RIU banks, one main intc
+ * line per group of four (IRQ 17, 45, 50). Their rings are in the MIU
+ * MMU's view; their writes reach the RIU through the CPU's map.
+ */
+static const int i6c_cmdq_lines[SSTAR_CMDQ_NUM_GROUPS] = { 17, 45, 50 };
+
+static void i6c_cmdq_init(SigmaStarI6CMachineState *s)
+{
+    SysBusDevice *sbd;
+
+    object_initialize_child(OBJECT(s), "cmdq", &s->cmdq, TYPE_SSTAR_CMDQ);
+    sbd = SYS_BUS_DEVICE(&s->cmdq);
+    object_property_set_link(OBJECT(sbd), "miu", OBJECT(i6c_miu(s)),
+                             &error_abort);
+    object_property_set_link(OBJECT(sbd), "bus",
+                             OBJECT(get_system_memory()), &error_abort);
+    qdev_prop_set_uint64(DEVICE(sbd), "riu-base", I6C_RIU_BASE);
+    sysbus_realize(sbd, &error_fatal);
+    for (int i = 0; i < SSTAR_CMDQ_NUM_ENGINES; i++) {
+        memory_region_add_subregion_overlap(get_system_memory(),
+                                            I6C_RIU_REG(sstar_cmdq_bank(i), 0),
+                                            sysbus_mmio_get_region(sbd, i), 1);
+    }
+    for (int g = 0; g < SSTAR_CMDQ_NUM_GROUPS; g++) {
+        sysbus_connect_irq(sbd, g, i6c_intc_line(s, false, i6c_cmdq_lines[g]));
+    }
 }
 
 /* The UARTs' MPLL clock, 172.8 MHz */
@@ -762,6 +793,7 @@ static void i6c_init(MachineState *machine)
     i6c_uhc_init(s);
     i6c_miic_init(s);
     i6c_miu_mmu_init(s, machine);
+    i6c_cmdq_init(s);
     /*
      * Below the flash window the bus answers: the vendor U-Boot reads
      * address 0 (a NULL string) and goes on. What is there, the boot

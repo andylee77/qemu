@@ -1,4 +1,14 @@
 # See docs/devel/tracing.rst for syntax documentation.
+# sstar-cmdq.c
+sstar_cmdq_kick(int engine, uint64_t rp, uint64_t wp) "engine %d rp 0x%" PRIx64 " wp 0x%" PRIx64
+sstar_cmdq_cmd(int engine, uint64_t at, uint32_t w1, uint32_t w0) "engine %d @0x%" PRIx64 " 0x%08x 0x%08x"
+sstar_cmdq_block(int engine, uint32_t w1, uint32_t w0) "engine %d holds at 0x%08x 0x%08x"
+sstar_cmdq_idle(int engine, uint64_t rp) "engine %d idle at 0x%" PRIx64
+sstar_cmdq_timeout(int engine, uint32_t w1, uint32_t w0) "engine %d timed out at 0x%08x 0x%08x"
+sstar_cmdq_halt(int engine, uint64_t rp, const char *why) "engine %d halts at 0x%" PRIx64 ": %s"
+sstar_cmdq_reset(int engine, uint64_t rp) "engine %d reset, rp 0x%" PRIx64
+sstar_cmdq_event(int n) "source %d"
+
 
 # sstar-miu-mmu.c
 sstar_miu_mmu_ctrl(uint16_t ctrl) "ctrl 0x%04x"

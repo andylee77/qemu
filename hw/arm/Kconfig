@@ -768,6 +768,7 @@ config SIGMASTAR_I6C
     select SERIAL_MM
     select SSTAR_AESDMA
     select SSTAR_BDMA
+    select SSTAR_CMDQ
     select SSTAR_EMAC
     select SSTAR_FCIE
     select SSTAR_FSP
