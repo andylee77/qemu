@@ -57,7 +57,9 @@
  * the SPS and PPS in front of it every GOP (ENC_SET_PARAM's 0x150), P
  * pictures referring to the picture before, at the size ENC_SET_PARAM
  * gave (0x11C, width in bits 15:0, height in 31:16). A source taller
- * than that size is scaled down to it. A source in a buffer no device
+ * than that size is scaled down to it. A source at the base of the
+ * scaler's ring (the "scl" link) is the frame the scaler last put in the
+ * ring, whole, whatever the ring's depth. A source in a buffer no device
  * fills, of the size of the last picture read and named by another
  * instance (the second stream, bound to the first channel's output), is
  * given that picture: the model writes it there and codes it.
@@ -576,8 +578,9 @@ static void vpu_rows(SStarVpuState *s, uint64_t a, uint32_t stride,
 }
 
 /*
- * The source of an ENC_PIC: the picture at the slot's addresses, or the
- * last one read if this is a cascaded channel's (see the top)
+ * The source of an ENC_PIC: the scaler's ring frame, the picture at the
+ * slot's addresses, or the last one read if this is a cascaded channel's
+ * (see the top)
  */
 static bool vpu_source(SStarVpuState *s, SStarVpuJob *j)
 {
@@ -587,9 +590,27 @@ static bool vpu_source(SStarVpuState *s, SStarVpuJob *j)
     uint64_t ca = j->slot[S(PIC_SRC_C)];
     uint32_t ys = j->slot[S(PIC_STRIDE)] >> 16;
     uint32_t cs = j->slot[S(PIC_STRIDE)] & 0xffff;
-    uint32_t rows = 0;
+    uint32_t rows = 0, rw, rh;
+    const uint8_t *ring;
     size_t luma;
+    bool casc;
 
+    /* not confirmed on silicon: the ring's frame reaches the core whole */
+    if (s->scl && sstar_scl_ring_picture(s->scl, ya, &rw, &rh, &ring) &&
+        rw <= 8192 && rh <= 8192) {
+        j->sw = rw;
+        j->sh = rh;
+        luma = (size_t)rw * rh;
+        j->y = g_memdup2(ring, luma);
+        j->uv = g_memdup2(ring + luma, luma / 2);
+        g_free(s->casc_pic);
+        s->casc_pic = g_memdup2(ring, luma * 3 / 2);
+        s->casc_y = ya;
+        s->casc_inst = j->inst;
+        s->casc_w = rw;
+        s->casc_h = rh;
+        return true;
+    }
     if (!ys) {
         ys = in->width;
     }
@@ -610,12 +631,13 @@ static bool vpu_source(SStarVpuState *s, SStarVpuJob *j)
     if (ys < j->sw || cs < j->sw || j->sw > 8192 || j->sh > 8192) {
         return false;
     }
+    casc = s->casc_pic && s->casc_y != ya && s->casc_inst != j->inst &&
+           s->casc_w == j->sw && s->casc_h == j->sh;
     luma = (size_t)j->sw * j->sh;
     j->y = g_malloc(luma);
     j->uv = g_malloc(luma / 2);
 
-    if (s->casc_pic && s->casc_y != ya && s->casc_inst != j->inst &&
-        s->casc_w == j->sw && s->casc_h == j->sh) {
+    if (casc) {
         /* not confirmed on silicon: the cascade's frame is the encoder's */
         memcpy(j->y, s->casc_pic, luma);
         memcpy(j->uv, s->casc_pic + luma, luma / 2);
@@ -1044,6 +1066,8 @@ static const VMStateDescription vmstate_sstar_vpu = {
 static const Property vpu_props[] = {
     DEFINE_PROP_LINK("miu", SStarVpuState, miu, TYPE_MEMORY_REGION,
                      MemoryRegion *),
+    DEFINE_PROP_LINK("scl", SStarVpuState, scl, TYPE_SSTAR_SCL,
+                     SStarSclState *),
 };
 
 static void vpu_class_init(ObjectClass *oc, const void *data)

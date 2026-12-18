@@ -53,12 +53,23 @@
  * a width and lines is written, through the MIU MMU's view of memory, at
  * each frame's end; its chroma block too if that is enabled. The jobs
  * write a port's blocks and set their enables for the frame they wait
- * for, and clear the enables of a port that has no buffer for it. Port 0
- * is the ring into the encoder; the model writes it a whole frame at a
- * time, not by lines, and leaves its IFC side data (blocks 2 and 3)
- * alone. The other ports are frame ports: each frame the job gives a
- * port goes whole into the buffer its blocks name (raptor's JPEG
- * snapshot takes port 1).
+ * for, and clear the enables of a port that has no buffer for it. The
+ * frame ports (raptor's JPEG snapshot takes port 1) get each frame the
+ * job gives them whole, in the buffer its blocks name.
+ *
+ * Port 0 feeds the encoder through a ring. The HAL sizes it as a whole
+ * frame or as a fraction of one, a quarter unless asked otherwise. Its
+ * luma part runs from block 0's address up to block 1's (the chroma), and
+ * its chroma part from block 1's address up to block 2's, where the IFC
+ * side data sits; block 2 is never written. On silicon the ring is
+ * written and read at the same time while a frame is in progress. This
+ * model works per frame instead: frame line y goes to ring line y modulo
+ * the ring's depth, so a ring shallower than the frame ends up holding
+ * the frame's final lines and no byte lands past the ring's end. The
+ * complete frame is also stored; when an encoder job names the ring's
+ * base as its source, sstar_scl_ring_picture() hands over that stored
+ * frame, whatever the ring's depth. That hand-over is not confirmed on
+ * silicon.
  */
 
 #include "qemu/osdep.h"
@@ -94,6 +105,7 @@
 #define P_WIDTH         0x05
 #define P_ADDR_LO       0x06
 #define P_ADDR_HI       0x07
+#define P_RING          BIT(15)
 
 static const uint8_t top_mask_reg[SSTAR_SCL_INSTANCES] = {
     0x20, 0x22, 0x28, 0x2a,
@@ -130,6 +142,15 @@ static uint16_t scl_port_reg(SStarSclState *s, int port, int reg)
                                  NULL);
 }
 
+/* The address block @k of port @port names, enabled or not */
+static uint64_t scl_block_addr(SStarSclState *s, int port, int k)
+{
+    int r = k * PORT_BLOCK;
+
+    return ((uint64_t)scl_port_reg(s, port, r + P_ADDR_HI) << 16 |
+            scl_port_reg(s, port, r + P_ADDR_LO)) << 4;
+}
+
 /* Block @k of port @port: false if it is not enabled or has no buffer */
 static bool scl_block(SStarSclState *s, int port, int k, uint64_t *addr,
                       uint32_t *pitch, uint32_t *width, uint32_t *lines)
@@ -139,8 +160,7 @@ static bool scl_block(SStarSclState *s, int port, int k, uint64_t *addr,
     if (!(scl_port_reg(s, port, r + P_CTRL) & P_EN)) {
         return false;
     }
-    *addr = ((uint64_t)scl_port_reg(s, port, r + P_ADDR_HI) << 16 |
-             scl_port_reg(s, port, r + P_ADDR_LO)) << 4;
+    *addr = scl_block_addr(s, port, k);
     *pitch = scl_port_reg(s, port, r + P_PITCH) * 16;
     *width = scl_port_reg(s, port, r + P_WIDTH);
     *lines = scl_port_reg(s, port, r + P_LINES);
@@ -161,6 +181,56 @@ static void scl_put(SStarSclState *s, uint64_t addr, uint32_t pitch,
                             MEMTXATTRS_UNSPECIFIED, p + (size_t)y * width,
                             width);
     }
+}
+
+/*
+ * @lines of a plane into a ring of the lines that fit below @end (none: the
+ * whole plane), line y at ring line y modulo its depth
+ */
+static void scl_put_ring(SStarSclState *s, uint64_t addr, uint64_t end,
+                         uint32_t pitch, const uint8_t *p, uint32_t width,
+                         uint32_t lines)
+{
+    uint32_t depth = end > addr ? (end - addr) / pitch : lines;
+
+    if (depth >= lines) {
+        scl_put(s, addr, pitch, p, width, lines);
+        return;
+    }
+    for (uint32_t y = 0; y < lines && depth; y++) {
+        address_space_write(&s->miu_as, addr + (hwaddr)(y % depth) * pitch,
+                            MEMTXATTRS_UNSPECIFIED, p + (size_t)y * width,
+                            width);
+    }
+}
+
+/* The ring port's frame, kept whole for the encoder */
+static void scl_keep_ring(SStarSclState *s, uint64_t ya, const uint8_t *luma,
+                          const uint8_t *uv, uint32_t w, uint32_t h)
+{
+    size_t n = (size_t)w * h;
+
+    if (s->ring_w != w || s->ring_h != h) {
+        g_free(s->ring_pic);
+        s->ring_pic = g_malloc(n * 3 / 2);
+        s->ring_w = w;
+        s->ring_h = h;
+    }
+    memcpy(s->ring_pic, luma, n);
+    memcpy(s->ring_pic + n, uv, n / 2);
+    s->ring_y = ya;
+}
+
+bool sstar_scl_ring_picture(SStarSclState *s, uint64_t y_addr, uint32_t *w,
+                            uint32_t *h, const uint8_t **pic)
+{
+    if (!s->ring_pic || s->ring_y != y_addr) {
+        return false;
+    }
+    *w = s->ring_w;
+    *h = s->ring_h;
+    *pic = s->ring_pic;
+    return true;
 }
 
 /* Each output port with a buffer gets the frame, NV12 at its size */
@@ -189,9 +259,20 @@ static void scl_output(SStarSclState *s)
         uv = g_malloc((size_t)yw * yl / 2);
         image_sensor_render_planes(sensor, s->frames, yw, yl, luma, uv);
         trace_sstar_scl_output(port, yw, yl, ya);
-        scl_put(s, ya, yp, luma, yw, yl);
+        if (!(scl_port_reg(s, port, P_CTRL) & P_RING)) {
+            scl_put(s, ya, yp, luma, yw, yl);
+            if (scl_block(s, port, 1, &ca, &cp, &cw, &cl)) {
+                scl_put(s, ca, cp, uv, MIN(cw, yw), MIN(cl, yl / 2));
+            }
+            continue;
+        }
+        scl_keep_ring(s, ya, luma, uv, yw, yl);
         if (scl_block(s, port, 1, &ca, &cp, &cw, &cl)) {
-            scl_put(s, ca, cp, uv, MIN(cw, yw), MIN(cl, yl / 2));
+            scl_put_ring(s, ya, ca, yp, luma, yw, yl);
+            scl_put_ring(s, ca, scl_block_addr(s, port, 2), cp, uv,
+                         MIN(cw, yw), MIN(cl, yl / 2));
+        } else {
+            scl_put_ring(s, ya, 0, yp, luma, yw, yl);
         }
     }
 }
@@ -324,6 +405,10 @@ static void scl_reset_hold(Object *obj, ResetType type)
     memset(s->regs, 0, sizeof(s->regs));
     s->pending = 0;
     s->frames = 0;
+    g_free(s->ring_pic);
+    s->ring_pic = NULL;
+    s->ring_w = s->ring_h = 0;
+    s->ring_y = 0;
     /* not confirmed on silicon: everything masked, the locks all ones */
     for (int i = 0; i < SSTAR_SCL_INSTANCES; i++) {
         s->regs[BANK_TOP][top_mask_reg[i]] = 0x00ff;
@@ -369,6 +454,10 @@ static void scl_init(Object *obj)
                              SSTAR_SCL_INSTANCES);
 }
 
+/*
+ * The ring's frame is not migrated: until the next frame's end the encoder
+ * reads the ring in memory
+ */
 static const VMStateDescription vmstate_sstar_scl = {
     .name = TYPE_SSTAR_SCL,
     .version_id = 1,

@@ -10,6 +10,7 @@
 #define HW_MISC_SSTAR_VPU_H
 
 #include "hw/core/sysbus.h"
+#include "hw/misc/sstar-scl.h"
 #include "qom/object.h"
 
 #define TYPE_SSTAR_VPU "sstar-vpu"
@@ -52,6 +53,7 @@ struct SStarVpuState {
     qemu_irq irq;
     MemoryRegion *miu;          /* the MIU MMU's view, for every buffer */
     AddressSpace miu_as;
+    SStarSclState *scl;         /* the scaler whose ring feeds channel 0 */
     QEMUBH *kick_bh;
 
     uint32_t regs[SSTAR_VPU_IOSIZE / 4];

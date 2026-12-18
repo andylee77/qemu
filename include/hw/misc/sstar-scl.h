@@ -41,6 +41,18 @@ struct SStarSclState {
     uint16_t regs[SSTAR_SCL_NUM_BANKS][SSTAR_SCL_NUM_REGS];
     uint64_t pending;           /* the 48 interrupt sources */
     uint64_t frames;            /* frames instance 0 has finished */
+
+    /* The ring port's last frame, NV12, and its luma ring's address */
+    uint8_t *ring_pic;
+    uint32_t ring_w, ring_h;
+    uint64_t ring_y;
 };
+
+/*
+ * The frame the scaler last put in its ring to the encoder, if the ring's
+ * luma starts at @y_addr: NV12, *w by *h, until the next frame's end
+ */
+bool sstar_scl_ring_picture(SStarSclState *s, uint64_t y_addr, uint32_t *w,
+                            uint32_t *h, const uint8_t **pic);
 
 #endif /* HW_MISC_SSTAR_SCL_H */

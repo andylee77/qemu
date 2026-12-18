@@ -549,6 +549,8 @@ static void i6c_vpu_init(SigmaStarI6CMachineState *s)
     sbd = SYS_BUS_DEVICE(&s->vpu);
     object_property_set_link(OBJECT(sbd), "miu", OBJECT(i6c_miu(s)),
                              &error_abort);
+    object_property_set_link(OBJECT(sbd), "scl", OBJECT(&s->scl),
+                             &error_abort);
     sysbus_realize(sbd, &error_fatal);
     memory_region_add_subregion_overlap(get_system_memory(), I6C_VPU_BASE,
                                         sysbus_mmio_get_region(sbd, 0), 1);
