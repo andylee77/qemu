@@ -47,6 +47,7 @@ struct SStarFspState {
     int32_t resume_byte;
 
     /* The part */
+    bool nand;                  /* SPI NAND, from the image's SNI */
     uint8_t *data;              /* the array, as the backend holds it */
     uint32_t size;
     int64_t blk_len;
@@ -62,11 +63,22 @@ struct SStarFspState {
     uint8_t sr[3];
     uint8_t ear;                /* extended address register (0xC5) */
     uint8_t sfdp[INGENIC_SFC_NOR_SFDP_SIZE];  /* RDSFDP (0x5A) */
+
+    /* SPI NAND: the backend holds the pages' data back to back */
+    uint32_t page_size;
+    uint32_t spare_size;
+    uint32_t pages_per_block;
+    uint32_t spare_len;
+    uint8_t *spare;             /* every page's spare area, not backed */
+    uint32_t cache_len;         /* page_size + spare_size */
+    uint8_t *cache;
+    uint8_t feature[4];         /* 0xA0, 0xB0, 0xC0, 0xD0 */
 };
 
 /*
  * The hardware read path: BDMA (source SPI) and the CPU window read the
- * flash at @addr.
+ * flash at @addr: a flash offset on SPI NOR, a column of the page cache
+ * on SPI NAND.
  */
 void sstar_fsp_read(SStarFspState *s, uint32_t addr, uint8_t *buf,
                     uint32_t len);
@@ -76,8 +88,9 @@ void sstar_fsp_outside_write(SStarFspState *s, const uint8_t *buf,
                              uint32_t len);
 
 /*
- * The array as the boot ROM reads it, from @offset. Returns false if the
- * range is beyond the part.
+ * The array as the boot ROM reads it, from @offset: on SPI NAND, the
+ * pages' data back to back. Returns false if the range is beyond the
+ * part.
  */
 bool sstar_fsp_rom_read(SStarFspState *s, uint32_t offset, uint8_t *buf,
                         uint32_t len);

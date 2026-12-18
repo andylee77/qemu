@@ -16,11 +16,19 @@
  * read the flash. Program data can also come from BDMA through the
  * FSP's outside write buffer.
  *
- * The part is a SPI NOR. Its contents come from the block backend; writes
- * reach it. RDID answers the "flash-jedec" property, else the JEDEC ID
- * of the image's SNI, else a part of the image's size. RDSFDP answers a
- * JESD216B table. Programs and erases complete at once: WIP reads 0.
- * Data moves the same way whatever the lane count.
+ * The part is a SPI NOR, or a SPI NAND when the image starts with a NAND
+ * SNI. Its contents come from the block backend; writes reach it. Data
+ * moves the same way whatever the lane count, and programs and erases
+ * complete at once.
+ *
+ * SPI NOR: RDID answers the "flash-jedec" property, else the JEDEC ID of
+ * the image's SNI, else a part of the image's size. RDSFDP answers a
+ * JESD216B table. WIP reads 0.
+ *
+ * SPI NAND: the geometry and ID are the SNI's. The backend holds the
+ * pages' data back to back; spare areas live in memory only. A page read
+ * (0x13) fills the page cache, which read from cache, BDMA and the
+ * window read by column. The part has no bit errors and no block locks.
  */
 
 #include "qemu/osdep.h"
@@ -92,6 +100,42 @@
 
 #define SR1_WEL             BIT(1)
 #define SR1_RW_MASK         0xfc        /* WIP and WEL are status */
+
+/* SPI NAND opcodes */
+#define NAND_PROGRAM_LOAD   0x02
+#define NAND_READ_CACHE     0x03
+#define NAND_WRDI           0x04
+#define NAND_WREN           0x06
+#define NAND_READ_CACHE_F   0x0b
+#define NAND_GET_FEATURE    0x0f
+#define NAND_PROGRAM_EXEC   0x10
+#define NAND_PAGE_READ      0x13
+#define NAND_SET_FEATURE    0x1f
+#define NAND_PROGRAM_LOAD4  0x32
+#define NAND_RPROGRAM_LOAD4 0x34
+#define NAND_READ_CACHE_X2  0x3b
+#define NAND_READ_CACHE_X4  0x6b
+#define NAND_RPROGRAM_LOAD  0x84
+#define NAND_READ_ID        0x9f
+#define NAND_READ_CACHE_D2  0xbb
+#define NAND_BLOCK_ERASE    0xd8
+#define NAND_READ_CACHE_Q4  0xeb
+#define NAND_RESET          0xff
+
+/* Feature 0xC0, status */
+#define NAND_ST_OIP         BIT(0)
+#define NAND_ST_WEL         BIT(1)
+#define NAND_ST_E_FAIL      BIT(2)
+#define NAND_ST_P_FAIL      BIT(3)
+#define NAND_FEAT_STATUS    2
+
+/* NAND SNI fields */
+#define NSNI_SPARE          0x20
+#define NSNI_PAGE           0x22
+#define NSNI_PAGES_PER_BLK  0x24
+#define NSNI_BLOCKS         0x26
+#define NSNI_CRC            0x1dc
+#define NSNI_SIZE           0x200
 
 /* NOR SNI fields */
 #define SNI_ID_CNT          0x10
@@ -259,6 +303,206 @@ static uint8_t nor_xfer(SStarFspState *s, uint8_t out)
     }
 }
 
+static uint32_t nand_column(SStarFspState *s, uint32_t col)
+{
+    /* Above the page and spare: a plane select, ignored */
+    return col & (pow2ceil(s->page_size) * 2 - 1);
+}
+
+static uint8_t nand_cache_byte(SStarFspState *s, uint32_t col)
+{
+    col = nand_column(s, col);
+    return col < s->cache_len ? s->cache[col] : 0xff;
+}
+
+static void nand_page_read(SStarFspState *s, uint32_t page)
+{
+    uint64_t off = (uint64_t)page * s->page_size;
+
+    memset(s->cache, 0xff, s->cache_len);
+    if (off + s->page_size <= s->size) {
+        memcpy(s->cache, s->data + off, s->page_size);
+        memcpy(s->cache + s->page_size,
+               s->spare + (uint64_t)page * s->spare_size, s->spare_size);
+    }
+}
+
+static void nand_program(SStarFspState *s, uint32_t page)
+{
+    uint64_t off = (uint64_t)page * s->page_size;
+    uint8_t *spare = s->spare + (uint64_t)page * s->spare_size;
+
+    if (!s->wel || off + s->page_size > s->size) {
+        s->feature[NAND_FEAT_STATUS] |= NAND_ST_P_FAIL;
+        return;
+    }
+    for (uint32_t i = 0; i < s->page_size; i++) {
+        s->data[off + i] &= s->cache[i];
+    }
+    for (uint32_t i = 0; i < s->spare_size; i++) {
+        spare[i] &= s->cache[s->page_size + i];
+    }
+    flash_commit(s, off, s->page_size);
+}
+
+static void nand_erase(SStarFspState *s, uint32_t page)
+{
+    uint32_t first = page - page % s->pages_per_block;
+    uint64_t off = (uint64_t)first * s->page_size;
+    uint32_t len = s->pages_per_block * s->page_size;
+
+    if (!s->wel || off + len > s->size) {
+        s->feature[NAND_FEAT_STATUS] |= NAND_ST_E_FAIL;
+        return;
+    }
+    memset(s->data + off, 0xff, len);
+    memset(s->spare + (uint64_t)first * s->spare_size, 0xff,
+           s->pages_per_block * s->spare_size);
+    flash_commit(s, off, len);
+}
+
+static int nand_feature_index(uint8_t addr)
+{
+    switch (addr) {
+    case 0xa0:
+        return 0;
+    case 0xb0:
+        return 1;
+    case 0xc0:
+        return NAND_FEAT_STATUS;
+    case 0xd0:
+        return 3;
+    default:
+        return -1;
+    }
+}
+
+/*
+ * Filler bytes between the column and the data: eight dummy clocks, at
+ * the command's data width. Not confirmed on silicon: parts whose SNI
+ * asks for other dummy counts.
+ */
+static int nand_dummy_bytes(uint8_t cmd)
+{
+    switch (cmd) {
+    case NAND_READ_CACHE_D2:
+        return 2;
+    case NAND_READ_CACHE_Q4:
+        return 4;
+    default:
+        return 1;
+    }
+}
+
+static uint8_t nand_xfer(SStarFspState *s, uint8_t out)
+{
+    uint32_t n;
+    int f;
+
+    if (s->pos++ == 0) {
+        s->cmd = out;
+        s->addr = 0;
+        switch (out) {
+        case NAND_RESET:
+            s->feature[NAND_FEAT_STATUS] = 0;
+            s->wel = false;
+            break;
+        case NAND_WREN:
+            s->wel = true;
+            break;
+        case NAND_WRDI:
+            s->wel = false;
+            break;
+        case NAND_PROGRAM_LOAD:
+        case NAND_PROGRAM_LOAD4:
+            memset(s->cache, 0xff, s->cache_len);
+            break;
+        }
+        return 0xff;
+    }
+    n = s->pos - 2;             /* bytes after the opcode */
+
+    switch (s->cmd) {
+    case NAND_READ_ID:
+        /* one address byte, then the ID */
+        return n == 0 ? 0xff : n - 1 < s->id_len ? s->id[n - 1] : 0;
+    case NAND_GET_FEATURE:
+        if (n == 0) {
+            s->addr = out;
+            return 0xff;
+        }
+        f = nand_feature_index(s->addr);
+        if (f == NAND_FEAT_STATUS) {
+            return (s->feature[f] & ~NAND_ST_WEL) | (s->wel ? NAND_ST_WEL : 0);
+        }
+        return f < 0 ? 0 : s->feature[f];
+    case NAND_SET_FEATURE:
+        if (n == 0) {
+            s->addr = out;
+        } else if (n == 1) {
+            f = nand_feature_index(s->addr);
+            if (f >= 0 && f != NAND_FEAT_STATUS) {
+                s->feature[f] = out;
+            }
+        }
+        return 0xff;
+    case NAND_PAGE_READ:
+    case NAND_PROGRAM_EXEC:
+    case NAND_BLOCK_ERASE:
+        if (n < 3) {
+            s->addr = s->addr << 8 | out;
+        }
+        if (n == 2) {
+            s->feature[NAND_FEAT_STATUS] &= ~(NAND_ST_E_FAIL |
+                                              NAND_ST_P_FAIL);
+            if (s->cmd == NAND_PAGE_READ) {
+                nand_page_read(s, s->addr);
+            } else if (s->cmd == NAND_PROGRAM_EXEC) {
+                nand_program(s, s->addr);
+                s->wel = false;
+            } else {
+                nand_erase(s, s->addr);
+                s->wel = false;
+            }
+        }
+        return 0xff;
+    case NAND_READ_CACHE:
+    case NAND_READ_CACHE_F:
+    case NAND_READ_CACHE_X2:
+    case NAND_READ_CACHE_X4:
+    case NAND_READ_CACHE_D2:
+    case NAND_READ_CACHE_Q4:
+        if (n < 2) {
+            s->addr = s->addr << 8 | out;
+            return 0xff;
+        }
+        if (n < 2 + nand_dummy_bytes(s->cmd)) {
+            return 0xff;
+        }
+        return nand_cache_byte(s, s->addr++);
+    case NAND_PROGRAM_LOAD:
+    case NAND_PROGRAM_LOAD4:
+    case NAND_RPROGRAM_LOAD:
+    case NAND_RPROGRAM_LOAD4:
+        if (n < 2) {
+            s->addr = s->addr << 8 | out;
+        } else {
+            uint32_t col = nand_column(s, s->addr++);
+
+            if (col < s->cache_len) {
+                s->cache[col] = out;
+            }
+        }
+        return 0xff;
+    default:
+        if (n == 0) {
+            qemu_log_mask(LOG_UNIMP, "%s: SPI NAND opcode 0x%02x\n",
+                          TYPE_SSTAR_FSP, s->cmd);
+        }
+        return 0xff;
+    }
+}
+
 /* Chip select: the end of a command lets a program or erase finish */
 static void flash_select(SStarFspState *s, bool sel)
 {
@@ -270,7 +514,7 @@ static void flash_select(SStarFspState *s, bool sel)
         s->pos = 0;
         return;
     }
-    if (s->pos) {
+    if (s->pos && !s->nand) {
         switch (s->cmd) {
         case NOR_PP:
         case NOR_QPP:
@@ -301,7 +545,7 @@ static uint8_t flash_xfer(SStarFspState *s, uint8_t out)
     if (!s->selected) {
         return 0xff;
     }
-    return nor_xfer(s, out);
+    return s->nand ? nand_xfer(s, out) : nor_xfer(s, out);
 }
 
 static bool sw_cs(SStarFspState *s)
@@ -441,7 +685,8 @@ void sstar_fsp_read(SStarFspState *s, uint32_t addr, uint8_t *buf,
                     uint32_t len)
 {
     for (uint32_t i = 0; i < len; i++) {
-        buf[i] = s->data[nor_offset(s, addr + i)];
+        buf[i] = s->nand ? nand_cache_byte(s, addr + i)
+                         : s->data[nor_offset(s, addr + i)];
     }
 }
 
@@ -591,6 +836,39 @@ static bool nor_find_sni(SStarFspState *s)
     return false;
 }
 
+/*
+ * A SPI NAND image starts with its SNI: magic, then a zlib CRC32 over
+ * 0x000-0x1DB. The geometry must be one a part can have.
+ */
+static bool nand_probe_sni(SStarFspState *s, Error **errp)
+{
+    uint8_t sni[NSNI_SIZE];
+    uint8_t cnt;
+
+    if (s->blk_len < NSNI_SIZE ||
+        blk_pread(s->blk, 0, NSNI_SIZE, sni, 0) < 0 ||
+        memcmp(sni, SSTAR_SNI_MAGIC, 16) ||
+        crc32(0, sni, NSNI_CRC) != (uint32_t)ldl_le_p(sni + NSNI_CRC)) {
+        return false;
+    }
+    s->spare_size = lduw_le_p(sni + NSNI_SPARE);
+    s->page_size = lduw_le_p(sni + NSNI_PAGE);
+    s->pages_per_block = lduw_le_p(sni + NSNI_PAGES_PER_BLK);
+    cnt = sni[SNI_ID_CNT];
+    if (!is_power_of_2(s->page_size) || s->page_size < 512 ||
+        !s->pages_per_block || !lduw_le_p(sni + NSNI_BLOCKS) ||
+        s->spare_size > s->page_size || !cnt || cnt > SSTAR_SNI_ID_MAX) {
+        error_setg(errp, "the SPI NAND image's SNI has a bad geometry");
+        return false;
+    }
+    s->size = s->page_size * s->pages_per_block *
+              lduw_le_p(sni + NSNI_BLOCKS);
+    memcpy(s->id, sni + SNI_ID, cnt);
+    s->id_len = cnt;
+    s->nand = true;
+    return true;
+}
+
 static void nor_set_id(SStarFspState *s)
 {
     uint32_t wire;
@@ -630,7 +908,12 @@ static void sstar_fsp_realize(DeviceState *dev, Error **errp)
             error_setg(errp, "cannot get the flash image's size");
             return;
         }
-        s->size = ingenic_sfc_nor_size(s->blk_len);
+        if (!nand_probe_sni(s, errp)) {
+            if (*errp) {
+                return;
+            }
+            s->size = ingenic_sfc_nor_size(s->blk_len);
+        }
     }
     s->data = g_malloc(s->size);
     memset(s->data, 0xff, s->size);
@@ -641,8 +924,19 @@ static void sstar_fsp_realize(DeviceState *dev, Error **errp)
     }
     s->blk_len = MIN(s->blk_len, s->size);
 
-    nor_set_id(s);
-    ingenic_sfc_nor_sfdp(s->size, s->sfdp);
+    if (s->nand) {
+        uint32_t pages = s->size / s->page_size;
+
+        s->spare_len = pages * s->spare_size;
+        s->spare = g_malloc(s->spare_len);
+        memset(s->spare, 0xff, s->spare_len);
+        s->cache_len = s->page_size + s->spare_size;
+        s->cache = g_malloc(s->cache_len);
+        memset(s->cache, 0xff, s->cache_len);
+    } else {
+        nor_set_id(s);
+        ingenic_sfc_nor_sfdp(s->size, s->sfdp);
+    }
 
     memory_region_init_io(&s->fsp_io, OBJECT(dev), &sstar_fsp_ops, s,
                           "sstar-fsp.fsp", SSTAR_FSP_BANK_SIZE);
@@ -661,6 +955,8 @@ static void sstar_fsp_unrealize(DeviceState *dev)
     SStarFspState *s = SSTAR_FSP(dev);
 
     g_free(s->data);
+    g_free(s->spare);
+    g_free(s->cache);
 }
 
 /* Reset values are not known; the drivers write what they use first */
@@ -676,6 +972,7 @@ static void sstar_fsp_reset_hold(Object *obj, ResetType type)
     s->pos = 0;
     s->wel = false;
     s->ear = 0;
+    memset(s->feature, 0, sizeof(s->feature));
 }
 
 static const VMStateDescription vmstate_sstar_fsp = {
@@ -697,6 +994,9 @@ static const VMStateDescription vmstate_sstar_fsp = {
         VMSTATE_UINT8_ARRAY(sr, SStarFspState, 3),
         VMSTATE_UINT8(ear, SStarFspState),
         VMSTATE_VBUFFER_UINT32(data, SStarFspState, 1, NULL, size),
+        VMSTATE_UINT8_ARRAY(feature, SStarFspState, 4),
+        VMSTATE_VBUFFER_UINT32(spare, SStarFspState, 1, NULL, spare_len),
+        VMSTATE_VBUFFER_UINT32(cache, SStarFspState, 1, NULL, cache_len),
         VMSTATE_END_OF_LIST()
     }
 };

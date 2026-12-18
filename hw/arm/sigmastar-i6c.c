@@ -402,6 +402,10 @@ static void i6c_rom_boot(SigmaStarI6CMachineState *s)
     g_autofree uint8_t *ipl = NULL;
     uint32_t size;
 
+    if (s->fsp.nand) {
+        error_report("boot ROM: booting from SPI NAND is not modelled");
+        return;
+    }
     if (!(boot & (BOOT_NOR | BOOT_NOR_SKIP_SD))) {
         error_report("boot ROM: boot type 0x%04x is not SPI NOR", boot);
         return;
