@@ -63,6 +63,10 @@ config INGENIC_DMIC
     bool
     select INGENIC_MIC
 
+config SSTAR_BACH
+    bool
+    select INGENIC_MIC
+
 config AW87559
     bool
     depends on I2C
