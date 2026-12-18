@@ -38,6 +38,9 @@
  *                             reads 1, with the result in bits 15:4
  *   PM_SLEEP (0x000E) 0x2E    a write whose low byte is 0x79 resets the
  *                             chip
+ *   EMAC0 (0x1510) 0x04       the MAC's SR, low half: bit 2 (IDLE)
+ *                             always reads 1, so a PHY management frame
+ *                             ends at once; no PHY answers
  *   MIU_DIG (0x1012) 0x70     DRAM self-test (BIST): a write of bit 0
  *                             (start) ends it at once, bit 15 (done) set
  *                             and bits 14:13 (fail) clear
@@ -66,6 +69,7 @@
 #define BANK_MIUPLL             0x1031
 #define BANK_CPUPLL             0x1032
 #define BANK_UTMI               0x1421
+#define BANK_EMAC0              0x1510
 #define BANK_MIU_PROTECT        0x1659
 
 #define PM_SLEEP_RESET          IDX(BANK_PM_SLEEP, 0x2e)
@@ -78,6 +82,8 @@
 #define UTMI_CAL_END            0x0002
 #define MAILBOX_PARTNAME        IDX(BANK_MAILBOX, 0x0f)
 #define MIU_PROTECT_DDR_SIZE    IDX(BANK_MIU_PROTECT, 0x0d)
+#define EMAC_SR                 IDX(BANK_EMAC0, 0x04)
+#define EMAC_SR_IDLE            0x0004
 #define MIU_BIST_CTRL           IDX(BANK_MIU_DIG, 0x70)
 #define MIU_BIST_START          0x0001
 #define MIU_BIST_FAIL           0x6000
@@ -116,6 +122,8 @@ static uint16_t riu_reg_read(SStarRiuState *s, uint32_t idx)
         return s->regs[idx] | CPUPLL_LPF_DONE;
     case UTMI_CAL:
         return s->regs[idx] | UTMI_CAL_END;
+    case EMAC_SR:
+        return s->regs[idx] | EMAC_SR_IDLE;
     default:
         return s->regs[idx];
     }
