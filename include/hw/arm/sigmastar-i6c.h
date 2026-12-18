@@ -15,6 +15,7 @@
 #include "hw/intc/arm_gicv3.h"
 #include "hw/intc/sstar-intc.h"
 #include "hw/misc/sstar-riu.h"
+#include "hw/timer/sstar-timer.h"
 #include "qom/object.h"
 
 /* CPU physical map */
@@ -67,6 +68,7 @@ struct SigmaStarI6CMachineState {
     GICv3State gic;
     SStarIntcState intc;
     SStarRiuState riu;
+    SStarTimerState timer;
     MemoryRegion imi;
     struct arm_boot_info binfo;
 };

@@ -767,6 +767,7 @@ config SIGMASTAR_I6C
     select ARM_GICV3
     select SSTAR_INTC
     select SSTAR_RIU
+    select SSTAR_TIMER
     select UNIMP
 
 config AXIADO_SOC

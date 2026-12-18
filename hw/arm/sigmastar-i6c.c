@@ -106,6 +106,14 @@ static void i6c_gic_init(SigmaStarI6CMachineState *s)
     sysbus_connect_irq(gicsbd, 3, qdev_get_gpio_in(cpudev, ARM_CPU_VFIQ));
 }
 
+/* Map a RIU block over the storage beneath it */
+static void i6c_riu_map(SysBusDevice *sbd, int bank, int reg)
+{
+    memory_region_add_subregion_overlap(get_system_memory(),
+                                        I6C_RIU_REG(bank, reg),
+                                        sysbus_mmio_get_region(sbd, 0), 1);
+}
+
 static void i6c_intc_init(SigmaStarI6CMachineState *s)
 {
     DeviceState *gicdev = DEVICE(&s->gic);
@@ -114,16 +122,35 @@ static void i6c_intc_init(SigmaStarI6CMachineState *s)
     object_initialize_child(OBJECT(s), "intc", &s->intc, TYPE_SSTAR_INTC);
     sbd = SYS_BUS_DEVICE(&s->intc);
     sysbus_realize(sbd, &error_fatal);
-    memory_region_add_subregion_overlap(get_system_memory(),
-                                        I6C_RIU_REG(0x1009,
-                                                    SSTAR_INTC_REG_FIRST),
-                                        sysbus_mmio_get_region(sbd, 0), 1);
+    i6c_riu_map(sbd, 0x1009, SSTAR_INTC_REG_FIRST);
     for (int k = 0; k < SSTAR_INTC_NUM_IRQ; k++) {
         sysbus_connect_irq(sbd, k, qdev_get_gpio_in(gicdev, I6C_SPI_IRQ(k)));
     }
     for (int k = 0; k < SSTAR_INTC_NUM_FIQ; k++) {
         sysbus_connect_irq(sbd, SSTAR_INTC_FIQ_BASE + k,
                            qdev_get_gpio_in(gicdev, I6C_SPI_FIQ(k)));
+    }
+}
+
+/* Main intc line @k of the IRQ group, or FIQ line @k with @fiq */
+static qemu_irq i6c_intc_line(SigmaStarI6CMachineState *s, bool fiq, int k)
+{
+    return qdev_get_gpio_in(DEVICE(&s->intc),
+                            fiq ? SSTAR_INTC_FIQ_BASE + k : k);
+}
+
+static void i6c_timer_init(SigmaStarI6CMachineState *s)
+{
+    SysBusDevice *sbd;
+    /* FIQ lines: TIMER0 0, TIMER1 1, TIMER2 3, WDT 2 */
+    static const int fiq[] = { 0, 1, 3, 2 };
+
+    object_initialize_child(OBJECT(s), "timer", &s->timer, TYPE_SSTAR_TIMER);
+    sbd = SYS_BUS_DEVICE(&s->timer);
+    sysbus_realize(sbd, &error_fatal);
+    i6c_riu_map(sbd, 0x0030, 0);
+    for (int i = 0; i < ARRAY_SIZE(fiq); i++) {
+        sysbus_connect_irq(sbd, i, i6c_intc_line(s, true, fiq[i]));
     }
 }
 
@@ -156,6 +183,7 @@ static void i6c_init(MachineState *machine)
     sysbus_realize(SYS_BUS_DEVICE(&s->riu), &error_fatal);
     /* Modelled blocks map over it */
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->riu), 0, I6C_RIU_BASE, -1);
+    i6c_timer_init(s);
     create_unimplemented_device("sigmastar.nor-xiu", I6C_NOR_BASE,
                                 I6C_NOR_SIZE);
 
