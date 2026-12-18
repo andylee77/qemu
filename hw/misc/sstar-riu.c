@@ -38,6 +38,9 @@
  *                             reads 1, with the result in bits 15:4
  *   PM_SLEEP (0x000E) 0x2E    a write whose low byte is 0x79 resets the
  *                             chip
+ *   MIU_DIG (0x1012) 0x70     DRAM self-test (BIST): a write of bit 0
+ *                             (start) ends it at once, bit 15 (done) set
+ *                             and bits 14:13 (fail) clear
  */
 
 #include "qemu/osdep.h"
@@ -75,6 +78,10 @@
 #define UTMI_CAL_END            0x0002
 #define MAILBOX_PARTNAME        IDX(BANK_MAILBOX, 0x0f)
 #define MIU_PROTECT_DDR_SIZE    IDX(BANK_MIU_PROTECT, 0x0d)
+#define MIU_BIST_CTRL           IDX(BANK_MIU_DIG, 0x70)
+#define MIU_BIST_START          0x0001
+#define MIU_BIST_FAIL           0x6000
+#define MIU_BIST_DONE           0x8000
 
 static const struct {
     uint32_t idx;
@@ -131,6 +138,13 @@ static void sstar_riu_write(void *opaque, hwaddr addr, uint64_t value,
 
     switch (idx) {
     case L3_FLUSH_STATUS:
+        return;
+    case MIU_BIST_CTRL:
+        /* A DRAM self-test finds no fault and ends at once */
+        if (v & MIU_BIST_START) {
+            v = (v & ~MIU_BIST_FAIL) | MIU_BIST_DONE;
+        }
+        s->regs[idx] = v;
         return;
     case PM_SLEEP_RESET:
         s->regs[idx] = v;
