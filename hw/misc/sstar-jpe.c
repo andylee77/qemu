@@ -38,9 +38,10 @@
  *               unit written, and the bytes written (32 bits)
  *
  * At the picture's end, with reg 0x60 bit 0 set, the JPE also writes a
- * result record to memory, 32-bit little-endian words: +0 IRQ_STATUS,
- * +4 OUT_START >> 4, +8 the last unit written >> 4, +12 the cycle count,
- * +16 the bytes written. The MI layer reads the picture's end there.
+ * result record to memory, eight 32-bit little-endian words: +0 0x07 in
+ * bits 31:24 and IRQ_STATUS below, +4 OUT_START >> 4, +8 the last unit
+ * written >> 4, +12 and +16 the bytes written, the rest 0. The MI layer
+ * reads the picture's end there.
  *
  * IRQ_STATUS raises the interrupt while a bit is set that IRQ_MASK leaves
  * open; a picture done pulses JPE0_TRIG on the CMDQ trigger bus when
@@ -102,7 +103,8 @@
 #define FMT_NV21        2
 
 #define MAX_SIDE        8192
-#define RECORD_WORDS    5
+#define RECORD_WORDS    8
+#define RECORD_TAG      0x07000000
 
 /* Zigzag position k's coefficient, in natural order */
 static const uint8_t zigzag[64] = {
@@ -183,14 +185,17 @@ static void jpe_job_free(SStarJpeJob *j)
     g_free(j);
 }
 
-/* not confirmed on silicon: the record's words but +0, +4 and +16 */
+/*
+ * The record as a snapshot on a camera left it. +24 held 0x0420B5E8
+ * there, a value not known: not confirmed on silicon, 0 here.
+ */
 static void jpe_record(SStarJpeState *s)
 {
     uint32_t r[RECORD_WORDS] = {
-        s->status,
+        RECORD_TAG | s->status,
         jpe_reg32(s, R_RES_START),
         jpe_reg32(s, R_RES_END),
-        jpe_reg32(s, R_CYCLES),
+        jpe_reg32(s, R_RES_COUNT),
         jpe_reg32(s, R_RES_COUNT),
     };
 

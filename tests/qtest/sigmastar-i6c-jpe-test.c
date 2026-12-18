@@ -13,8 +13,9 @@
  * scan and EOI from OUT_START on, the bytes before it left alone; at the
  * end reg 0x00 bit 0 clears, IRQ_STATUS bit 0 raises the interrupt until
  * it is cleared, regs 0x63-0x68 hold OUT_START, the last 16-byte unit and
- * the byte count, and the result record at reg 0x60's address holds the
- * status, the start, the end, the cycles and the count. 4:2:2 and 4:2:0
+ * the byte count, and the result record at reg 0x60's address holds 0x07
+ * over the status, the start, the end, the count twice, and three words of
+ * 0. 4:2:2 and 4:2:0
  * scans of a picture whose chroma varies by row differ. An output buffer
  * too small gets nothing and status bit 4. A CMDQ job waiting on
  * JPE0_TRIG (group B slot 0) goes on when the picture is done.
@@ -206,8 +207,9 @@ static void test_regs(void)
 static void test_picture(void)
 {
     QTestState *qts = jpe_start();
-    uint32_t len, rec[5];
+    uint32_t len, rec[8];
 
+    qtest_memset(qts, DRAM + REC, 0xff, sizeof(rec));
     fire(qts, 0x0010);
     g_assert_cmphex(wait_end(qts), ==, DONE);
     g_assert_true(qtest_get_irq(qts, SPI_IRQ(JPE_LINE)));
@@ -220,10 +222,14 @@ static void test_picture(void)
     for (int i = 0; i < ARRAY_SIZE(rec); i++) {
         rec[i] = qtest_readl(qts, DRAM + REC + i * 4);
     }
-    g_assert_cmphex(rec[0], ==, DONE);
+    g_assert_cmphex(rec[0], ==, 0x07000000 | DONE);
     g_assert_cmphex(rec[1], ==, (OUT + ROOM) >> 4);
     g_assert_cmphex(rec[2], ==, (OUT + ROOM + len - 1) >> 4);
+    g_assert_cmpuint(rec[3], ==, len);
     g_assert_cmpuint(rec[4], ==, len);
+    g_assert_cmphex(rec[5], ==, 0);
+    g_assert_cmphex(rec[6], ==, 0);
+    g_assert_cmphex(rec[7], ==, 0);
 
     /* Masked, then cleared */
     qtest_writew(qts, JPE(IRQ_MASK), 0x3f);
