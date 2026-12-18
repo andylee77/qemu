@@ -12,6 +12,9 @@ sstar_cmdq_event(int n) "source %d"
 # sstar-vif.c
 sstar_vif_frame(uint64_t frame, const char *what) "frame %" PRIu64 " %s"
 
+# sstar-isp.c
+sstar_isp_frame(const char *what) "%s"
+
 
 # sstar-miu-mmu.c
 sstar_miu_mmu_ctrl(uint16_t ctrl) "ctrl 0x%04x"

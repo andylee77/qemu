@@ -233,6 +233,9 @@ config SSTAR_VIF
     bool
     depends on IMAGE_SENSOR
 
+config SSTAR_ISP
+    bool
+
     bool
 
 config UNIMP
