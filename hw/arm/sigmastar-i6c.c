@@ -250,31 +250,48 @@ static const struct {
 };
 
 /*
- * USR, in the 16550's scratch slot (offset 0x38): bit 0 busy, bit 1 TX
- * FIFO not full, bit 2 TX FIFO empty. The vendor drivers poll it before
- * each byte and before a line-control change. Transmission here does not
- * take line time, so the core is never busy.
+ * The registers after the 16550's, each in the low half of a 4-byte
+ * slot: USR in the scratch slot (offset 0x38): bit 0 busy, bit 1 TX FIFO
+ * not full, bit 2 TX FIFO empty; TFL (0x40) and RFL (0x48), the TX and
+ * RX FIFO levels. The vendor drivers poll USR before each byte and
+ * before a line-control change. Transmission here does not take line
+ * time, so the core is never busy.
  */
 #define I6C_UART_USR        0x38
+#define I6C_UART_EXT_SIZE   0x14
+#define UART_EXT_USR        0x00
+#define UART_EXT_TFL        0x08
+#define UART_EXT_RFL        0x10
 #define USR_TFNF            BIT(1)
 #define USR_TFE             BIT(2)
+#define LSR_DR              0x01
 #define LSR_THRE            0x20
+#define FCR_FE              0x01
 
 static uint64_t i6c_uart_usr_read(void *opaque, hwaddr addr, unsigned size)
 {
     SerialState *ser = &SERIAL_MM(opaque)->serial;
-    uint32_t usr = 0;
+    uint32_t v = 0;
 
-    if (addr) {
-        return 0;
+    switch (addr) {
+    case UART_EXT_USR:
+        if (!fifo8_is_full(&ser->xmit_fifo)) {
+            v |= USR_TFNF;
+        }
+        if (ser->lsr & LSR_THRE) {
+            v |= USR_TFE;
+        }
+        break;
+    case UART_EXT_TFL:
+        v = fifo8_num_used(&ser->xmit_fifo);
+        break;
+    case UART_EXT_RFL:
+        /* Without the FIFOs the level is the holding register's */
+        v = ser->fcr & FCR_FE ? fifo8_num_used(&ser->recv_fifo)
+                              : !!(ser->lsr & LSR_DR);
+        break;
     }
-    if (!fifo8_is_full(&ser->xmit_fifo)) {
-        usr |= USR_TFNF;
-    }
-    if (ser->lsr & LSR_THRE) {
-        usr |= USR_TFE;
-    }
-    return usr;
+    return v;
 }
 
 static void i6c_uart_usr_write(void *opaque, hwaddr addr, uint64_t value,
@@ -316,7 +333,7 @@ static void i6c_uart_init(SigmaStarI6CMachineState *s)
                                        DEVICE_LITTLE_ENDIAN);
 
         memory_region_init_io(&s->uart_usr[i], OBJECT(smm), &i6c_uart_usr_ops,
-                              smm, "sigmastar.uart-usr", 4);
+                              smm, "sigmastar.uart-ext", I6C_UART_EXT_SIZE);
         memory_region_add_subregion_overlap(get_system_memory(),
                                             i6c_uarts[i].base + I6C_UART_USR,
                                             &s->uart_usr[i], 2);
