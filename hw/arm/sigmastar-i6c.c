@@ -27,7 +27,8 @@
  *               command queues (CMDQ) at 0x1120, 0x1123-0x1129 and
  *               0x1360-0x1363, the MIU MMU at 0x1659, the video
  *               input: VIF 0x1308-0x130A, ISP 0x1302-0x1304, SCL
- *               0x1210-0x1211, the JPEG encoder at 0x1232
+ *               0x1210-0x1211, the JPEG encoder at 0x1232, the audio
+ *               codec's capture DMA at 0x1502-0x1503
  *   0x1F343C00  the EMAC's 32-bit register view
  *   0x20000000  DRAM (MIU0), the part's in-package size, repeated up to
  *   0x50000000  the rest of the decode, through the MIU MMU's table
@@ -582,6 +583,30 @@ static void i6c_jpe_init(SigmaStarI6CMachineState *s)
                                                        SSTAR_CMDQ_EV_JPE));
 }
 
+/*
+ * The audio codec (BACH): its capture DMA on banks 0x1502 and 0x1503,
+ * main intc IRQ 42, the ring in the MIU MMU's view. Its other banks,
+ * 0x1504, 0x1505 and the analog 0x1034, are RIU storage.
+ */
+#define I6C_BACH_BANK       0x1502
+#define I6C_BACH_LINE       42
+
+static void i6c_bach_init(SigmaStarI6CMachineState *s, MachineState *machine)
+{
+    SysBusDevice *sbd;
+
+    object_initialize_child(OBJECT(s), "bach", &s->bach, TYPE_SSTAR_BACH);
+    sbd = SYS_BUS_DEVICE(&s->bach);
+    object_property_set_link(OBJECT(sbd), "miu", OBJECT(i6c_miu(s)),
+                             &error_abort);
+    if (machine->audiodev) {
+        qdev_prop_set_string(DEVICE(sbd), "audiodev", machine->audiodev);
+    }
+    sysbus_realize(sbd, &error_fatal);
+    i6c_riu_map(sbd, I6C_BACH_BANK, 0);
+    sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, I6C_BACH_LINE));
+}
+
 /* The UARTs' MPLL clock, 172.8 MHz */
 #define I6C_UART_CLK_HZ     172800000
 
@@ -916,6 +941,7 @@ static void i6c_init(MachineState *machine)
     i6c_video_init(s);
     i6c_vpu_init(s);
     i6c_jpe_init(s);
+    i6c_bach_init(s, machine);
     /*
      * Below the flash window the bus answers: the vendor U-Boot reads
      * address 0 (a NULL string) and goes on. What is there, the boot
@@ -969,6 +995,7 @@ static void i6c_machine_class_init(ObjectClass *oc, const void *data)
     mc->min_cpus = 1;
     mc->default_ram_id = "sigmastar.dram";
     mc->ignore_memory_transaction_failures = false;
+    machine_add_audiodev_property(mc);
 }
 
 /* The parts differ in their in-package DRAM and their package */

@@ -12,6 +12,7 @@
 #include "hw/core/boards.h"
 #include "hw/arm/boot.h"
 #include "target/arm/cpu.h"
+#include "hw/audio/sstar-bach.h"
 #include "hw/char/sstar-urdma.h"
 #include "hw/dma/sstar-bdma.h"
 #include "hw/i2c/sstar-miic.h"
@@ -108,6 +109,7 @@ struct SigmaStarI6CMachineState {
     SStarSclState scl;
     SStarVpuState vpu;
     SStarJpeState jpe;
+    SStarBachState bach;
     OrIRQState miic_irq;
     MemoryRegion imi;
     MemoryRegion *dram_alias;

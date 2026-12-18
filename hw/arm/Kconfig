@@ -767,6 +767,7 @@ config SIGMASTAR_I6C
     select ARM_GICV3
     select SERIAL_MM
     select SSTAR_AESDMA
+    select SSTAR_BACH
     select SSTAR_BDMA
     select SSTAR_CMDQ
     select SSTAR_EMAC
