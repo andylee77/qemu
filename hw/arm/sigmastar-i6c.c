@@ -35,9 +35,10 @@
 #include "hw/core/loader.h"
 #include "hw/char/serial-mm.h"
 #include "hw/core/qdev-properties.h"
-#include "hw/misc/unimp.h"
+#include "hw/core/qdev-properties-system.h"
 #include "qobject/qlist.h"
 #include "system/address-spaces.h"
+#include "system/blockdev.h"
 #include "system/qtest.h"
 #include "system/system.h"
 #include "target/arm/cpu-qom.h"
@@ -162,6 +163,36 @@ static void i6c_timer_init(SigmaStarI6CMachineState *s)
     for (int i = 0; i < ARRAY_SIZE(fiq); i++) {
         sysbus_connect_irq(sbd, i, i6c_intc_line(s, true, fiq[i]));
     }
+}
+
+/*
+ * The serial flash: the FSP and QSPI banks (PM 0x0016, 0x0017), the CPU
+ * read window, and the FSP's interrupt on main intc IRQ 5. The part is
+ * the first -drive if=mtd.
+ */
+static void i6c_fsp_init(SigmaStarI6CMachineState *s)
+{
+    DeviceState *dev;
+    SysBusDevice *sbd;
+    DriveInfo *di = drive_get(IF_MTD, 0, 0);
+
+    object_initialize_child(OBJECT(s), "fsp", &s->fsp, TYPE_SSTAR_FSP);
+    dev = DEVICE(&s->fsp);
+    sbd = SYS_BUS_DEVICE(dev);
+    if (di) {
+        qdev_prop_set_drive_err(dev, "drive", blk_by_legacy_dinfo(di),
+                                &error_fatal);
+    }
+    qdev_prop_set_uint32(dev, "flash-jedec", s->flash_jedec);
+    sysbus_realize(sbd, &error_fatal);
+    memory_region_add_subregion_overlap(get_system_memory(),
+                                        I6C_RIU_REG(0x0016, 0),
+                                        sysbus_mmio_get_region(sbd, 0), 1);
+    memory_region_add_subregion_overlap(get_system_memory(),
+                                        I6C_RIU_REG(0x0017, 0),
+                                        sysbus_mmio_get_region(sbd, 1), 1);
+    sysbus_mmio_map(sbd, 2, I6C_NOR_BASE);
+    sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, 5));
 }
 
 /* The UARTs' MPLL clock, 172.8 MHz */
@@ -342,8 +373,7 @@ static void i6c_init(MachineState *machine)
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->riu), 0, I6C_RIU_BASE, -1);
     i6c_timer_init(s);
     i6c_uart_init(s);
-    create_unimplemented_device("sigmastar.nor-xiu", I6C_NOR_BASE,
-                                I6C_NOR_SIZE);
+    i6c_fsp_init(s);
 
     s->binfo.loader_start = I6C_DRAM_BASE;
     s->binfo.ram_size = machine->ram_size;
@@ -352,6 +382,17 @@ static void i6c_init(MachineState *machine)
     s->binfo.board_setup_addr = I6C_IMI_BASE;
     s->binfo.write_board_setup = i6c_write_ipl_state;
     arm_load_kernel(&s->cpu, machine, &s->binfo);
+}
+
+static void i6c_machine_instance_init(Object *obj)
+{
+    SigmaStarI6CMachineState *s = SIGMASTAR_I6C_MACHINE(obj);
+
+    object_property_add_uint32_ptr(obj, "flash-jedec", &s->flash_jedec,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_set_description(obj, "flash-jedec",
+                                    "JEDEC ID the SPI NOR answers to RDID "
+                                    "(e.g. 0xc84018); 0 takes the image's");
 }
 
 static void i6c_machine_class_init(ObjectClass *oc, const void *data)
@@ -402,6 +443,7 @@ static const TypeInfo i6c_machine_types[] = {
         .abstract = true,
         .instance_size = sizeof(SigmaStarI6CMachineState),
         .class_size = sizeof(SigmaStarI6CMachineClass),
+        .instance_init = i6c_machine_instance_init,
         .class_init = i6c_machine_class_init,
     },
     I6C_PART_TYPE(ssc377),

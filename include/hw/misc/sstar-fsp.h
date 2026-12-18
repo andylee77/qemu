@@ -1,0 +1,85 @@
+/*
+ * SigmaStar FSP and QSPI serial flash controller, with its flash part
+ *
+ * Copyright (c) 2026 andylee77 <andylee77@users.noreply.github.com>
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#ifndef HW_MISC_SSTAR_FSP_H
+#define HW_MISC_SSTAR_FSP_H
+
+#include "hw/core/sysbus.h"
+#include "hw/misc/ingenic-sfc-nor.h"
+#include "qom/object.h"
+
+#define TYPE_SSTAR_FSP "sstar-fsp"
+OBJECT_DECLARE_SIMPLE_TYPE(SStarFspState, SSTAR_FSP)
+
+#define SSTAR_FSP_BANK_SIZE     0x200
+#define SSTAR_FSP_BANK_REGS     0x80
+#define SSTAR_FSP_WINDOW_SIZE   0x02000000
+#define SSTAR_FSP_WBF_SIZE      15
+#define SSTAR_FSP_RBF_SIZE      10
+
+/* The SNI's magic */
+#define SSTAR_SNI_MAGIC         "MSTARSEMIUSFDCIS"
+#define SSTAR_SNI_ID_MAX        15
+
+struct SStarFspState {
+    /*< private >*/
+    SysBusDevice parent_obj;
+    /*< public >*/
+
+    MemoryRegion fsp_io;        /* MMIO 0: the FSP bank */
+    MemoryRegion qspi_io;       /* MMIO 1: the QSPI bank */
+    MemoryRegion window;        /* MMIO 2: the CPU read window */
+    qemu_irq irq;
+
+    BlockBackend *blk;
+    uint32_t jedec;             /* "flash-jedec": 0 takes the image's ID */
+
+    uint16_t fsp[SSTAR_FSP_BANK_REGS];
+    uint16_t qspi[SSTAR_FSP_BANK_REGS];
+    uint32_t outside_left;      /* outside write buffer bytes still due */
+    bool outside_wait;          /* a fire waits for them */
+    int32_t resume_cmd;         /* where that fire resumes */
+    int32_t resume_byte;
+
+    /* The part */
+    uint8_t *data;              /* the array, as the backend holds it */
+    uint32_t size;
+    int64_t blk_len;
+    uint8_t id[SSTAR_SNI_ID_MAX];
+    uint8_t id_len;
+    bool selected;
+    uint8_t cmd;
+    uint32_t pos;               /* bytes of the command so far */
+    uint32_t addr;
+    bool wel;
+
+    /* SPI NOR */
+    uint8_t sr[3];
+    uint8_t ear;                /* extended address register (0xC5) */
+    uint8_t sfdp[INGENIC_SFC_NOR_SFDP_SIZE];  /* RDSFDP (0x5A) */
+};
+
+/*
+ * The hardware read path: BDMA (source SPI) and the CPU window read the
+ * flash at @addr.
+ */
+void sstar_fsp_read(SStarFspState *s, uint32_t addr, uint8_t *buf,
+                    uint32_t len);
+
+/* BDMA (destination FSP) feeds the outside write buffer */
+void sstar_fsp_outside_write(SStarFspState *s, const uint8_t *buf,
+                             uint32_t len);
+
+/*
+ * The array as the boot ROM reads it, from @offset. Returns false if the
+ * range is beyond the part.
+ */
+bool sstar_fsp_rom_read(SStarFspState *s, uint32_t offset, uint8_t *buf,
+                        uint32_t len);
+
+#endif /* HW_MISC_SSTAR_FSP_H */
