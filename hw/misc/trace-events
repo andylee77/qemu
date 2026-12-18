@@ -15,6 +15,7 @@ sstar_vif_frame(uint64_t frame, const char *what) "frame %" PRIu64 " %s"
 
 # sstar-isp.c
 sstar_isp_frame(const char *what) "%s"
+sstar_isp_statistics(uint64_t frame, unsigned mean_y) "frame %" PRIu64 " AE mean Y %u"
 
 # sstar-scl.c
 sstar_scl_frame(int inst, uint64_t frame, const char *what) "instance %d frame %" PRIu64 " %s"

@@ -37,18 +37,39 @@
  *           (ISP_CMDQ_DONE, ISP0_GP_INT0 to 4, CMDQ_ISP0_INT2) once; then
  *           the scaler's end
  *
- * At a frame's end the ISP also writes its AE statistics, when the sta
- * bank (0x131B, RIU storage) enables them (reg 0x02 bit 0), at the base
- * of regs 0x08 and 0x09 (address bits 19:4, then bits 31:20 in 11:0),
- * through the MIU MMU's view: 0x1000 bytes of a mid-grey scene, every
- * byte 0x80. The model's picture does not follow the exposure, so the
- * vendor AE finds the scene exposed and leaves the frame length be;
- * with the zeros it found otherwise it lengthens the exposure, and the
- * sensor's frame with it, as far as it goes. The AWB and histogram
- * buffers are not written.
+ * At a frame's end, before the output done, the ISP writes its 3A
+ * statistics from the image sensor's picture of the frame, each when the
+ * sta bank (0x131B, RIU storage) enables it in reg 0x02, at the base its
+ * pair of registers gives (address bits 19:4, then bits 31:20 in 11:0),
+ * through the MIU MMU's view:
+ *
+ *   AE (bit 0; regs 0x08, 0x09)   32 x 32 blocks of {R, G, B, Y}, a byte
+ *            each, row-major; blocks of regs 0x30, 0x31 (size - 1) from
+ *            regs 0x34, 0x35
+ *   AWB (bit 4; regs 0x0A, 0x0B)  {R, G, B} for each of the blocks of
+ *            regs 0x40 to 0x45 (size - 1, count - 1, offset)
+ *   histogram (bits 8, 12; regs 0x0C, 0x0D)  two windows of 128 u16 bins
+ *            at + 0 and + 0x100, little-endian, one count for each block of
+ *            regs 0x61 to 0x66 (as AWB's) inside the window of regs 0x69
+ *            to 0x6C, or 0x6D to 0x70 (offset, size - 1, in blocks,
+ *            across then down), binned by its Y, two values to a bin
+ *
+ * Each value is a block's average in linear light, 255 the sensor's full
+ * scale: the picture's gamma (2.2) undone. Y is the BT.601 luma of the
+ * block's R, G and B. AE and the histogram take the picture with its
+ * white balanced (taps 3 and 5, regs 0x03 and 0x05; the picture's own
+ * balance stands for the gains the AWB set), AWB as the sensor gives it,
+ * the image sensor's raw response on each colour (regs 0x04: taps 2 and
+ * 4 are before the gains). The values so follow exposure x gain up to
+ * the full scale, and the vendor AE can close its loop.
+ *
+ * The picture is drawn at a quarter of the input's size each way (isp1
+ * regs 0x30, 0x31, else the AE grid's), a sample for each 4 x 4 pixels
+ * at their centre, and each sample counts in the block its centre is in.
  */
 
 #include "qemu/osdep.h"
+#include <math.h>
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
@@ -56,6 +77,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/misc/sstar-isp.h"
 #include "hw/misc/sstar-riu.h"
+#include "hw/sensor/image-sensor.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
 #include "trace.h"
@@ -82,10 +104,32 @@
 #define STA_BANK        0x131b
 #define STA_EN          0x02
 #define STA_AE_EN       BIT(0)
-#define STA_AE_LO       0x08
-#define STA_AE_HI       0x09
-#define AE_STATS_SIZE   0x1000
-#define AE_STATS_LEVEL  0x80        /* not confirmed on silicon */
+#define STA_AWB_EN      BIT(4)
+#define STA_HIST0_EN    BIT(8)
+#define STA_HIST1_EN    BIT(12)
+#define STA_AE_TAP      0x03
+#define STA_HIST_TAP    0x05
+#define STA_AE_BASE     0x08
+#define STA_AWB_BASE    0x0a
+#define STA_HIST_BASE   0x0c
+#define STA_AE_BLK      0x30        /* x, y size - 1 */
+#define STA_AE_OFF      0x34        /* x, y */
+#define STA_AWB_BLK     0x40        /* x, y size - 1; 0x42 counts - 1 */
+#define STA_AWB_OFF     0x44
+#define STA_HIST_BLK    0x61        /* the same as AWB's, from here */
+#define STA_HIST_OFF    0x65
+#define STA_HIST_WIN    0x69        /* x off, x size - 1, y off, y size - 1 */
+
+#define AE_BLOCKS       32
+#define AWB_MAX_X       128
+#define AWB_MAX_Y       90
+#define HIST_BINS       128
+#define HIST_WIN1       0x100
+#define STATS_SUB       4           /* the sampling step, in pixels */
+
+/* isp1's input size */
+#define R1_WIDTH_M1     0x30
+#define R1_HEIGHT_M1    0x31
 
 #define G1_BUSY_RISE    BIT(9)
 #define G1_BUSY_FALL    BIT(10)
@@ -116,23 +160,269 @@ static uint16_t isp_sta(SStarIspState *s, int reg)
                                  MEMTXATTRS_UNSPECIFIED, NULL);
 }
 
+/* A value in 0 to 255 as the picture has it, in linear light in 1/256ths */
+static uint32_t isp_linear[256];
+
+typedef uint64_t IspSum[3];
+
+/* A grid of blocks; each column and row of samples' block, or -1 */
+typedef struct IspGrid {
+    uint32_t nx, ny;
+    int *col, *row;
+    IspSum *sum;                /* R, G, B in 1/256ths, as weighted */
+    uint32_t *n;
+} IspGrid;
+
+static uint64_t isp_sta_addr(SStarIspState *s, int reg)
+{
+    return (uint64_t)isp_sta(s, reg) << 4 |
+           (uint64_t)(isp_sta(s, reg + 1) & 0xfff) << 20;
+}
+
+/*
+ * @nx x @ny blocks of @bw x @bh pixels from @x0, @y0, over samples @sw x
+ * @sh of a @fw x @fh frame
+ */
+static void isp_grid_init(IspGrid *g, uint32_t nx, uint32_t ny,
+                          uint32_t bw, uint32_t bh, uint32_t x0, uint32_t y0,
+                          uint32_t sw, uint32_t sh, uint32_t fw, uint32_t fh)
+{
+    g->nx = nx;
+    g->ny = ny;
+    g->col = g_new(int, sw);
+    g->row = g_new(int, sh);
+    g->sum = g_new0(IspSum, nx * ny);
+    g->n = g_new0(uint32_t, nx * ny);
+    for (uint32_t x = 0; x < sw; x++) {
+        uint32_t px = ((uint64_t)2 * x + 1) * fw / (2 * sw);
+
+        g->col[x] = px >= x0 && (px - x0) / bw < nx ? (px - x0) / bw : -1;
+    }
+    for (uint32_t y = 0; y < sh; y++) {
+        uint32_t py = ((uint64_t)2 * y + 1) * fh / (2 * sh);
+
+        g->row[y] = py >= y0 && (py - y0) / bh < ny ? (py - y0) / bh : -1;
+    }
+}
+
+static void isp_grid_free(IspGrid *g)
+{
+    g_free(g->col);
+    g_free(g->row);
+    g_free(g->sum);
+    g_free(g->n);
+}
+
+/* Block @i's average of colour @c, in 1/256ths */
+static double isp_grid_avg(const IspGrid *g, unsigned i, int c)
+{
+    return g->n[i] ? (double)g->sum[i][c] / g->n[i] : 0;
+}
+
+static uint8_t isp_level(double v)
+{
+    return MIN(lround(v / 256), 255);
+}
+
+/* A block's Y: the BT.601 luma of its averages before they are rounded */
+static uint8_t isp_grid_luma(const IspGrid *g, unsigned i)
+{
+    return isp_level(0.299 * isp_grid_avg(g, i, 0) +
+                     0.587 * isp_grid_avg(g, i, 1) +
+                     0.114 * isp_grid_avg(g, i, 2));
+}
+
+/* The picture's samples into each grid, @raw[] the sensor's response */
+static void isp_sample(const uint8_t *luma, const uint8_t *uv, uint32_t sw,
+                       uint32_t sh, IspGrid *const *grids, const bool *wb,
+                       int ngrids, const uint32_t raw[3])
+{
+    for (uint32_t y = 0; y < sh; y++) {
+        const uint8_t *l = luma + (size_t)y * sw;
+        const uint8_t *c = uv + (size_t)(y / 2) * sw;
+
+        for (uint32_t x = 0; x < sw; x++) {
+            int yy = 298 * (l[x] - 16) + 128;
+            int u = c[x & ~1u] - 128, v = c[x | 1] - 128;
+            uint32_t lin[3] = {
+                isp_linear[MIN(MAX((yy + 409 * v) >> 8, 0), 255)],
+                isp_linear[MIN(MAX((yy - 100 * u - 208 * v) >> 8, 0), 255)],
+                isp_linear[MIN(MAX((yy + 516 * u) >> 8, 0), 255)],
+            };
+
+            for (int k = 0; k < ngrids; k++) {
+                IspGrid *g = grids[k];
+                int bx = g->col[x], by = g->row[y];
+                unsigned i;
+
+                if (bx < 0 || by < 0) {
+                    continue;
+                }
+                i = by * g->nx + bx;
+                for (int ch = 0; ch < 3; ch++) {
+                    g->sum[i][ch] += wb[k] ? lin[ch] :
+                                     ((uint64_t)lin[ch] * raw[ch]) >> 16;
+                }
+                g->n[i]++;
+            }
+        }
+    }
+}
+
+/* A histogram window of 128 bins over the grid's blocks, by their Y */
+static void isp_hist_window(SStarIspState *s, const IspGrid *g, int reg,
+                            uint16_t *bins)
+{
+    uint32_t x0 = isp_sta(s, reg) & 0x7f;
+    uint32_t x1 = x0 + (isp_sta(s, reg + 1) & 0x7f);
+    uint32_t y0 = isp_sta(s, reg + 2) & 0x7f;
+    uint32_t y1 = y0 + (isp_sta(s, reg + 3) & 0x7f);
+
+    memset(bins, 0, HIST_BINS * sizeof(*bins));
+    for (uint32_t y = y0; y <= MIN(y1, g->ny - 1); y++) {
+        for (uint32_t x = x0; x <= MIN(x1, g->nx - 1); x++) {
+            uint16_t *b = &bins[isp_grid_luma(g, y * g->nx + x) >> 1];
+
+            *b = MIN(*b + 1, UINT16_MAX);
+        }
+    }
+    for (int i = 0; i < HIST_BINS; i++) {
+        bins[i] = cpu_to_le16(bins[i]);
+    }
+}
+
+static void isp_put(SStarIspState *s, uint64_t addr, const void *p, size_t n)
+{
+    if (addr) {
+        address_space_write(&s->miu_as, addr, MEMTXATTRS_UNSPECIFIED, p, n);
+    }
+}
+
+/* Taps 3 and 5 are after the white-balance gains, 2 and 4 before */
+static bool isp_tap_balanced(uint16_t tap)
+{
+    tap &= 0xf;
+    return tap == 3 || tap == 5;
+}
+
 static void isp_statistics(SStarIspState *s)
 {
-    uint8_t ae[AE_STATS_SIZE];
-    uint16_t hi;
-    uint64_t addr;
+    ImageSensorState *sensor = image_sensor_find(0);
+    uint16_t en;
+    uint32_t fw, fh, sw, sh;
+    uint32_t aw, ah, wbx, wby, hbx, hby;
+    double f[3] = {
+        IMAGE_SENSOR_RAW_R / 256.0, 1, IMAGE_SENSOR_RAW_B / 256.0,
+    };
+    uint32_t raw[3];
+    IspGrid ae = { 0 }, awb = { 0 }, hist = { 0 };
+    IspGrid *grids[3];
+    bool wb[3];
+    int n = 0;
+    g_autofree uint8_t *luma = NULL;
+    g_autofree uint8_t *uv = NULL;
 
-    if (!s->miu || !(isp_sta(s, STA_EN) & STA_AE_EN)) {
+    if (!s->miu || !sensor) {
         return;
     }
-    hi = isp_sta(s, STA_AE_HI);
-    addr = (uint64_t)isp_sta(s, STA_AE_LO) << 4 | (uint64_t)(hi & 0xfff) << 20;
-    if (!addr) {
+    en = isp_sta(s, STA_EN);
+    if (!(en & (STA_AE_EN | STA_AWB_EN | STA_HIST0_EN | STA_HIST1_EN))) {
         return;
     }
-    memset(ae, AE_STATS_LEVEL, sizeof(ae));
-    address_space_write(&s->miu_as, addr, MEMTXATTRS_UNSPECIFIED, ae,
-                        sizeof(ae));
+    aw = (isp_sta(s, STA_AE_BLK) & 0x7f) + 1;
+    ah = (isp_sta(s, STA_AE_BLK + 1) & 0x7f) + 1;
+    wbx = MIN((isp_sta(s, STA_AWB_BLK + 2) & 0x7f) + 1, AWB_MAX_X);
+    wby = MIN((isp_sta(s, STA_AWB_BLK + 3) & 0x7f) + 1, AWB_MAX_Y);
+    hbx = MIN((isp_sta(s, STA_HIST_BLK + 2) & 0x7f) + 1, AWB_MAX_X);
+    hby = MIN((isp_sta(s, STA_HIST_BLK + 3) & 0x7f) + 1, AWB_MAX_Y);
+
+    /* the input's size, else what the AE grid spans */
+    fw = s->regs[1][R1_WIDTH_M1] & 0x1fff;
+    fh = s->regs[1][R1_HEIGHT_M1] & 0x1fff;
+    if (fw && fh) {
+        fw++;
+        fh++;
+    } else {
+        fw = (isp_sta(s, STA_AE_OFF) & 0xfff) + AE_BLOCKS * aw;
+        fh = (isp_sta(s, STA_AE_OFF + 1) & 0xfff) + AE_BLOCKS * ah;
+    }
+    sw = MAX(fw / STATS_SUB, 2) & ~1u;
+    sh = MAX(fh / STATS_SUB, 2) & ~1u;
+    luma = g_malloc((size_t)sw * sh);
+    uv = g_malloc((size_t)sw * sh / 2);
+    image_sensor_render_planes(sensor, sensor->frame, sw, sh, luma, uv);
+
+    image_sensor_raw_factors(sensor, IMAGE_SENSOR_PART_NONE, f);
+    for (int i = 0; i < 3; i++) {
+        raw[i] = lround(f[i] * 65536);
+    }
+    if (en & STA_AE_EN) {
+        isp_grid_init(&ae, AE_BLOCKS, AE_BLOCKS, aw, ah,
+                      isp_sta(s, STA_AE_OFF) & 0xfff,
+                      isp_sta(s, STA_AE_OFF + 1) & 0xfff, sw, sh, fw, fh);
+        wb[n] = isp_tap_balanced(isp_sta(s, STA_AE_TAP));
+        grids[n++] = &ae;
+    }
+    if (en & STA_AWB_EN) {
+        isp_grid_init(&awb, wbx, wby,
+                      (isp_sta(s, STA_AWB_BLK) & 0x3ff) + 1,
+                      (isp_sta(s, STA_AWB_BLK + 1) & 0x3ff) + 1,
+                      isp_sta(s, STA_AWB_OFF) & 0xfff,
+                      isp_sta(s, STA_AWB_OFF + 1) & 0xfff, sw, sh, fw, fh);
+        wb[n] = false;
+        grids[n++] = &awb;
+    }
+    if (en & (STA_HIST0_EN | STA_HIST1_EN)) {
+        isp_grid_init(&hist, hbx, hby,
+                      (isp_sta(s, STA_HIST_BLK) & 0x3ff) + 1,
+                      (isp_sta(s, STA_HIST_BLK + 1) & 0x3ff) + 1,
+                      isp_sta(s, STA_HIST_OFF) & 0xfff,
+                      isp_sta(s, STA_HIST_OFF + 1) & 0xfff, sw, sh, fw, fh);
+        wb[n] = isp_tap_balanced(isp_sta(s, STA_HIST_TAP));
+        grids[n++] = &hist;
+    }
+    isp_sample(luma, uv, sw, sh, grids, wb, n, raw);
+
+    if (en & STA_AE_EN) {
+        uint8_t rec[AE_BLOCKS * AE_BLOCKS][4];
+        uint32_t sum = 0;
+
+        for (unsigned i = 0; i < AE_BLOCKS * AE_BLOCKS; i++) {
+            for (int c = 0; c < 3; c++) {
+                rec[i][c] = isp_level(isp_grid_avg(&ae, i, c));
+            }
+            rec[i][3] = isp_grid_luma(&ae, i);
+            sum += rec[i][3];
+        }
+        isp_put(s, isp_sta_addr(s, STA_AE_BASE), rec, sizeof(rec));
+        trace_sstar_isp_statistics(sensor->frame,
+                                   sum / (AE_BLOCKS * AE_BLOCKS));
+        isp_grid_free(&ae);
+    }
+    if (en & STA_AWB_EN) {
+        g_autofree uint8_t *rec = g_malloc(wbx * wby * 3);
+
+        for (unsigned i = 0; i < wbx * wby; i++) {
+            for (int c = 0; c < 3; c++) {
+                rec[i * 3 + c] = isp_level(isp_grid_avg(&awb, i, c));
+            }
+        }
+        isp_put(s, isp_sta_addr(s, STA_AWB_BASE), rec, wbx * wby * 3);
+        isp_grid_free(&awb);
+    }
+    if (en & (STA_HIST0_EN | STA_HIST1_EN)) {
+        uint64_t base = isp_sta_addr(s, STA_HIST_BASE);
+        uint16_t bins[HIST_BINS];
+
+        for (int w = 0; w < 2; w++) {
+            if (en & (w ? STA_HIST1_EN : STA_HIST0_EN)) {
+                isp_hist_window(s, &hist, STA_HIST_WIN + 4 * w, bins);
+                isp_put(s, base ? base + w * HIST_WIN1 : 0, bins,
+                        sizeof(bins));
+            }
+        }
+        isp_grid_free(&hist);
+    }
 }
 
 static void isp_frame(void *opaque, int n, int level)
@@ -353,6 +643,9 @@ static void isp_class_init(ObjectClass *oc, const void *data)
     dc->vmsd = &vmstate_sstar_isp;
     rc->phases.hold = isp_reset_hold;
     rc->phases.exit = isp_reset_exit;
+    for (int i = 0; i < 256; i++) {
+        isp_linear[i] = lrint(255.0 * 256 * pow(i / 255.0, 2.2));
+    }
 }
 
 static const TypeInfo isp_type_info = {

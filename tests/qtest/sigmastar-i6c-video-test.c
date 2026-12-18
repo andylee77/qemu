@@ -20,9 +20,9 @@
  * At a frame's end the scaler writes the sensor's picture, NV12, into
  * each enabled output port's luma and chroma blocks (bank 0x1253 + port,
  * each block's enable in its reg 0x00) with the block's pitch, the ring
- * port and a frame port alike, and the
- * ISP its AE statistics (bank 0x131B) as a mid-grey scene. With the MIU
- * MMU off, MIU addresses are the DRAM's offsets.
+ * port and a frame port alike, and the ISP its AE statistics (bank
+ * 0x131B) of the same picture: 32 x 32 records of R, G, B and their luma.
+ * With the MIU MMU off, MIU addresses are the DRAM's offsets.
  */
 
 #include "qemu/osdep.h"
@@ -353,9 +353,13 @@ static void test_statistics(void)
 {
     QTestState *qts = video_start();
     uint8_t ae[0x1000];
+    bool varies = false;
 
     qtest_writew(qts, STA(0x08), AE_MIU >> 4 & 0xffff);
     qtest_writew(qts, STA(0x09), AE_MIU >> 20);
+    qtest_writew(qts, STA(0x03), 5);
+    qtest_writew(qts, STA(0x30), 7);
+    qtest_writew(qts, STA(0x31), 7);
     qtest_memset(qts, DRAM + AE_MIU, 0, sizeof(ae) + 16);
 
     /* AE off: nothing */
@@ -363,12 +367,18 @@ static void test_statistics(void)
     qtest_memread(qts, DRAM + AE_MIU, ae, sizeof(ae));
     g_assert_cmpuint(ae[0], ==, 0);
 
+    /* On: the bars' blocks, each with the luma of its colours */
     qtest_writew(qts, STA(0x02), 0x1111);
     qtest_clock_step(qts, FRAME);
     qtest_memread(qts, DRAM + AE_MIU, ae, sizeof(ae));
-    for (int i = 0; i < sizeof(ae); i++) {
-        g_assert_cmpuint(ae[i], ==, 0x80);
+    for (int i = 0; i < sizeof(ae); i += 4) {
+        int y = (299 * ae[i] + 587 * ae[i + 1] + 114 * ae[i + 2] + 500) /
+                1000;
+
+        g_assert_cmpint(abs(ae[i + 3] - y), <=, 1);
+        varies |= ae[i + 3] != ae[3];
     }
+    g_assert_true(varies);
     g_assert_cmpuint(qtest_readb(qts, DRAM + AE_MIU + sizeof(ae)), ==, 0);
     qtest_quit(qts);
 }
