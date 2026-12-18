@@ -21,7 +21,8 @@
  *               0x1F221200 and the FUART at 0x1F220400
  *               the SD host (FCIE IP 1) at bank 0x1410, the EMAC
  *               at banks 0x1510 and 0x1518, the RTC at PM bank 0x0034,
- *               the crypto engine at bank 0x1122
+ *               the crypto engine at bank 0x1122, the USB host
+ *               (EHCI) at bank 0x1424 and its PHY at 0x1421
  *   0x1F343C00  the EMAC's 32-bit register view
  *   0x20000000  DRAM (MIU0), the part's in-package size, repeated up to
  *   0x50000000  the MIU MMU's window and the rest of the decode: reads 0
@@ -332,6 +333,30 @@ static void i6c_aesdma_init(SigmaStarI6CMachineState *s)
     sysbus_realize(sbd, &error_fatal);
     i6c_riu_map(sbd, I6C_AESDMA_BANK, 0);
     sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, I6C_AESDMA_LINE));
+}
+
+/*
+ * The USB host: its EHCI's RIU view on bank 0x1424, the UTMI PHY on bank
+ * 0x1421, main intc IRQ 31. The BC (0x1422) and USBC (0x1423) banks stay
+ * plain storage. USB devices go on its bus with -device.
+ */
+#define I6C_UHC_BANK        0x1424
+#define I6C_UTMI_BANK       0x1421
+#define I6C_UHC_LINE        31
+
+static void i6c_uhc_init(SigmaStarI6CMachineState *s)
+{
+    SysBusDevice *sbd;
+
+    object_initialize_child(OBJECT(s), "uhc", &s->uhc, TYPE_SSTAR_UHC);
+    sbd = SYS_BUS_DEVICE(&s->uhc);
+    qdev_prop_set_uint64(DEVICE(sbd), "dram-base", I6C_DRAM_BASE);
+    sysbus_realize(sbd, &error_fatal);
+    i6c_riu_map(sbd, I6C_UHC_BANK, 0);
+    memory_region_add_subregion_overlap(get_system_memory(),
+                                        I6C_RIU_REG(I6C_UTMI_BANK, 0),
+                                        sysbus_mmio_get_region(sbd, 1), 1);
+    sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, I6C_UHC_LINE));
 }
 
 /* The UARTs' MPLL clock, 172.8 MHz */
@@ -666,6 +691,7 @@ static void i6c_init(MachineState *machine)
     i6c_fcie_init(s);
     i6c_rtcpwc_init(s);
     i6c_aesdma_init(s);
+    i6c_uhc_init(s);
     /*
      * Below the flash window the bus answers: the vendor U-Boot reads
      * address 0 (a NULL string) and goes on. What is there, the boot

@@ -23,6 +23,7 @@
 #include "hw/rtc/sstar-rtcpwc.h"
 #include "hw/sd/sstar-fcie.h"
 #include "hw/timer/sstar-timer.h"
+#include "hw/usb/sstar-uhc.h"
 #include "qom/object.h"
 
 /* CPU physical map */
@@ -87,6 +88,7 @@ struct SigmaStarI6CMachineState {
     SStarFcieState fcie;
     SStarRtcpwcState rtcpwc;
     SStarAesdmaState aesdma;
+    SStarUhcState uhc;
     MemoryRegion imi;
     MemoryRegion *dram_alias;
     MemoryRegion uart_usr[I6C_NUM_UARTS];
