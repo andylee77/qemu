@@ -3,7 +3,9 @@
 Companion scripts for booting and driving the Ingenic T-series machine
 types (`ingenic-t10` through `ingenic-t33`) provided by this QEMU fork.
 Distributed alongside the `qemu-system-mipsel` binary in release tarballs;
-also usable in-tree from the build directory.
+also usable in-tree from the build directory. The tarballs also carry
+`qemu-system-aarch64` with the SigmaStar Infinity6C machines (`ssc377d`
+and its siblings), described in [SigmaStar Infinity6C](#sigmastar-infinity6c).
 
 ## Release binaries
 
@@ -21,7 +23,9 @@ Per-machine memory maps and the state of every block (modelled,
 register-accurate, register-less window, stub), generated from the model
 by `devdoc.py`, are in [devices/](devices/index.md), with the boot paths
 and how the models were checked in [devices/README.md](devices/README.md).
-`devdoc.py --check` fails when the pages are stale; CI runs it.
+`devdoc.py --check` fails when the pages are stale; CI runs it. The
+SigmaStar machines' pages are in [devices/sigmastar/](devices/sigmastar/index.md),
+written and checked the same way by `sigmastar-devdoc.py`.
 
 ## Building and testing
 
@@ -33,22 +37,34 @@ jobs complete with a mid-grey picture):
 sh .github/scripts/build-ffmpeg.sh "$HOME/ffmpeg"
 mkdir build && cd build
 PKG_CONFIG_PATH="$HOME/ffmpeg/lib/pkgconfig" ../configure \
-    --target-list=mipsel-softmmu,riscv32-softmmu --enable-slirp \
+    --target-list=mipsel-softmmu,riscv32-softmmu,nds32-softmmu,aarch64-softmmu \
+    --with-devices-aarch64=sigmastar --enable-slirp \
     --enable-ingenic-vdec-avcodec
-ninja qemu-system-mipsel qemu-system-riscv32
+ninja qemu-system-mipsel qemu-system-riscv32 qemu-system-nds32 \
+    qemu-system-aarch64
 ```
+
+`--with-devices-aarch64=sigmastar` builds the SigmaStar machines alone
+into `qemu-system-aarch64` (`configs/devices/aarch64-softmmu/sigmastar.mak`)
+rather than every ARM board; leave `aarch64-softmmu` out for the Ingenic
+machines only.
 
 Before a change goes in:
 
 - `JOBS=4 sh .github/scripts/run-qtests.sh build qtest-logs` builds and
   runs every `tests/qtest/ingenic-*-test` against
-  `build/qemu-system-mipsel`, each under a 10 minute limit (`TIMEOUT`),
-  with each test's log in `qtest-logs/`. A test that fails among the
-  others runs once more alone and is reported as a flake if it passes
-  then. A new `ingenic-*-test.c` needs no edit to the script.
+  `build/qemu-system-mipsel` and every `tests/qtest/sigmastar-*-test`
+  against `build/qemu-system-aarch64`, each under a 10 minute limit
+  (`TIMEOUT`), with each test's log in `qtest-logs/`. A test that fails
+  among the others runs once more alone and is reported as a flake if it
+  passes then. A family whose binary is not built is skipped, and the
+  summary says so. A new `ingenic-*-test.c` or `sigmastar-*-test.c`
+  needs no edit to the script.
 - `python3 contrib/ingenic/devdoc.py --check --qemu
   build/qemu-system-mipsel` fails when the device pages are stale; without
-  `--check` it writes them.
+  `--check` it writes them. `python3 contrib/ingenic/sigmastar-devdoc.py
+  --check --qemu build/qemu-system-aarch64` does the same for the
+  SigmaStar pages.
 - `scripts/checkpatch.pl` is clean on each commit, one change a commit
   under a `subsystem: summary` subject, as QEMU's
   [style](../../docs/devel/style.rst) and
@@ -57,9 +73,9 @@ Before a change goes in:
   which the Windows build lacks: guard it with `CONFIG_LINUX`.
 
 CI (`.github/workflows/build-ingenic.yml`) builds for Linux x86_64 and
-aarch64, macOS and Windows, runs the qtests on both Linux builds and the
-device-page check on x86_64, and checks that the Linux binaries start on
-Debian 12 and 13 and Ubuntu 24.04 and 26.04. It runs on an `ingenic-*`
+aarch64, macOS and Windows, runs the Ingenic and SigmaStar qtests on both
+Linux builds and the device-page checks on x86_64, and checks that the
+Linux binaries start on Debian 12 and 13 and Ubuntu 24.04 and 26.04. It runs on an `ingenic-*`
 tag, which also publishes the release, and on demand on any branch, a
 fork's included:
 
@@ -2578,3 +2594,85 @@ the cause is not found.
 
 The Thingino project publishes firmware images for each supported camera
 model: <https://github.com/themactep/thingino-firmware>
+
+## SigmaStar Infinity6C
+
+`qemu-system-aarch64` has the SigmaStar Infinity6C machines, one per part:
+
+| Machine | Part | DRAM (in the package) | Package |
+|---|---|---|---|
+| `ssc377` | SSC377 | 64 MiB | QFN88 |
+| `ssc377d` | SSC377D | 128 MiB | QFN88 |
+| `ssc377de` | SSC377DE | 128 MiB | QFN128 |
+| `ssc377qe` | SSC377QE | 256 MiB | QFN128 |
+| `ssc378de` | SSC378DE | 128 MiB | QFN128 |
+| `ssc378qe` | SSC378QE | 256 MiB | QFN128 |
+
+Each is one Cortex-A35 (r1p0) that runs AArch32 only, as the part does,
+with no crypto extension and CRC32 present. Around it: a GICv3 behind
+SigmaStar's own interrupt controller, the RIU register window at
+0x1f000000, the PM timers and watchdog, three UARTs (UART0, the first
+`-serial`, is the console), the FSP with its flash (`-drive if=mtd`: a
+SPI NOR, or a SPI NAND when the image starts with a NAND SNI), the BDMA, the EMAC and its PHY (the first `-nic`), the
+SD host (`-drive if=sd`), the USB host, the RTC, the crypto engine, three
+I2C masters, the MIU MMU, the command queues, the video input (VIF, ISP,
+scaler) fed by the image sensor model, the H.264 and JPEG encoders, and
+the audio codec's capture DMA. The map and the state of each block are in
+[devices/sigmastar/](devices/sigmastar/index.md); the header of
+`hw/arm/sigmastar-i6c.c` has the map with the RIU banks.
+
+### Booting a Thingino image
+
+From a flash image, through the whole boot chain:
+
+```sh
+cp camera-flash.bin flash.bin       # a copy: QEMU writes to it
+qemu-system-aarch64 -M ssc377d -nographic \
+    -drive if=mtd,format=raw,file=flash.bin \
+    -nic user,hostfwd=tcp:127.0.0.1:8080-:80
+```
+
+With a flash drive and neither `-kernel` nor `-bios`, the machine does
+what the boot ROM does: it reads the boot straps (SPI NOR), copies the
+IPL from the flash into the IMI SRAM and starts it in Monitor mode. The
+IPL, IPL_CUST and U-Boot then run from the image as on the part, so the
+image has to hold them where a camera's flash does. `-bios` loads a raw
+image into the IMI and starts it the same way.
+
+With `-kernel`, the kernel starts directly, in Secure SVC as the vendor
+boot chain leaves it, after the Secure set-up the IPL would make; the
+flash image then needs only the partitions the kernel mounts. A vendor
+kernel takes its built-in command line and device tree (QEMU passes
+ATAGs: no `-append` or `-dtb`). Thingino's `uImage` holds an XZ stream
+under the `lzma` type, which QEMU's uImage loader does not unpack, so
+wrap the kernel again uncompressed, with the same load address and
+entry:
+
+```sh
+dumpimage -l uImage                  # Load Address and Entry Point
+tail -c +65 uImage | xz -dq > Image
+mkimage -A arm -O linux -T kernel -C none -a <load> -e <entry> \
+    -n thingino -d Image uImage.raw
+qemu-system-aarch64 -M ssc377d -nographic -kernel uImage.raw \
+    -drive if=mtd,format=raw,file=flash.bin -nic user
+```
+
+A kernel of the mainline port boots with its device tree:
+`-kernel zImage -dtb sstar-infinity6c-ssc377d.dtb`.
+
+More of the board: `-drive if=sd,format=raw,file=sd.img` puts a card in
+the SD slot; `-device image-sensor,model=gc4653,bus=i2c1` puts a sensor on
+the second I2C master, for the video input to run (another `model=` for
+another camera); `-global sstar-bach.mic=tone:1000` gives the microphone
+a test tone, as for the Ingenic codec (see [Audio](#audio)).
+
+### Its qtests
+
+`tests/qtest/sigmastar-i6c-*-test.c` check the machine's registers and
+engines with no firmware. `run-qtests.sh` runs them with the Ingenic ones
+(see [Building and testing](#building-and-testing)); one alone:
+
+```sh
+QTEST_QEMU_BINARY=build/qemu-system-aarch64 \
+    build/tests/qtest/sigmastar-i6c-regs-test --tap -k
+```
