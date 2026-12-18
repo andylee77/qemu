@@ -1097,6 +1097,16 @@ F: hw/gpio/zaurus.c
 F: docs/system/arm/collie.rst
 F: tests/functional/arm/test_collie.py
 
+SigmaStar Infinity6C (SSC377 family)
+M: andylee77 <andylee77@users.noreply.github.com>
+L: qemu-arm@nongnu.org
+S: Maintained
+F: hw/arm/sigmastar-i6c.c
+F: include/hw/arm/sigmastar-i6c.h
+F: hw/*/sstar-*
+F: include/hw/*/sstar-*
+F: tests/qtest/sigmastar-i6c-*
+
 Stellaris
 M: Peter Maydell <peter.maydell@linaro.org>
 L: qemu-arm@nongnu.org

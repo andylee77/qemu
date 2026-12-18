@@ -760,6 +760,12 @@ config ARMSSE
     select SSE_COUNTER
     select SSE_TIMER
 
+config SIGMASTAR_I6C
+    bool
+    default y
+    depends on TCG && ARM
+    select UNIMP
+
 config AXIADO_SOC
     bool
     select ARM_GIC
