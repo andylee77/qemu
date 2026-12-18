@@ -18,7 +18,8 @@
  *               the UARTs are 16550s with their registers 8 bytes
  *               apart: UART0 (the console) at 0x1F221000, UART1 at
  *               0x1F221200 and the FUART at 0x1F220400
- *   0x20000000  DRAM (MIU0), the part's in-package size
+ *   0x20000000  DRAM (MIU0), the part's in-package size, repeated up to
+ *   0x50000000  the MIU MMU's window and the rest of the decode: reads 0
  *   0xA0000000  IMI SRAM, 240 KiB
  *
  * A -kernel boot enters the kernel in Secure SVC, as the vendor boot
@@ -36,6 +37,7 @@
 #include "hw/char/serial-mm.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
+#include "hw/misc/unimp.h"
 #include "qobject/qlist.h"
 #include "system/address-spaces.h"
 #include "system/blockdev.h"
@@ -369,15 +371,45 @@ static void i6c_write_ipl_state(ARMCPU *cpu,
                           arm_boot_address_space(cpu, info));
 }
 
+/*
+ * The MIU ignores the address bits above the fitted DRAM, so the DRAM
+ * repeats up to the MIU MMU's window at 0x50000000. The IPL sizes the
+ * DRAM by that wrap: it writes patterns at 0, 32, 64, 128, 256 and 512
+ * MiB from the base and reads them back. From 0x50000000 to the top of
+ * the decode window nothing is modelled: the vendor media stack clears
+ * buffers there, which must not land on the DRAM below. Not confirmed
+ * on silicon.
+ */
+static void i6c_dram_alias_init(SigmaStarI6CMachineState *s,
+                                MachineState *machine)
+{
+    uint64_t size = machine->ram_size;
+    int n = (I6C_MIU_MMU_BASE - I6C_DRAM_BASE) / size;
+
+    s->dram_alias = g_new0(MemoryRegion, n);
+    for (int i = 1; i < n; i++) {
+        memory_region_init_alias(&s->dram_alias[i], OBJECT(s),
+                                 "sigmastar.dram-alias[*]", machine->ram, 0,
+                                 size);
+        memory_region_add_subregion(get_system_memory(),
+                                    I6C_DRAM_BASE + i * size,
+                                    &s->dram_alias[i]);
+    }
+    create_unimplemented_device("sigmastar.miu-mmu", I6C_MIU_MMU_BASE,
+                                I6C_DRAM_BASE + I6C_DRAM_WINDOW -
+                                I6C_MIU_MMU_BASE);
+}
+
 static void i6c_init(MachineState *machine)
 {
     SigmaStarI6CMachineState *s = SIGMASTAR_I6C_MACHINE(machine);
     SigmaStarI6CMachineClass *sc = SIGMASTAR_I6C_MACHINE_GET_CLASS(machine);
     MemoryRegion *sysmem = get_system_memory();
 
-    /* The MIU decodes 0x20000000 to 0x9FFFFFFF */
-    if (machine->ram_size > 2 * GiB) {
-        error_report("%s: at most 2 GiB of DRAM", sc->part);
+    if (machine->ram_size > I6C_DRAM_WINDOW ||
+        !is_power_of_2(machine->ram_size)) {
+        error_report("%s: DRAM is a power of two of at most 2 GiB",
+                     sc->part);
         exit(1);
     }
 
@@ -388,6 +420,7 @@ static void i6c_init(MachineState *machine)
     i6c_intc_init(s);
 
     memory_region_add_subregion(sysmem, I6C_DRAM_BASE, machine->ram);
+    i6c_dram_alias_init(s, machine);
     memory_region_init_ram(&s->imi, NULL, "sigmastar.imi",
                            I6C_IMI_SIZE, &error_fatal);
     memory_region_add_subregion(sysmem, I6C_IMI_BASE, &s->imi);
