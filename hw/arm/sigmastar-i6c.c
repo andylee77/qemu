@@ -25,10 +25,16 @@
  * A -kernel boot enters the kernel in Secure SVC, as the vendor boot
  * chain does, after a stub in the IMI makes the Secure set-up the IPL
  * leaves for a kernel that turns itself Non-secure.
+ *
+ * Without -kernel, the boot ROM's effect: -bios loads a raw image into
+ * the IMI; else, with a flash drive, the ROM reads the boot straps and
+ * copies the IPL from the flash into the IMI. Either way the CPU leaves
+ * reset at the IMI's first word, in ARM state, Monitor mode, MMU off.
  */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
+#include "qemu/bswap.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "hw/arm/sigmastar-i6c.h"
@@ -42,6 +48,7 @@
 #include "system/address-spaces.h"
 #include "system/blockdev.h"
 #include "system/qtest.h"
+#include "system/reset.h"
 #include "system/system.h"
 #include "target/arm/cpu-qom.h"
 #include "target/arm/cpu-features.h"
@@ -62,6 +69,8 @@ static void i6c_cpu_init(SigmaStarI6CMachineState *s)
     object_property_set_bool(cpuobj, "has_el2", true, &error_fatal);
     object_property_set_uint(cpuobj, "midr", I6C_MIDR, &error_fatal);
     object_property_set_int(cpuobj, "cntfrq", I6C_CNTFRQ_HZ, &error_fatal);
+    /* Where the boot ROM starts the IPL */
+    object_property_set_uint(cpuobj, "rvbar", I6C_IMI_BASE, &error_fatal);
 
     /* No AES, PMULL, SHA1 or SHA2; CRC32 stays */
     FIELD_DP32_IDREG(isar, ID_ISAR5, AES, 0);
@@ -371,6 +380,102 @@ static void i6c_write_ipl_state(ARMCPU *cpu,
                           arm_boot_address_space(cpu, info));
 }
 
+/* DIDKEY register 0x70: the boot source the ROM latched from the straps */
+#define I6C_BOOT_TYPE       (0x0038 * SSTAR_RIU_BANK_REGS + 0x70)
+#define BOOT_NOR_SKIP_SD    BIT(1)
+#define BOOT_NOR            BIT(5)
+
+/* An IPL's stage header: branch, magic "IPL_", size, auth, CID, CRC */
+#define IPL_MAGIC           0x5f4c5049
+#define IPL_HDR_SIZE        16
+
+/*
+ * The boot ROM, as its effect: copy the IPL from flash offset 0 into the
+ * IMI. The size is the IPL header's. No ROM image is run. Whether the
+ * ROM checks the IPL's CRC-16 is not known; this one does not.
+ */
+static void i6c_rom_boot(SigmaStarI6CMachineState *s)
+{
+    uint16_t boot = s->riu.regs[I6C_BOOT_TYPE];
+    uint8_t hdr[IPL_HDR_SIZE];
+    g_autofree uint8_t *ipl = NULL;
+    uint32_t size;
+
+    if (!(boot & (BOOT_NOR | BOOT_NOR_SKIP_SD))) {
+        error_report("boot ROM: boot type 0x%04x is not SPI NOR", boot);
+        return;
+    }
+    if (!sstar_fsp_rom_read(&s->fsp, 0, hdr, sizeof(hdr))) {
+        error_report("boot ROM: the flash is too small for a %d-byte IPL "
+                     "header", IPL_HDR_SIZE);
+        return;
+    }
+    if (ldl_le_p(hdr + 4) != IPL_MAGIC) {
+        error_report("boot ROM: flash offset 4 holds 0x%08x, not the IPL "
+                     "magic 0x%08x (\"IPL_\")", ldl_le_p(hdr + 4), IPL_MAGIC);
+        return;
+    }
+    size = lduw_le_p(hdr + 8);
+    if (size < IPL_HDR_SIZE || size > I6C_IMI_SIZE) {
+        error_report("boot ROM: the IPL header gives a size of 0x%x; "
+                     "it must be 0x%x to 0x%x", size, IPL_HDR_SIZE,
+                     I6C_IMI_SIZE);
+        return;
+    }
+    ipl = g_malloc(size);
+    sstar_fsp_rom_read(&s->fsp, 0, ipl, size);
+    address_space_write(&address_space_memory, I6C_IMI_BASE,
+                        MEMTXATTRS_UNSPECIFIED, ipl, size);
+}
+
+/*
+ * The IPL times its delays on TIMER0's count and never starts it, so the
+ * ROM leaves it free-running: MAX all ones, CTRL enable.
+ */
+static const struct {
+    int reg;
+    uint16_t value;
+} i6c_rom_timer0[] = {
+    { 0x10, 0x0000 },           /* CTRL */
+    { 0x12, 0xffff },           /* MAX */
+    { 0x13, 0xffff },
+    { 0x10, 0x0001 },           /* CTRL: TIMER_EN */
+};
+
+/*
+ * What the ROM leaves for the IPL. It enters it in Monitor mode: the
+ * IPL's GIC set-up sets SCR.NS and then writes ICC_HSRE, which only
+ * Monitor mode (or Hyp) may do, and it never changes mode itself.
+ */
+static void i6c_rom_enter(SigmaStarI6CMachineState *s)
+{
+    CPUARMState *env = &s->cpu.env;
+
+    for (int r = 0; r < ARRAY_SIZE(i6c_rom_timer0); r++) {
+        address_space_stw_le(&address_space_memory,
+                             I6C_RIU_REG(0x0030, i6c_rom_timer0[r].reg),
+                             i6c_rom_timer0[r].value,
+                             MEMTXATTRS_UNSPECIFIED, NULL);
+    }
+    /* The qtest accelerator keeps AArch64 and runs no code */
+    if (!is_a64(env)) {
+        cpsr_write(env, ARM_CPU_MODE_MON, CPSR_M, CPSRWriteByInstr);
+    }
+}
+
+static void i6c_reset(MachineState *machine, ResetType type)
+{
+    SigmaStarI6CMachineState *s = SIGMASTAR_I6C_MACHINE(machine);
+
+    qemu_devices_reset(type);
+    if (s->rom_boot) {
+        i6c_rom_boot(s);
+    }
+    if (s->rom_boot || machine->firmware) {
+        i6c_rom_enter(s);
+    }
+}
+
 /*
  * The MIU ignores the address bits above the fitted DRAM, so the DRAM
  * repeats up to the MIU MMU's window at 0x50000000. The IPL sizes the
@@ -438,10 +543,25 @@ static void i6c_init(MachineState *machine)
 
     s->binfo.loader_start = I6C_DRAM_BASE;
     s->binfo.ram_size = machine->ram_size;
-    /* The vendor U-Boot enters the kernel in Secure SVC */
-    s->binfo.secure_boot = true;
-    s->binfo.board_setup_addr = I6C_IMI_BASE;
-    s->binfo.write_board_setup = i6c_write_ipl_state;
+    if (machine->kernel_filename) {
+        /* The vendor U-Boot enters the kernel in Secure SVC */
+        s->binfo.secure_boot = true;
+        s->binfo.board_setup_addr = I6C_IMI_BASE;
+        s->binfo.write_board_setup = i6c_write_ipl_state;
+    } else if (machine->firmware) {
+        if (load_image_targphys(machine->firmware, I6C_IMI_BASE,
+                                I6C_IMI_SIZE, NULL) < 0) {
+            error_report("could not load '%s' into the IMI",
+                         machine->firmware);
+            exit(1);
+        }
+    } else if (drive_get(IF_MTD, 0, 0)) {
+        s->rom_boot = true;
+    }
+    /*
+     * Without a kernel this only resets the CPU, which starts at rvbar;
+     * with nothing to boot, code may come from the generic loader.
+     */
     arm_load_kernel(&s->cpu, machine, &s->binfo);
 }
 
@@ -461,6 +581,7 @@ static void i6c_machine_class_init(ObjectClass *oc, const void *data)
     MachineClass *mc = MACHINE_CLASS(oc);
 
     mc->init = i6c_init;
+    mc->reset = i6c_reset;
     mc->max_cpus = 1;
     mc->default_cpus = 1;
     mc->min_cpus = 1;

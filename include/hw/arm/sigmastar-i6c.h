@@ -85,6 +85,7 @@ struct SigmaStarI6CMachineState {
     SStarUrdmaState urdma[I6C_NUM_UARTS];
     struct arm_boot_info binfo;
     uint32_t flash_jedec;
+    bool rom_boot;              /* the boot ROM loads the IPL at reset */
 };
 
 #endif /* HW_ARM_SIGMASTAR_I6C_H */
