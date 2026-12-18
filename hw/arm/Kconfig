@@ -768,6 +768,7 @@ config SIGMASTAR_I6C
     select SERIAL_MM
     select SSTAR_INTC
     select SSTAR_RIU
+    select SSTAR_URDMA
     select SSTAR_TIMER
     select UNIMP
 

@@ -169,10 +169,12 @@ static void i6c_timer_init(SigmaStarI6CMachineState *s)
 static const struct {
     hwaddr base;
     int line;                   /* main intc IRQ line */
+    hwaddr urdma_base;
+    int urdma_line;
 } i6c_uarts[I6C_NUM_UARTS] = {
-    { 0x1F221000, 34 },         /* UART0, the console */
-    { 0x1F221200, 28 },         /* UART1 */
-    { 0x1F220400, 47 },         /* FUART */
+    { 0x1F221000, 34, 0x1F220E00, 35 },     /* UART0, the console */
+    { 0x1F221200, 28, 0x1F221C00, 43 },     /* UART1 */
+    { 0x1F220400, 47, 0x1F220600, 48 },     /* FUART */
 };
 
 /*
@@ -215,6 +217,23 @@ static const MemoryRegionOps i6c_uart_usr_ops = {
     .valid = { .min_access_size = 1, .max_access_size = 4 },
 };
 
+static void i6c_urdma_init(SigmaStarI6CMachineState *s, int i, SerialMM *smm)
+{
+    SysBusDevice *sbd;
+
+    object_initialize_child(OBJECT(s), "urdma[*]", &s->urdma[i],
+                            TYPE_SSTAR_URDMA);
+    sbd = SYS_BUS_DEVICE(&s->urdma[i]);
+    object_property_set_link(OBJECT(sbd), "uart", OBJECT(smm), &error_abort);
+    qdev_prop_set_uint64(DEVICE(sbd), "dram-base", I6C_DRAM_BASE);
+    sysbus_realize(sbd, &error_fatal);
+    memory_region_add_subregion_overlap(get_system_memory(),
+                                        i6c_uarts[i].urdma_base,
+                                        sysbus_mmio_get_region(sbd, 0), 1);
+    sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false,
+                                             i6c_uarts[i].urdma_line));
+}
+
 static void i6c_uart_init(SigmaStarI6CMachineState *s)
 {
     for (int i = 0; i < ARRAY_SIZE(i6c_uarts); i++) {
@@ -229,6 +248,7 @@ static void i6c_uart_init(SigmaStarI6CMachineState *s)
         memory_region_add_subregion_overlap(get_system_memory(),
                                             i6c_uarts[i].base + I6C_UART_USR,
                                             &s->uart_usr[i], 2);
+        i6c_urdma_init(s, i, smm);
     }
 }
 
