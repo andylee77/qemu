@@ -7,10 +7,19 @@
  */
 
 /*
- * The RIU at 0x1F000000 holds 0x2000 banks of 128 16-bit registers, each
- * register in a 4-byte slot (PM banks 0x0000-0x0FFF, the rest from
- * 0x1F200000). This device is the whole window; modelled blocks map over
- * it. Registers here hold what is written, reset to 0 except:
+ * The RIU is a 4 MiB window of 16-bit registers at 0x1F000000. It has
+ * two halves of 2 MiB:
+ *
+ *   PM half       0x1F000000-0x1F1FFFFF, banks 0x0000 to 0x0FFF
+ *   non-PM half   0x1F200000-0x1F3FFFFF, banks 0x1000 to 0x1FFF
+ *
+ * A bank is 128 registers. Register r of bank B occupies the 4-byte slot
+ * at 0x1F000000 + B * 0x200 + r * 4, its data in the slot's low half.
+ *
+ * This device backs every bank of both halves. Where a block has a model
+ * of its own (the interrupt controller, the timers), the machine maps that
+ * model on top, and accesses there never reach this device. Registers here
+ * hold what is written, reset to 0 except:
  *
  *   PMTOP (0x001E) 0x00     device ID 0xF9
  *   DIDKEY (0x0038) 0x70    boot strap: SPI NOR, skip SD (0x0A02)

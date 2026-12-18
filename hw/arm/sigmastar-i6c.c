@@ -185,7 +185,7 @@ static void i6c_init(MachineState *machine)
     qdev_prop_set_uint64(DEVICE(&s->riu), "dram-size", machine->ram_size);
     qdev_prop_set_uint32(DEVICE(&s->riu), "package", sc->package);
     sysbus_realize(SYS_BUS_DEVICE(&s->riu), &error_fatal);
-    /* Modelled blocks map over it */
+    /* Storage for every bank; blocks with a model of their own go on top */
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->riu), 0, I6C_RIU_BASE, -1);
     i6c_timer_init(s);
     create_unimplemented_device("sigmastar.nor-xiu", I6C_NOR_BASE,
