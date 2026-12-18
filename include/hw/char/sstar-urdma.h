@@ -9,6 +9,7 @@
 #ifndef HW_CHAR_SSTAR_URDMA_H
 #define HW_CHAR_SSTAR_URDMA_H
 
+#include "chardev/char-fe.h"
 #include "hw/core/sysbus.h"
 #include "hw/char/serial-mm.h"
 #include "qom/object.h"
@@ -31,6 +32,16 @@ struct SStarUrdmaState {
 
     uint16_t regs[SSTAR_URDMA_NUM_REGS];
     bool tx_first;              /* no transfer since the TX reset */
+    bool rx_first;              /* no byte received since the RX reset */
+    uint32_t rx_count;          /* bytes since the RX status was cleared */
+    QEMUTimer *rx_timer;        /* the RX timeout */
+
+    /* The UART core's input handlers, used when URDMA mode is off */
+    IOCanReadHandler *core_can_read;
+    IOReadHandler *core_read;
+    IOEventHandler *core_event;
+    BackendChangeHandler *core_be_change;
+    void *core_opaque;
 };
 
 #endif /* HW_CHAR_SSTAR_URDMA_H */
