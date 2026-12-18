@@ -34,6 +34,13 @@ struct SStarIspState {
     qemu_irq cmdq[SSTAR_ISP_NUM_CMDQ_EV];
     qemu_irq out[2];            /* the frame's start and end, to the SCL */
 
+    /* Where the statistics go, and the RIU their bank is in */
+    MemoryRegion *miu;
+    MemoryRegion *bus;
+    uint64_t riu_base;
+    AddressSpace miu_as;
+    AddressSpace bus_as;
+
     uint16_t regs[SSTAR_ISP_NUM_BANKS][SSTAR_ISP_NUM_REGS];
     uint16_t status[SSTAR_ISP_NUM_GROUPS];  /* latched sources */
     bool busy;                  /* a frame is passing */

@@ -470,8 +470,8 @@ static void i6c_cmdq_init(SigmaStarI6CMachineState *s)
  * (the VIF's, at the image sensor's rate): VIF banks 0x1308-0x130A on
  * main intc IRQ 57, ISP banks 0x1302-0x1304 on IRQ 25, SCL banks 0x1210
  * and 0x1211 on IRQs 20, 58, 59 and 61 (instances 0-3). The ISP's and
- * the SCL's frame events reach the CMDQ trigger bus. The SCL writes its
- * output ports through the MIU MMU's view.
+ * the SCL's frame events reach the CMDQ trigger bus. The ISP writes its
+ * statistics and the SCL its output ports through the MIU MMU's view.
  */
 #define I6C_VIF_BANK        0x1308
 #define I6C_VIF_LINE        57
@@ -491,6 +491,11 @@ static void i6c_video_init(SigmaStarI6CMachineState *s)
     vif = DEVICE(&s->vif);
     isp = DEVICE(&s->isp);
     scl = DEVICE(&s->scl);
+    object_property_set_link(OBJECT(isp), "miu", OBJECT(i6c_miu(s)),
+                             &error_abort);
+    object_property_set_link(OBJECT(isp), "bus", OBJECT(get_system_memory()),
+                             &error_abort);
+    qdev_prop_set_uint64(isp, "riu-base", I6C_RIU_BASE);
     object_property_set_link(OBJECT(scl), "miu", OBJECT(i6c_miu(s)),
                              &error_abort);
     object_property_set_link(OBJECT(scl), "bus", OBJECT(get_system_memory()),

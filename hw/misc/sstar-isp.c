@@ -37,16 +37,27 @@
  *           (ISP_CMDQ_DONE, ISP0_GP_INT0 to 4, CMDQ_ISP0_INT2) once; then
  *           the scaler's end
  *
- * The statistics buffers are not written: the 3A sees a scene of zeros.
+ * At a frame's end the ISP also writes its AE statistics, when the sta
+ * bank (0x131B, RIU storage) enables them (reg 0x02 bit 0), at the base
+ * of regs 0x08 and 0x09 (address bits 19:4, then bits 31:20 in 11:0),
+ * through the MIU MMU's view: 0x1000 bytes of a mid-grey scene, every
+ * byte 0x80. The model's picture does not follow the exposure, so the
+ * vendor AE finds the scene exposed and leaves the frame length be;
+ * with the zeros it found otherwise it lengthens the exposure, and the
+ * sensor's frame with it, as far as it goes. The AWB and histogram
+ * buffers are not written.
  */
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qapi/error.h"
 #include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/misc/sstar-isp.h"
 #include "hw/misc/sstar-riu.h"
 #include "migration/vmstate.h"
+#include "system/address-spaces.h"
 #include "trace.h"
 
 #define R_EN            0x00
@@ -66,6 +77,15 @@
 #define MASK_STATUS     BIT(8)
 #define MASK_FRAME      BIT(0)
 #define FRM_CLR         BIT(15)
+
+/* The statistics bank */
+#define STA_BANK        0x131b
+#define STA_EN          0x02
+#define STA_AE_EN       BIT(0)
+#define STA_AE_LO       0x08
+#define STA_AE_HI       0x09
+#define AE_STATS_SIZE   0x1000
+#define AE_STATS_LEVEL  0x80        /* not confirmed on silicon */
 
 #define G1_BUSY_RISE    BIT(9)
 #define G1_BUSY_FALL    BIT(10)
@@ -87,6 +107,32 @@ static void isp_count(SStarIspState *s, int shift)
     uint16_t *r = &s->regs[0][R_FRM_CNT];
 
     *r = deposit32(*r, shift, 7, extract32(*r, shift, 7) + 1);
+}
+
+static uint16_t isp_sta(SStarIspState *s, int reg)
+{
+    return address_space_lduw_le(&s->bus_as,
+                                 s->riu_base + STA_BANK * 0x200 + reg * 4,
+                                 MEMTXATTRS_UNSPECIFIED, NULL);
+}
+
+static void isp_statistics(SStarIspState *s)
+{
+    uint8_t ae[AE_STATS_SIZE];
+    uint16_t hi;
+    uint64_t addr;
+
+    if (!s->miu || !(isp_sta(s, STA_EN) & STA_AE_EN)) {
+        return;
+    }
+    hi = isp_sta(s, STA_AE_HI);
+    addr = (uint64_t)isp_sta(s, STA_AE_LO) << 4 | (uint64_t)(hi & 0xfff) << 20;
+    if (!addr) {
+        return;
+    }
+    memset(ae, AE_STATS_LEVEL, sizeof(ae));
+    address_space_write(&s->miu_as, addr, MEMTXATTRS_UNSPECIFIED, ae,
+                        sizeof(ae));
 }
 
 static void isp_frame(void *opaque, int n, int level)
@@ -122,6 +168,7 @@ static void isp_frame(void *opaque, int n, int level)
     s->status[0] |= G1_BUSY_FALL;
     s->status[1] |= G2_OUTPUT_DONE;
     isp_count(s, 8);
+    isp_statistics(s);
     isp_update(s);
     /* not confirmed on silicon: which of these come at the frame's end */
     for (int i = 0; i < SSTAR_ISP_NUM_CMDQ_EV; i++) {
@@ -244,6 +291,20 @@ static void isp_reset_exit(Object *obj, ResetType type)
     isp_update(SSTAR_ISP(obj));
 }
 
+static void isp_realize(DeviceState *dev, Error **errp)
+{
+    SStarIspState *s = SSTAR_ISP(dev);
+
+    if (!s->miu != !s->bus) {
+        error_setg(errp, "the 'miu' and 'bus' links go together");
+        return;
+    }
+    if (s->miu) {
+        address_space_init(&s->miu_as, s->miu, "sstar-isp-miu");
+        address_space_init(&s->bus_as, s->bus, "sstar-isp-riu");
+    }
+}
+
 static void isp_init(Object *obj)
 {
     SStarIspState *s = SSTAR_ISP(obj);
@@ -273,11 +334,22 @@ static const VMStateDescription vmstate_sstar_isp = {
     }
 };
 
+/* Without the links (a bare device) no statistics are written */
+static const Property isp_props[] = {
+    DEFINE_PROP_LINK("miu", SStarIspState, miu, TYPE_MEMORY_REGION,
+                     MemoryRegion *),
+    DEFINE_PROP_LINK("bus", SStarIspState, bus, TYPE_MEMORY_REGION,
+                     MemoryRegion *),
+    DEFINE_PROP_UINT64("riu-base", SStarIspState, riu_base, 0x1f000000),
+};
+
 static void isp_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
     ResettableClass *rc = RESETTABLE_CLASS(oc);
 
+    dc->realize = isp_realize;
+    device_class_set_props(dc, isp_props);
     dc->vmsd = &vmstate_sstar_isp;
     rc->phases.hold = isp_reset_hold;
     rc->phases.exit = isp_reset_exit;
