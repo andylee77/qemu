@@ -471,14 +471,16 @@ ramp, crossed by a white stripe every two seconds. Its options:
 
 - `model`: cv2003, cv2005, cv8001, gc1084, gc13b0, gc2023, gc2053,
   gc2063, gc2083, gc3003a, gc4023, gc4653, gc4663, gc5603, gc5613,
-  gc8613a, imx307, imx327, imx681, jxf22, jxf23, jxf28, jxf37, jxh42,
-  jxh62, jxh63p, jxk04, jxq03, jxq03p, mis2008, mis20c1, os02b10,
-  os02g10, os02n10, os03b10, os04d10, os05a10, os08a10, ov2710, ov2735b,
-  ov9712, ov9732, ov9750, ps5250, ps5260, sc1235, sc1a4t, sc2135,
-  sc2232, sc2232h, sc2235, sc223a, sc2300, sc2310, sc231hai, sc2331,
-  sc2332, sc2336, sc2336p, sc301iot, sc3235, sc3332, sc3335, sc3336,
-  sc3338, sc401ai, sc4236, sc431hai, sc4336, sc4336p, sc500ai, sc5235,
-  sc5336, sc8238, sc830ai or sc835hai
+  gc8613a, imx307, imx327, imx335, imx415, imx681, jxf22, jxf23, jxf28,
+  jxf37, jxh42, jxh62, jxh63p, jxk04, jxq03, jxq03p, mis2008, mis20c1,
+  os02b10, os02g10, os02n10, os03b10, os04d10, os05a10, os08a10,
+  ov2710, ov2735b, ov9712, ov9732, ov9750, ps5250, ps5260, sc1235,
+  sc1a4t, sc2135, sc2232, sc2232h, sc2235, sc223a, sc2300, sc2310,
+  sc231hai, sc2331, sc2332, sc2336, sc2336p, sc301iot, sc3235, sc3332,
+  sc3335, sc3336, sc3338, sc401ai, sc4236, sc431hai, sc4336, sc4336p,
+  sc438hai, sc500ai, sc5235, sc5336, sc8238, sc830ai or sc835hai (the
+  imx335, imx415 and sc438hai as the SigmaStar Infinity6C drivers run
+  them, see [SigmaStar Infinity6C](#sigmastar-infinity6c))
 - `bus`: the I2C bus the board's sensor sits on: `i2c0` on most
   cameras, `i2c1` on some T40 boards
 - `address`: another I2C address, for a board that straps the sensor
@@ -493,11 +495,12 @@ ramp, crossed by a white stripe every two seconds. Its options:
   encoder cannot code small
 - `light`: the scene's brightness in percent, 100 by default: a well-lit
   room. The cv2003, cv2005, gc2053, gc2063, gc2083, gc4023, gc4653,
-  gc4663, imx307, imx327, jxf22, jxf23, jxf37, jxh42, jxh62, jxh63p,
-  jxq03, jxq03p, mis20c1, os02b10, os02g10, os03b10, os08c10, ov2735b,
-  ps5250, ps5260, sc1235, sc1a4t, sc2235, sc223a, sc2300, sc2331,
-  sc2332, sc2336, sc2336p, sc301iot, sc3235, sc3332, sc3335, sc3336,
-  sc3338, sc401ai, sc4236, sc4336, sc4336p, sc5235 and sc5336 follow
+  gc4663, imx307, imx327, imx335, imx415, jxf22, jxf23, jxf37, jxh42,
+  jxh62, jxh63p, jxq03, jxq03p, mis20c1, os02b10, os02g10, os03b10,
+  os08c10, ov2735b, ps5250, ps5260, sc1235, sc1a4t, sc2235, sc223a,
+  sc2300, sc2331, sc2332, sc2336, sc2336p, sc301iot, sc3235, sc3332,
+  sc3335, sc3336, sc3338, sc401ai, sc4236, sc4336, sc4336p, sc438hai,
+  sc5235 and sc5336 follow
   their exposure registers, so the picture brightens and darkens with
   what AE sets, in linear light, and AE answers `light`; it can change
   while the guest runs (given `id=cam`,
@@ -2665,6 +2668,22 @@ the SD slot; `-device image-sensor,model=gc4653,bus=i2c1` puts a sensor on
 the second I2C master, for the video input to run (another `model=` for
 another camera); `-global sstar-bach.mic=tone:1000` gives the microphone
 a test tone, as for the Ingenic codec (see [Audio](#audio)).
+
+The sensors of the Infinity6C cameras Thingino runs, each with its board's
+machine; the frame rate follows the frame length the SigmaStar driver
+writes, at its line rate:
+
+| Camera | Machine | `model=` | Mode the driver runs |
+|---|---|---|---|
+| Anjvision YMF46D | `ssc377d` | `gc4653` | 2560x1440, 2 lanes |
+| Jennov JL12D2 | `ssc377d` | `imx335` | 2592x1944, 2 lanes, 123750 lines/s |
+| UVision MC-A85 | `ssc378de` | `gc8613a` (the GC8613 driver) | 3840x2160, 4 lanes, 67500 lines/s |
+| Anpviz N803 | `ssc378qe` | `imx415` | 3840x2160, 4 lanes, 67500 lines/s |
+| TP-Link Tapo C120 | `ssc377` | `sc438hai` | 2688x1520, 2 lanes, 48000 lines/s |
+
+The gc8613a's SigmaStar mode (0x0114 = 0x03 at a line length of 800) is
+looked up for the Infinity6C alone, so the Ingenic drivers' 4-lane mode,
+which writes the same 0x0114, keeps its own rate.
 
 ### Its qtests
 
