@@ -1097,6 +1097,29 @@ static const ImageSensorExposure image_sensor_imx335_exposure = {
 };
 
 /*
+ * IMX415 (the SigmaStar Infinity6C driver): GAIN_PCG_0, 0x3091 bit 0 and
+ * 0x3090, in 0.3 dB steps; a shutter, the lines being VMAX at
+ * 0x3025:0x3024 less SHR0 at 0x3052:0x3051:0x3050, held by REGHOLD 0x3001.
+ * VMAX's bits 19:16 at 0x3026 are 0 in the driver's modes. ref is 45% of
+ * the 2250 lines of the 30 fps mode
+ */
+static uint32_t image_sensor_imx415_gain(ImageSensorState *s)
+{
+    uint32_t code = (s->regs[0x3091] & 1) << 8 | s->regs[0x3090];
+
+    return lround(1024 * pow(10, code * 0.3 / 20));
+}
+
+static const ImageSensorExposure image_sensor_imx415_exposure = {
+    .hold = IMAGE_SENSOR_HOLD_GROUP, .hold_reg = 0x3001, .hold_open = 0x01,
+    .hold_close = 0x00,
+    .it = { { 0x3050, 0xff, 0 }, { 0x3051, 0xff, 8 }, { 0x3052, 0x0f, 16 } },
+    .gain = image_sensor_imx415_gain,
+    .ref = 1000,                /* not confirmed on silicon */
+    .vts = { 0x3025, 0x3024 },
+};
+
+/*
  * A two-exposure (DOL) WDR mode: on while @mode reads @on, which a write
  * of @reset_val to @reset (the part's soft reset) clears; each exposure's
  * integration time in lines, (high & 0x3f) << 8 | low
@@ -1602,6 +1625,18 @@ static const ImageSensorModel image_sensor_models[] = {
       .lines = 4950, .lines_fps = 25,
       .line_time = &image_sensor_imx335_line,
       .bayer = IMAGE_SENSOR_RGGB },
+    /*
+     * The driver reads 0x3f12 and 0x3f13 and does not compare them (its
+     * table has 0x14, 0x75); STANDBY 0x3000 and XMSTA 0x3002 are 1 after
+     * reset. GBRG
+     */
+    { "imx415",  0x1a, 2, 0,     { { 0x3f12, 0x14 }, { 0x3f13, 0x75 },
+                                   { 0x3000, 0x01 }, { 0x3002, 0x01 } },
+      0x3000, 0x01, true,
+      .exposure = &image_sensor_imx415_exposure,
+      .lines = 2250, .lines_fps = 30,
+      .line_time = &image_sensor_imx415_line,
+      .bayer = IMAGE_SENSOR_GBRG },
 };
 
 /*
