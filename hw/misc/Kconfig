@@ -245,6 +245,10 @@ config SSTAR_VPU
     bool
     select INGENIC_AVPU_H264
 
+config SSTAR_JPE
+    bool
+    select INGENIC_AVPU_JPEG
+
 config UNIMP
     bool
 
