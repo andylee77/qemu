@@ -7,13 +7,16 @@ on:
     types: [ published ]
   workflow_dispatch:
 
-# Build qemu-system-mipsel (Ingenic T-series) for Linux, Windows, macOS,
-# and qemu-system-riscv32 (the SoCs' RISC-V cores, which share memory with
-# it over a UNIX socket, and the ATBM6461) and qemu-system-nds32 (the
-# ATBM6441) for all but Windows.
-# Both Linux jobs run the Ingenic qtests; x86_64 also checks the device pages.
+# Build qemu-system-mipsel (Ingenic T-series) and qemu-system-aarch64 (the
+# SigmaStar Infinity6C machines, ssc377d and its siblings, and no other ARM
+# board: configs/devices/aarch64-softmmu/sigmastar.mak) for Linux, Windows,
+# macOS, and qemu-system-riscv32 (the SoCs' RISC-V cores, which share
+# memory with it over a UNIX socket, and the ATBM6461) and qemu-system-nds32
+# (the ATBM6441) for all but Windows.
+# Both Linux jobs run the Ingenic and SigmaStar qtests; x86_64 also checks
+# the device pages of both.
 # A third Linux job builds with clang (warnings are errors) and runs those of
-# the vector code.
+# the vector code, and the SigmaStar ones.
 # A further job builds qemu-system-mipsel for WebAssembly (wasm64) in the
 # tree's Emscripten container; it gates nothing.
 # The release is published without waiting for macOS: hosted macOS runners
@@ -24,7 +27,9 @@ on:
 
 env:
   TARGET: mipsel-softmmu
-  TARGETS: mipsel-softmmu,riscv32-softmmu,nds32-softmmu
+  TARGETS: mipsel-softmmu,riscv32-softmmu,nds32-softmmu,aarch64-softmmu
+  # the SigmaStar machines alone in qemu-system-aarch64
+  DEVICES: --with-devices-aarch64=sigmastar
   CCACHE_MAXSIZE: "2G"
 
 jobs:
@@ -78,7 +83,7 @@ jobs:
           mkdir build
           cd build
           PKG_CONFIG_PATH="$HOME/ffmpeg/lib/pkgconfig" ../configure \
-            --target-list=${{ env.TARGETS }} \
+            --target-list=${{ env.TARGETS }} ${{ env.DEVICES }} \
             --disable-docs --disable-werror \
             --enable-ingenic-vdec-avcodec \
             --enable-slirp \
@@ -86,7 +91,7 @@ jobs:
             --prefix=/usr
 
       - name: Build
-        run: ninja -C build qemu-system-mipsel qemu-system-riscv32 qemu-system-nds32 contrib/plugins/libips.so contrib/plugins/libcoherency.so
+        run: ninja -C build qemu-system-mipsel qemu-system-riscv32 qemu-system-nds32 qemu-system-aarch64 contrib/plugins/libips.so contrib/plugins/libcoherency.so
 
       - name: ccache stats
         run: ccache -s
@@ -94,14 +99,15 @@ jobs:
       - name: Stage artifacts
         run: |
           mkdir -p dist
-          cp build/qemu-system-mipsel build/qemu-system-riscv32 build/qemu-system-nds32 dist/
-          strip dist/qemu-system-mipsel dist/qemu-system-riscv32 dist/qemu-system-nds32 || true
+          cp build/qemu-system-mipsel build/qemu-system-riscv32 build/qemu-system-nds32 build/qemu-system-aarch64 dist/
+          strip dist/qemu-system-mipsel dist/qemu-system-riscv32 dist/qemu-system-nds32 dist/qemu-system-aarch64 || true
           cp -r contrib/ingenic dist/
           mkdir -p dist/plugins
           cp build/contrib/plugins/libips.so build/contrib/plugins/libcoherency.so dist/plugins/
           (cd dist && sha256sum qemu-system-mipsel > qemu-system-mipsel.sha256 &&
            sha256sum qemu-system-riscv32 > qemu-system-riscv32.sha256 &&
-           sha256sum qemu-system-nds32 > qemu-system-nds32.sha256)
+           sha256sum qemu-system-nds32 > qemu-system-nds32.sha256 &&
+           sha256sum qemu-system-aarch64 > qemu-system-aarch64.sha256)
           ls -la dist/
 
       - uses: actions/upload-artifact@v7
@@ -111,11 +117,14 @@ jobs:
 
       # After the upload, so a failure keeps the build; the release waits on
       # this job. Builds the test binaries too (a few minutes).
-      - name: Ingenic qtests
+      - name: Ingenic and SigmaStar qtests
         run: sh .github/scripts/run-qtests.sh build qtest-logs
 
       - name: Ingenic device pages up to date
         run: python3 contrib/ingenic/devdoc.py --check --qemu build/qemu-system-mipsel
+
+      - name: SigmaStar device pages up to date
+        run: python3 contrib/ingenic/sigmastar-devdoc.py --check --qemu build/qemu-system-aarch64
 
       - name: Upload qtest logs
         if: failure()
@@ -170,7 +179,7 @@ jobs:
           mkdir build
           cd build
           PKG_CONFIG_PATH="$HOME/ffmpeg/lib/pkgconfig" ../configure \
-            --target-list=${{ env.TARGETS }} \
+            --target-list=${{ env.TARGETS }} ${{ env.DEVICES }} \
             --disable-docs --disable-werror \
             --enable-ingenic-vdec-avcodec \
             --enable-slirp \
@@ -178,7 +187,7 @@ jobs:
             --prefix=/usr
 
       - name: Build
-        run: ninja -C build qemu-system-mipsel qemu-system-riscv32 qemu-system-nds32 contrib/plugins/libips.so contrib/plugins/libcoherency.so
+        run: ninja -C build qemu-system-mipsel qemu-system-riscv32 qemu-system-nds32 qemu-system-aarch64 contrib/plugins/libips.so contrib/plugins/libcoherency.so
 
       - name: ccache stats
         run: ccache -s
@@ -186,14 +195,15 @@ jobs:
       - name: Stage artifacts
         run: |
           mkdir -p dist
-          cp build/qemu-system-mipsel build/qemu-system-riscv32 build/qemu-system-nds32 dist/
-          strip dist/qemu-system-mipsel dist/qemu-system-riscv32 dist/qemu-system-nds32 || true
+          cp build/qemu-system-mipsel build/qemu-system-riscv32 build/qemu-system-nds32 build/qemu-system-aarch64 dist/
+          strip dist/qemu-system-mipsel dist/qemu-system-riscv32 dist/qemu-system-nds32 dist/qemu-system-aarch64 || true
           cp -r contrib/ingenic dist/
           mkdir -p dist/plugins
           cp build/contrib/plugins/libips.so build/contrib/plugins/libcoherency.so dist/plugins/
           (cd dist && sha256sum qemu-system-mipsel > qemu-system-mipsel.sha256 &&
            sha256sum qemu-system-riscv32 > qemu-system-riscv32.sha256 &&
-           sha256sum qemu-system-nds32 > qemu-system-nds32.sha256)
+           sha256sum qemu-system-nds32 > qemu-system-nds32.sha256 &&
+           sha256sum qemu-system-aarch64 > qemu-system-aarch64.sha256)
           ls -la dist/
 
       - uses: actions/upload-artifact@v7
@@ -201,7 +211,7 @@ jobs:
           name: qemu-system-mipsel-linux-aarch64
           path: dist/
 
-      - name: Ingenic qtests
+      - name: Ingenic and SigmaStar qtests
         run: sh .github/scripts/run-qtests.sh build qtest-logs
 
       - name: Upload qtest logs
@@ -262,23 +272,23 @@ jobs:
           mkdir build
           cd build
           PKG_CONFIG_PATH="$HOME/ffmpeg/lib/pkgconfig" ../configure \
-            --target-list=${{ env.TARGETS }} \
+            --target-list=${{ env.TARGETS }} ${{ env.DEVICES }} \
             --enable-werror \
             --enable-ingenic-vdec-avcodec \
             --enable-slirp \
             --cc="ccache $CC" --cxx="ccache $CXX"
 
       - name: Build
-        run: ninja -C build qemu-system-mipsel qemu-system-riscv32 qemu-system-nds32
+        run: ninja -C build qemu-system-mipsel qemu-system-riscv32 qemu-system-nds32 qemu-system-aarch64
 
       - name: ccache stats
         run: ccache -s
 
       # the code that differs by compiler: the coders' and the ISP's kernels.
       # isp-poke is left to the gcc jobs, it takes as long as the rest together
-      - name: Ingenic qtests (coders and ISP)
+      - name: Ingenic qtests (coders and ISP), SigmaStar qtests
         env:
-          TESTS: avpu|hera|helix|jpeg|ipu|isp
+          TESTS: avpu|hera|helix|jpeg|ipu|isp|sigmastar
           SKIP: isp-poke
         run: sh .github/scripts/run-qtests.sh build qtest-logs
 
@@ -329,14 +339,14 @@ jobs:
           mkdir build
           cd build
           PKG_CONFIG_PATH="$HOME/ffmpeg/lib/pkgconfig" ../configure \
-            --target-list=${{ env.TARGETS }} \
+            --target-list=${{ env.TARGETS }} ${{ env.DEVICES }} \
             --disable-docs --disable-werror \
             --enable-ingenic-vdec-avcodec \
             --enable-slirp \
             --cc="ccache cc" --cxx="ccache c++"
 
       - name: Build
-        run: ninja -C build qemu-system-mipsel qemu-system-riscv32 qemu-system-nds32
+        run: ninja -C build qemu-system-mipsel qemu-system-riscv32 qemu-system-nds32 qemu-system-aarch64
 
       - name: ccache stats
         run: ccache -s
@@ -344,11 +354,12 @@ jobs:
       - name: Stage artifacts
         run: |
           mkdir -p dist
-          cp build/qemu-system-mipsel build/qemu-system-riscv32 build/qemu-system-nds32 dist/
+          cp build/qemu-system-mipsel build/qemu-system-riscv32 build/qemu-system-nds32 build/qemu-system-aarch64 dist/
           cp -r contrib/ingenic dist/
           (cd dist && shasum -a 256 qemu-system-mipsel > qemu-system-mipsel.sha256 &&
            shasum -a 256 qemu-system-riscv32 > qemu-system-riscv32.sha256 &&
-           shasum -a 256 qemu-system-nds32 > qemu-system-nds32.sha256)
+           shasum -a 256 qemu-system-nds32 > qemu-system-nds32.sha256 &&
+           shasum -a 256 qemu-system-aarch64 > qemu-system-aarch64.sha256)
           ls -la dist/
 
       - uses: actions/upload-artifact@v7
@@ -430,7 +441,7 @@ jobs:
           mkdir build
           cd build
           ../configure \
-            --target-list=${{ env.TARGET }} \
+            --target-list=${{ env.TARGET }},aarch64-softmmu ${{ env.DEVICES }} \
             --cross-prefix=x86_64-w64-mingw32- \
             --disable-docs --disable-werror \
             --disable-slirp \
@@ -442,7 +453,7 @@ jobs:
       - name: Build
         env:
           PATH: /usr/libexec/ccache-wrappers:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
-        run: ninja -C build qemu-system-mipsel.exe
+        run: ninja -C build qemu-system-mipsel.exe qemu-system-aarch64.exe
 
       - name: ccache stats
         run: ccache -s
@@ -450,11 +461,11 @@ jobs:
       - name: Stage artifacts (with required DLLs)
         run: |
           mkdir -p dist
-          cp build/qemu-system-mipsel.exe dist/
-          x86_64-w64-mingw32-strip dist/qemu-system-mipsel.exe || true
-          # Bundle the MinGW DLLs the binary depends on, and theirs in turn
+          cp build/qemu-system-mipsel.exe build/qemu-system-aarch64.exe dist/
+          x86_64-w64-mingw32-strip dist/qemu-system-mipsel.exe dist/qemu-system-aarch64.exe || true
+          # Bundle the MinGW DLLs the binaries depend on, and theirs in turn
           # (glib needs libintl and pcre2); Windows' own DLLs are not here
-          todo=dist/qemu-system-mipsel.exe
+          todo="dist/qemu-system-mipsel.exe dist/qemu-system-aarch64.exe"
           while [ -n "$todo" ]; do
             next=
             for f in $todo; do
@@ -474,7 +485,8 @@ jobs:
             todo=$next
           done
           cp -r contrib/ingenic dist/
-          (cd dist && sha256sum qemu-system-mipsel.exe > qemu-system-mipsel.exe.sha256)
+          (cd dist && sha256sum qemu-system-mipsel.exe > qemu-system-mipsel.exe.sha256 &&
+           sha256sum qemu-system-aarch64.exe > qemu-system-aarch64.exe.sha256)
           ls -la dist/
 
       - uses: actions/upload-artifact@v7
