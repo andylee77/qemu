@@ -21,8 +21,9 @@
  * the NAL type) and reason bit 8 raised on line 26 with the instance in
  * 0x1E8, until the host ends the interrupt. A second instance of 48x32
  * named a 96x64 source in another buffer is the cascade: it gets the
- * first instance's picture, scaled. A command with no bitstream buffer
- * gets no picture.
+ * first instance's picture, scaled, and so it does when that picture is
+ * 96x48 (its buffer's lines rounded up to 32). A command with no
+ * bitstream buffer gets no picture.
  */
 
 #include "qemu/osdep.h"
@@ -196,7 +197,8 @@ static int nal_types(QTestState *qts, uint32_t bs, uint32_t len,
     return n;
 }
 
-static QTestState *enc_start(void)
+/* Instance 0 at W by @h; its source buffer W by H all the same */
+static QTestState *enc_start_h(int h)
 {
     QTestState *qts = qtest_init("-machine ssc377d");
 
@@ -217,7 +219,7 @@ static QTestState *enc_start(void)
     qtest_writel(qts, VPU(0x14c), RESULT0);
     qtest_writel(qts, VPU(0x150), 0x100);
     command(qts, 0x8);
-    qtest_writel(qts, VPU(0x11c), H << 16 | W);
+    qtest_writel(qts, VPU(0x11c), h << 16 | W);
     qtest_writel(qts, VPU(0x150), 2);
     command(qts, 0x200);
 
@@ -232,6 +234,11 @@ static QTestState *enc_start(void)
     }
     qtest_memset(qts, DRAM + SRC + W * H, 128, W * H / 2);
     return qts;
+}
+
+static QTestState *enc_start(void)
+{
+    return enc_start_h(H);
 }
 
 static void check_picture(QTestState *qts, uint32_t result, uint32_t bs,
@@ -308,9 +315,9 @@ static void test_pictures(void)
     qtest_quit(qts);
 }
 
-static void test_cascade(void)
+static void cascade(int h)
 {
-    QTestState *qts = enc_start();
+    QTestState *qts = enc_start_h(h);
     uint8_t row[W];
 
     /* Instance 1: 48x32, its source a 96x64 frame in its own buffer */
@@ -338,6 +345,20 @@ static void test_cascade(void)
     qtest_quit(qts);
 }
 
+static void test_cascade(void)
+{
+    cascade(H);
+}
+
+/*
+ * The first picture's lines not a multiple of 32: the cascade's buffer
+ * has them rounded up, and still gets that picture
+ */
+static void test_cascade_aligned(void)
+{
+    cascade(H - 16);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -345,6 +366,8 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/vpu/bring_up", test_bring_up);
     qtest_add_func("/sigmastar-i6c/vpu/pictures", test_pictures);
     qtest_add_func("/sigmastar-i6c/vpu/cascade", test_cascade);
+    qtest_add_func("/sigmastar-i6c/vpu/cascade_aligned",
+                   test_cascade_aligned);
 
     return g_test_run();
 }

@@ -60,9 +60,10 @@
  * than that size is scaled down to it. A source at the base of the
  * scaler's ring (the "scl" link) is the frame the scaler last put in the
  * ring, whole, whatever the ring's depth. A source in a buffer no device
- * fills, of the size of the last picture read and named by another
- * instance (the second stream, bound to the first channel's output), is
- * given that picture: the model writes it there and codes it.
+ * fills, of the size of the last picture read (its lines rounded up to 32
+ * or not) and named by another instance (the second stream, bound to the
+ * first channel's output), is given that picture: the model writes it
+ * there and codes it.
  *
  * The FIO bus-status registers (0x88F4 without a backbone, 0x8E14, 0x9E14
  * and 0xFE14 with one) read 0x3F, the bus idle: the driver waits on them
@@ -632,7 +633,12 @@ static bool vpu_source(SStarVpuState *s, SStarVpuJob *j)
         return false;
     }
     casc = s->casc_pic && s->casc_y != ya && s->casc_inst != j->inst &&
-           s->casc_w == j->sw && s->casc_h == j->sh;
+           s->casc_w == j->sw && s->casc_h <= j->sh &&
+           j->sh <= ROUND_UP(s->casc_h, 32);
+    if (casc) {
+        /* the buffer's lines rounded up to 32: the picture's own count */
+        j->sh = s->casc_h;
+    }
     luma = (size_t)j->sw * j->sh;
     j->y = g_malloc(luma);
     j->uv = g_malloc(luma / 2);
