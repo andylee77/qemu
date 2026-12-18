@@ -43,16 +43,22 @@
  * which are RIU storage the jobs write; block k's registers are 0x20 * k
  * apart, block 0 the luma and block 1 the chroma of an NV12 frame:
  *
+ *   0x00   bits 0 and 4 the block's enable, bit 15 set on the ring port
  *   0x02   the line pitch in 16-byte units
  *   0x03   the lines
  *   0x05   the width in bytes
  *   0x06   the buffer's address >> 4, bits 15:0 (0x07: bits 31:16)
  *
- * A port enabled in bank 0x125D reg 0x03 (0x11 << port) whose luma block
- * has an address, a width and lines is written, through the MIU MMU's
- * view of memory. Port 0 is the ring into the
- * encoder; the model writes it a whole frame at a time, not by lines, and
- * leaves its IFC side data (blocks 2 and 3) alone.
+ * A port whose luma block is enabled (reg 0x00 bit 0) and has an address,
+ * a width and lines is written, through the MIU MMU's view of memory, at
+ * each frame's end; its chroma block too if that is enabled. The jobs
+ * write a port's blocks and set their enables for the frame they wait
+ * for, and clear the enables of a port that has no buffer for it. Port 0
+ * is the ring into the encoder; the model writes it a whole frame at a
+ * time, not by lines, and leaves its IFC side data (blocks 2 and 3)
+ * alone. The other ports are frame ports: each frame the job gives a
+ * port goes whole into the buffer its blocks name (raptor's JPEG
+ * snapshot takes port 1).
  */
 
 #include "qemu/osdep.h"
@@ -81,15 +87,13 @@
 /* The output ports' address blocks */
 #define PORT_BANK       0x1253
 #define PORT_BLOCK      0x20
+#define P_CTRL          0x00
+#define P_EN            BIT(0)      /* not confirmed on silicon */
 #define P_PITCH         0x02
 #define P_LINES         0x03
 #define P_WIDTH         0x05
 #define P_ADDR_LO       0x06
 #define P_ADDR_HI       0x07
-/* The ports' enables: bank 0x125D reg 0x03, 0x11 << port */
-#define PORT_EN_BANK    0x125d
-#define PORT_EN_REG     0x03
-#define PORT_EN         0x11
 
 static const uint8_t top_mask_reg[SSTAR_SCL_INSTANCES] = {
     0x20, 0x22, 0x28, 0x2a,
@@ -126,20 +130,15 @@ static uint16_t scl_port_reg(SStarSclState *s, int port, int reg)
                                  NULL);
 }
 
-static uint16_t scl_enables(SStarSclState *s)
-{
-    return address_space_lduw_le(&s->bus_as,
-                                 s->riu_base + PORT_EN_BANK * 0x200 +
-                                 PORT_EN_REG * 4,
-                                 MEMTXATTRS_UNSPECIFIED, NULL);
-}
-
-/* Block @k of port @port: false if it has no buffer */
+/* Block @k of port @port: false if it is not enabled or has no buffer */
 static bool scl_block(SStarSclState *s, int port, int k, uint64_t *addr,
                       uint32_t *pitch, uint32_t *width, uint32_t *lines)
 {
     int r = k * PORT_BLOCK;
 
+    if (!(scl_port_reg(s, port, r + P_CTRL) & P_EN)) {
+        return false;
+    }
     *addr = ((uint64_t)scl_port_reg(s, port, r + P_ADDR_HI) << 16 |
              scl_port_reg(s, port, r + P_ADDR_LO)) << 4;
     *pitch = scl_port_reg(s, port, r + P_PITCH) * 16;
@@ -178,8 +177,7 @@ static void scl_output(SStarSclState *s)
         g_autofree uint8_t *luma = NULL;
         g_autofree uint8_t *uv = NULL;
 
-        if (!(scl_enables(s) & (PORT_EN << port)) ||
-            !scl_block(s, port, 0, &ya, &yp, &yw, &yl)) {
+        if (!scl_block(s, port, 0, &ya, &yp, &yw, &yl)) {
             continue;
         }
         yw &= ~1u;

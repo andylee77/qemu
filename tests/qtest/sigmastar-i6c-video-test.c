@@ -19,7 +19,7 @@
  *
  * At a frame's end the scaler writes the sensor's picture, NV12, into
  * each enabled output port's luma and chroma blocks (bank 0x1253 + port,
- * the enable in bank 0x125D reg 0x03) with the block's pitch, and the
+ * each block's enable in its reg 0x00) with the block's pitch, and the
  * ISP its AE statistics (bank 0x131B) as a mid-grey scene. With the MIU
  * MMU off, MIU addresses are the DRAM's offsets.
  */
@@ -73,7 +73,7 @@
 #define FENCE               0x58
 
 #define PORT(p, r)          REG(0x1253 + (p), (r))
-#define PORT_EN             REG(0x125D, 0x03)
+#define PORT_EN             0x11
 #define OUT_Y               0x00400000
 #define OUT_C               0x00410000
 #define OUT_W               64
@@ -273,7 +273,8 @@ static void test_output(void)
     g_assert_cmpuint(row[0], ==, 0xaa);
 
     /* Enabled: each line's width, not the pitch's rest */
-    qtest_writew(qts, PORT_EN, 0x11);
+    qtest_writew(qts, PORT(0, 0x00), 0x8000 | PORT_EN);
+    qtest_writew(qts, PORT(0, 0x20), 0x8000 | PORT_EN);
     qtest_clock_step(qts, FRAME);
     for (int y = 0; y < OUT_H; y++) {
         qtest_memread(qts, DRAM + OUT_Y + y * OUT_PITCH, row, OUT_PITCH);
