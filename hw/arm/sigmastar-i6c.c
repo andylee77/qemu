@@ -14,7 +14,9 @@
  * Physical map:
  *   0x14000000  SPI NOR read window, 32 MiB
  *   0x16000000  GICv3: distributor, one redistributor at +0x40000
- *   0x1F000000  RIU, 4 MiB: banks 0x0000-0x0FFF (PM), 0x1000-0x1FFF
+ *   0x1F000000  RIU, 4 MiB: banks 0x0000-0x0FFF (PM), 0x1000-0x1FFF;
+ *               UART0 (the console) at 0x1F221000 is a 16550 with its
+ *               registers 8 bytes apart
  *   0x20000000  DRAM (MIU0), the part's in-package size
  *   0xA0000000  IMI SRAM, 240 KiB
  *
@@ -28,6 +30,7 @@
 #include "qapi/error.h"
 #include "hw/arm/sigmastar-i6c.h"
 #include "hw/core/boards.h"
+#include "hw/char/serial-mm.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/misc/unimp.h"
 #include "qobject/qlist.h"
@@ -158,6 +161,18 @@ static void i6c_timer_init(SigmaStarI6CMachineState *s)
     }
 }
 
+#define I6C_UART0_BASE      0x1F221000
+#define I6C_UART0_LINE      34
+/* The UARTs' MPLL clock, 172.8 MHz */
+#define I6C_UART_CLK_HZ     172800000
+
+static void i6c_uart_init(SigmaStarI6CMachineState *s)
+{
+    serial_mm_init(get_system_memory(), I6C_UART0_BASE, 3,
+                   i6c_intc_line(s, false, I6C_UART0_LINE),
+                   I6C_UART_CLK_HZ / 16, serial_hd(0), DEVICE_LITTLE_ENDIAN);
+}
+
 static void i6c_init(MachineState *machine)
 {
     SigmaStarI6CMachineState *s = SIGMASTAR_I6C_MACHINE(machine);
@@ -188,6 +203,7 @@ static void i6c_init(MachineState *machine)
     /* Storage for every bank; blocks with a model of their own go on top */
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->riu), 0, I6C_RIU_BASE, -1);
     i6c_timer_init(s);
+    i6c_uart_init(s);
     create_unimplemented_device("sigmastar.nor-xiu", I6C_NOR_BASE,
                                 I6C_NOR_SIZE);
 
