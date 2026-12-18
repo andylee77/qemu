@@ -520,6 +520,25 @@ static void i6c_video_init(SigmaStarI6CMachineState *s)
     }
 }
 
+/*
+ * The video encoder's host interface: 32-bit registers, not the RIU's,
+ * at 0x1F34D000 over the RIU window, on main intc IRQ 26
+ */
+#define I6C_VPU_BASE        0x1F34D000
+#define I6C_VPU_LINE        26
+
+static void i6c_vpu_init(SigmaStarI6CMachineState *s)
+{
+    SysBusDevice *sbd;
+
+    object_initialize_child(OBJECT(s), "vpu", &s->vpu, TYPE_SSTAR_VPU);
+    sbd = SYS_BUS_DEVICE(&s->vpu);
+    sysbus_realize(sbd, &error_fatal);
+    memory_region_add_subregion_overlap(get_system_memory(), I6C_VPU_BASE,
+                                        sysbus_mmio_get_region(sbd, 0), 1);
+    sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, I6C_VPU_LINE));
+}
+
 /* The UARTs' MPLL clock, 172.8 MHz */
 #define I6C_UART_CLK_HZ     172800000
 
@@ -852,6 +871,7 @@ static void i6c_init(MachineState *machine)
     i6c_miu_mmu_init(s, machine);
     i6c_cmdq_init(s);
     i6c_video_init(s);
+    i6c_vpu_init(s);
     /*
      * Below the flash window the bus answers: the vendor U-Boot reads
      * address 0 (a NULL string) and goes on. What is there, the boot

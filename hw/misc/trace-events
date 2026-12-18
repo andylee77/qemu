@@ -1,4 +1,5 @@
 # See docs/devel/tracing.rst for syntax documentation.
+
 # sstar-cmdq.c
 sstar_cmdq_kick(int engine, uint64_t rp, uint64_t wp) "engine %d rp 0x%" PRIx64 " wp 0x%" PRIx64
 sstar_cmdq_cmd(int engine, uint64_t at, uint32_t w1, uint32_t w0) "engine %d @0x%" PRIx64 " 0x%08x 0x%08x"
@@ -18,6 +19,9 @@ sstar_isp_frame(const char *what) "%s"
 # sstar-scl.c
 sstar_scl_frame(int inst, uint64_t frame, const char *what) "instance %d frame %" PRIu64 " %s"
 
+# sstar-vpu.c
+sstar_vpu_command(uint32_t cmd, uint32_t option) "command 0x%x option 0x%x"
+sstar_vpu_ring(uint32_t wr) "ring write index %u"
 
 # sstar-miu-mmu.c
 sstar_miu_mmu_ctrl(uint16_t ctrl) "ctrl 0x%04x"

@@ -26,6 +26,7 @@
 #include "hw/misc/sstar-riu.h"
 #include "hw/misc/sstar-scl.h"
 #include "hw/misc/sstar-vif.h"
+#include "hw/misc/sstar-vpu.h"
 #include "hw/net/sstar-emac.h"
 #include "hw/rtc/sstar-rtcpwc.h"
 #include "hw/sd/sstar-fcie.h"
@@ -104,6 +105,7 @@ struct SigmaStarI6CMachineState {
     SStarVifState vif;
     SStarIspState isp;
     SStarSclState scl;
+    SStarVpuState vpu;
     OrIRQState miic_irq;
     MemoryRegion imi;
     MemoryRegion *dram_alias;
