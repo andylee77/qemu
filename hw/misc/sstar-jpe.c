@@ -144,15 +144,9 @@ static uint64_t jpe_addr(SStarJpeState *s, int reg)
     return ((uint64_t)s->regs[reg + 1] << 16 | s->regs[reg]) << 4;
 }
 
-static uint32_t jpe_get32(SStarJpeState *s, int reg)
+static uint32_t jpe_reg32(SStarJpeState *s, int lo)
 {
-    return (uint32_t)s->regs[reg + 1] << 16 | s->regs[reg];
-}
-
-static void jpe_set32(SStarJpeState *s, int reg, uint32_t v)
-{
-    s->regs[reg] = v;
-    s->regs[reg + 1] = v >> 16;
+    return s->regs[lo] | (uint32_t)s->regs[lo + 1] << 16;
 }
 
 static void jpe_update(SStarJpeState *s)
@@ -194,10 +188,10 @@ static void jpe_record(SStarJpeState *s)
 {
     uint32_t r[RECORD_WORDS] = {
         s->status,
-        jpe_get32(s, R_RES_START),
-        jpe_get32(s, R_RES_END),
-        jpe_get32(s, R_CYCLES),
-        jpe_get32(s, R_RES_COUNT),
+        jpe_reg32(s, R_RES_START),
+        jpe_reg32(s, R_RES_END),
+        jpe_reg32(s, R_CYCLES),
+        jpe_reg32(s, R_RES_COUNT),
     };
 
     if (!(s->regs[R_RECORD] & 1)) {
@@ -217,6 +211,7 @@ static void jpe_done(void *opaque, int ret)
     uint64_t start = jpe_addr(s, R_OUT_START);
     uint64_t end = jpe_addr(s, R_OUT_END) + 16;
     uint32_t len = j->out->len;
+    uint32_t last, cycles;
 
     if (j->gen != s->gen) {
         jpe_job_free(j);            /* dropped by a reset */
@@ -234,10 +229,15 @@ static void jpe_done(void *opaque, int ret)
         /* not confirmed on silicon: the end is the last unit written */
         s->regs[R_RES_START] = s->regs[R_OUT_START];
         s->regs[R_RES_START + 1] = s->regs[R_OUT_START + 1];
-        jpe_set32(s, R_RES_END, (start + len - 1) >> 4);
-        jpe_set32(s, R_RES_COUNT, len);
+        last = (start + len - 1) >> 4;
+        s->regs[R_RES_END] = last;
+        s->regs[R_RES_END + 1] = last >> 16;
+        s->regs[R_RES_COUNT] = len;
+        s->regs[R_RES_COUNT + 1] = len >> 16;
         /* not confirmed on silicon: a cycle a pixel */
-        jpe_set32(s, R_CYCLES, j->width * j->height);
+        cycles = j->width * j->height;
+        s->regs[R_CYCLES] = cycles;
+        s->regs[R_CYCLES + 1] = cycles >> 16;
         s->status |= IRQ_DONE;
         s->status2 |= IRQ2_DONE;
         trace_sstar_jpe_done(s->pictures, len, false);
