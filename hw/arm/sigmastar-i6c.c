@@ -32,6 +32,7 @@
 #include "hw/misc/unimp.h"
 #include "qobject/qlist.h"
 #include "system/address-spaces.h"
+#include "system/qtest.h"
 #include "system/system.h"
 #include "target/arm/cpu-qom.h"
 #include "target/arm/cpu-features.h"
@@ -44,7 +45,10 @@ static void i6c_cpu_init(SigmaStarI6CMachineState *s)
     Object *cpuobj = OBJECT(&s->cpu);
     ARMISARegisters *isar = &s->cpu.isar;
 
-    object_property_set_bool(cpuobj, "aarch64", false, &error_fatal);
+    /* The qtest accelerator runs no code and keeps AArch64 */
+    if (!qtest_enabled()) {
+        object_property_set_bool(cpuobj, "aarch64", false, &error_fatal);
+    }
     object_property_set_bool(cpuobj, "has_el3", true, &error_fatal);
     object_property_set_bool(cpuobj, "has_el2", true, &error_fatal);
     object_property_set_uint(cpuobj, "midr", I6C_MIDR, &error_fatal);
