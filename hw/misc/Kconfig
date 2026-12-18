@@ -229,6 +229,10 @@ config SSTAR_MIU_MMU
 config SSTAR_CMDQ
     bool
 
+config SSTAR_VIF
+    bool
+    depends on IMAGE_SENSOR
+
     bool
 
 config UNIMP

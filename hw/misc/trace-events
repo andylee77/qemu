@@ -9,6 +9,9 @@ sstar_cmdq_halt(int engine, uint64_t rp, const char *why) "engine %d halts at 0x
 sstar_cmdq_reset(int engine, uint64_t rp) "engine %d reset, rp 0x%" PRIx64
 sstar_cmdq_event(int n) "source %d"
 
+# sstar-vif.c
+sstar_vif_frame(uint64_t frame, const char *what) "frame %" PRIu64 " %s"
+
 
 # sstar-miu-mmu.c
 sstar_miu_mmu_ctrl(uint16_t ctrl) "ctrl 0x%04x"

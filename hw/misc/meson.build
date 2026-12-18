@@ -181,6 +181,7 @@ system_ss.add(when: 'CONFIG_SSTAR_RIU', if_true: files('sstar-riu.c'))
 system_ss.add(when: 'CONFIG_SSTAR_FSP', if_true: files('sstar-fsp.c'))
 system_ss.add(when: 'CONFIG_SSTAR_MIU_MMU', if_true: files('sstar-miu-mmu.c'))
 system_ss.add(when: 'CONFIG_SSTAR_CMDQ', if_true: files('sstar-cmdq.c'))
+system_ss.add(when: 'CONFIG_SSTAR_VIF', if_true: files('sstar-vif.c'))
 if config_all_devices.has_key('CONFIG_SSTAR_AESDMA')
   # the RSA engine's modular exponentiation
   sstar_gmp_dep = dependency('gmp', required: false)
