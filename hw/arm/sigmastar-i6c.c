@@ -15,8 +15,9 @@
  *   0x14000000  SPI NOR read window, 32 MiB
  *   0x16000000  GICv3: distributor, one redistributor at +0x40000
  *   0x1F000000  RIU, 4 MiB: banks 0x0000-0x0FFF (PM), 0x1000-0x1FFF;
- *               UART0 (the console) at 0x1F221000 is a 16550 with its
- *               registers 8 bytes apart
+ *               the UARTs are 16550s with their registers 8 bytes
+ *               apart: UART0 (the console) at 0x1F221000, UART1 at
+ *               0x1F221200 and the FUART at 0x1F220400
  *   0x20000000  DRAM (MIU0), the part's in-package size
  *   0xA0000000  IMI SRAM, 240 KiB
  *
@@ -161,16 +162,27 @@ static void i6c_timer_init(SigmaStarI6CMachineState *s)
     }
 }
 
-#define I6C_UART0_BASE      0x1F221000
-#define I6C_UART0_LINE      34
 /* The UARTs' MPLL clock, 172.8 MHz */
 #define I6C_UART_CLK_HZ     172800000
 
+/* In the order of the serial ports: ttyS0, ttyS1, ttyS2 */
+static const struct {
+    hwaddr base;
+    int line;                   /* main intc IRQ line */
+} i6c_uarts[] = {
+    { 0x1F221000, 34 },         /* UART0, the console */
+    { 0x1F221200, 28 },         /* UART1 */
+    { 0x1F220400, 47 },         /* FUART */
+};
+
 static void i6c_uart_init(SigmaStarI6CMachineState *s)
 {
-    serial_mm_init(get_system_memory(), I6C_UART0_BASE, 3,
-                   i6c_intc_line(s, false, I6C_UART0_LINE),
-                   I6C_UART_CLK_HZ / 16, serial_hd(0), DEVICE_LITTLE_ENDIAN);
+    for (int i = 0; i < ARRAY_SIZE(i6c_uarts); i++) {
+        serial_mm_init(get_system_memory(), i6c_uarts[i].base, 3,
+                       i6c_intc_line(s, false, i6c_uarts[i].line),
+                       I6C_UART_CLK_HZ / 16, serial_hd(i),
+                       DEVICE_LITTLE_ENDIAN);
+    }
 }
 
 static void i6c_init(MachineState *machine)
