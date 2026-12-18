@@ -1106,6 +1106,7 @@ F: include/hw/arm/sigmastar-i6c.h
 F: hw/*/sstar-*
 F: include/hw/*/sstar-*
 F: tests/qtest/sigmastar-i6c-*
+F: configs/devices/aarch64-softmmu/sigmastar.mak
 
 Stellaris
 M: Peter Maydell <peter.maydell@linaro.org>
