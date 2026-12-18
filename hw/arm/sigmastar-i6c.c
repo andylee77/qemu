@@ -195,6 +195,33 @@ static void i6c_fsp_init(SigmaStarI6CMachineState *s)
     sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, 5));
 }
 
+/* The BDMA groups: RIU bank, main intc IRQ line */
+static const struct {
+    int bank;
+    int line;
+} i6c_bdma[I6C_NUM_BDMA] = {
+    { 0x1002, 40 },
+    { 0x100b, 41 },
+};
+
+static void i6c_bdma_init(SigmaStarI6CMachineState *s)
+{
+    for (int i = 0; i < I6C_NUM_BDMA; i++) {
+        SysBusDevice *sbd;
+
+        object_initialize_child(OBJECT(s), "bdma[*]", &s->bdma[i],
+                                TYPE_SSTAR_BDMA);
+        sbd = SYS_BUS_DEVICE(&s->bdma[i]);
+        object_property_set_link(OBJECT(sbd), "fsp", OBJECT(&s->fsp),
+                                 &error_abort);
+        qdev_prop_set_uint64(DEVICE(sbd), "dram-base", I6C_DRAM_BASE);
+        qdev_prop_set_uint64(DEVICE(sbd), "imi-base", I6C_IMI_BASE);
+        sysbus_realize(sbd, &error_fatal);
+        i6c_riu_map(sbd, i6c_bdma[i].bank, 0);
+        sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, i6c_bdma[i].line));
+    }
+}
+
 /* The UARTs' MPLL clock, 172.8 MHz */
 #define I6C_UART_CLK_HZ     172800000
 
@@ -374,6 +401,7 @@ static void i6c_init(MachineState *machine)
     i6c_timer_init(s);
     i6c_uart_init(s);
     i6c_fsp_init(s);
+    i6c_bdma_init(s);
 
     s->binfo.loader_start = I6C_DRAM_BASE;
     s->binfo.ram_size = machine->ram_size;

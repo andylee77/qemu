@@ -13,6 +13,7 @@
 #include "hw/arm/boot.h"
 #include "target/arm/cpu.h"
 #include "hw/char/sstar-urdma.h"
+#include "hw/dma/sstar-bdma.h"
 #include "hw/intc/arm_gicv3.h"
 #include "hw/intc/sstar-intc.h"
 #include "hw/misc/sstar-fsp.h"
@@ -52,6 +53,7 @@
 #define I6C_SPI_FIQ(k)      (160 + (k))
 
 #define I6C_NUM_UARTS       3
+#define I6C_NUM_BDMA        2
 
 #define TYPE_SIGMASTAR_I6C_MACHINE MACHINE_TYPE_NAME("sigmastar-i6c")
 OBJECT_DECLARE_TYPE(SigmaStarI6CMachineState, SigmaStarI6CMachineClass,
@@ -74,6 +76,7 @@ struct SigmaStarI6CMachineState {
     SStarRiuState riu;
     SStarTimerState timer;
     SStarFspState fsp;
+    SStarBdmaState bdma[I6C_NUM_BDMA];
     MemoryRegion imi;
     MemoryRegion uart_usr[I6C_NUM_UARTS];
     SStarUrdmaState urdma[I6C_NUM_UARTS];
