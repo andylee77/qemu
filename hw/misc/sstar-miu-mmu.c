@@ -7,19 +7,22 @@
  */
 
 /*
- * The memory controller translates the bus masters' DRAM addresses ("MIU
- * addresses", the CPU's physical address less 0x20000000) through a
- * table of 4096 pages. The MI media layer turns it on and hands its
- * engines addresses in a window of the MIU space (MIU 0x40000000 and up,
- * 128 MiB of 32 KiB pages on a 128 MiB part); the CPU's own accesses do
- * not pass through it.
+ * The memory controller translates DRAM addresses ("MIU addresses", the
+ * CPU's physical address less 0x20000000) through a table of 4096 pages.
+ * The MI media layer turns it on and hands its engines addresses in a
+ * window of the MIU space (MIU 0x40000000 and up, 128 MiB of 32 KiB
+ * pages on a 128 MiB part). It writes the same buffers from the CPU at
+ * that window's CPU address (0x60000000 and up), so the CPU's accesses
+ * above the DRAM's own range pass through the table too.
  *
  * With page size P = 32 KiB << code, a MIU address splits into a region
  * (its bits above the 4096 pages), an entry and an offset in the page.
  * While the MMU is on, an address whose region is VPA_PASS goes to the
  * region VPA_REPLACE, the page the entry holds, and the same offset. An
- * entry of 0xFFF is not mapped: the access is refused, and the invalid
- * access flag set. Every other address passes unchanged.
+ * entry of 0xFFF is not mapped: the access reads 0 and its write is
+ * lost, and the invalid access flag is set. Every other address passes
+ * unchanged, to the DRAM, which repeats up to the dram-window property;
+ * above that nothing answers (reads 0).
  *
  * Registers, 16 bits in the RIU's 4-byte slots, bank 0x1659:
  *
@@ -42,6 +45,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
 #include "hw/core/irq.h"
@@ -101,7 +105,7 @@ static void mmu_flush(SStarMiuMmuState *s, hwaddr iova, hwaddr mask)
     IOMMUTLBEvent event = {
         .type = IOMMU_NOTIFIER_UNMAP,
         .entry = {
-            .target_as = &s->downstream_as,
+            .target_as = &s->phys_as,
             .iova = iova,
             .translated_addr = 0,
             .addr_mask = mask,
@@ -125,7 +129,7 @@ static IOMMUTLBEntry mmu_translate(IOMMUMemoryRegion *iommu, hwaddr addr,
     hwaddr mask = (1ULL << shift) - 1;
     hwaddr miu = addr & ~mask;
     IOMMUTLBEntry ret = {
-        .target_as = &s->downstream_as,
+        .target_as = &s->phys_as,
         .iova = addr & ~mask,
         .addr_mask = mask,
         .perm = IOMMU_RW,
@@ -138,15 +142,16 @@ static IOMMUTLBEntry mmu_translate(IOMMUMemoryRegion *iommu, hwaddr addr,
         if (page == ENTRY_INVALID) {
             trace_sstar_miu_mmu_invalid(addr);
             s->regs[R_IRQ_FLAG] |= FLAG_INV;
-            mmu_update(s);
-            ret.perm = IOMMU_NONE;
+            /* The CPU may translate without the BQL */
+            qemu_bh_schedule(s->irq_bh);
+            ret.target_as = &s->none_as;
             ret.translated_addr = 0;
             return ret;
         }
         miu = ((hwaddr)s->regs[R_VPA_REPLACE] << (shift + 12)) |
               ((hwaddr)page << shift);
     }
-    ret.translated_addr = s->dram_base + miu;
+    ret.translated_addr = miu;
     return ret;
 }
 
@@ -290,16 +295,58 @@ static void mmu_init(Object *obj)
     sysbus_init_irq(sbd, &s->irq);
 }
 
+static uint64_t none_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return 0;
+}
+
+static void none_write(void *opaque, hwaddr addr, uint64_t value,
+                       unsigned size)
+{
+}
+
+static const MemoryRegionOps none_ops = {
+    .read = none_read,
+    .write = none_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+};
+
+static void mmu_bh(void *opaque)
+{
+    mmu_update(opaque);
+}
+
 static void mmu_realize(DeviceState *dev, Error **errp)
 {
     SStarMiuMmuState *s = SSTAR_MIU_MMU(dev);
+    uint64_t size;
+    int n;
 
-    if (!s->downstream) {
-        error_setg(errp, "the 'downstream' link (the CPU's map) is not set");
+    if (!s->dram) {
+        error_setg(errp, "the 'dram' link is not set");
         return;
     }
-    address_space_init(&s->downstream_as, s->downstream,
-                       "sigmastar.miu-downstream");
+    size = memory_region_size(s->dram);
+    if (s->dram_window < size || s->dram_window > MIU_SIZE) {
+        error_setg(errp, "dram-window must hold the DRAM and fit in 4 GiB");
+        return;
+    }
+    memory_region_init_io(&s->none, OBJECT(dev), &none_ops, s,
+                          "sigmastar.miu-none", MIU_SIZE);
+    memory_region_init(&s->phys, OBJECT(dev), "sigmastar.miu-phys",
+                       MIU_SIZE);
+    memory_region_add_subregion_overlap(&s->phys, 0, &s->none, -1);
+    n = s->dram_window / size;
+    s->repeat = g_new0(MemoryRegion, n);
+    for (int i = 0; i < n; i++) {
+        memory_region_init_alias(&s->repeat[i], OBJECT(dev),
+                                 "sigmastar.miu-dram[*]", s->dram, 0, size);
+        memory_region_add_subregion(&s->phys, i * size, &s->repeat[i]);
+    }
+    address_space_init(&s->phys_as, &s->phys, "sigmastar.miu-phys");
+    address_space_init(&s->none_as, &s->none, "sigmastar.miu-none");
+    s->irq_bh = qemu_bh_new(mmu_bh, s);
     memory_region_init_iommu(&s->miu, sizeof(s->miu),
                              TYPE_SSTAR_MIU_MMU_IOMMU_MEMORY_REGION,
                              OBJECT(dev), "sigmastar.miu", MIU_SIZE);
@@ -327,9 +374,10 @@ static const VMStateDescription vmstate_sstar_miu_mmu = {
 };
 
 static const Property mmu_props[] = {
-    DEFINE_PROP_LINK("downstream", SStarMiuMmuState, downstream,
-                     TYPE_MEMORY_REGION, MemoryRegion *),
-    DEFINE_PROP_UINT64("dram-base", SStarMiuMmuState, dram_base, 0x20000000),
+    DEFINE_PROP_LINK("dram", SStarMiuMmuState, dram, TYPE_MEMORY_REGION,
+                     MemoryRegion *),
+    DEFINE_PROP_UINT64("dram-window", SStarMiuMmuState, dram_window,
+                       0x30000000),
 };
 
 static void mmu_class_init(ObjectClass *oc, const void *data)
@@ -344,11 +392,18 @@ static void mmu_class_init(ObjectClass *oc, const void *data)
     rc->phases.exit = mmu_reset_exit;
 }
 
+/* One table for every master, the CPU included */
+static int mmu_attrs_to_index(IOMMUMemoryRegion *iommu, MemTxAttrs attrs)
+{
+    return 0;
+}
+
 static void mmu_iommu_class_init(ObjectClass *oc, const void *data)
 {
     IOMMUMemoryRegionClass *imrc = IOMMU_MEMORY_REGION_CLASS(oc);
 
     imrc->translate = mmu_translate;
+    imrc->attrs_to_index = mmu_attrs_to_index;
 }
 
 static const TypeInfo mmu_types[] = {

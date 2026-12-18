@@ -95,6 +95,7 @@ struct SigmaStarI6CMachineState {
     SStarUhcState uhc;
     SStarMiicState miic[I6C_NUM_MIIC];
     SStarMiuMmuState miu_mmu;
+    MemoryRegion miu_cpu;
     OrIRQState miic_irq;
     MemoryRegion imi;
     MemoryRegion *dram_alias;

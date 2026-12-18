@@ -28,11 +28,17 @@ struct SStarMiuMmuState {
     /*< public >*/
 
     MemoryRegion iomem;
-    /* The bus masters' view: MIU addresses, 4 GiB */
+    /* The view through the MMU: MIU addresses, 4 GiB */
     IOMMUMemoryRegion miu;
-    MemoryRegion *downstream;   /* the CPU's map, where DRAM is */
-    AddressSpace downstream_as;
-    uint64_t dram_base;         /* MIU address 0 in the CPU's map */
+    /* What it translates to: the DRAM, repeated, and nothing above */
+    MemoryRegion *dram;
+    uint64_t dram_window;       /* the DRAM repeats up to here */
+    MemoryRegion phys;
+    MemoryRegion *repeat;
+    MemoryRegion none;          /* reads 0, ignores writes */
+    AddressSpace phys_as;
+    AddressSpace none_as;       /* for a page not mapped */
+    QEMUBH *irq_bh;
     qemu_irq irq;
 
     uint16_t regs[SSTAR_MIU_MMU_NUM_REGS];

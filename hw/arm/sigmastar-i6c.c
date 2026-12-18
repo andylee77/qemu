@@ -26,7 +26,7 @@
  *               I2C masters (MIIC) at banks 0x1114 to 0x1116
  *   0x1F343C00  the EMAC's 32-bit register view
  *   0x20000000  DRAM (MIU0), the part's in-package size, repeated up to
- *   0x50000000  the rest of the decode: reads 0
+ *   0x50000000  the rest of the decode, through the MIU MMU's table
  *   0xA0000000  IMI SRAM, 240 KiB
  *
  * A -kernel boot enters the kernel in Secure SVC, as the vendor boot
@@ -395,24 +395,35 @@ static void i6c_miic_init(SigmaStarI6CMachineState *s)
  * The MI engines (CMDQ, ISP, SCL, VENC) reach DRAM through its view of
  * the MIU space, which i6c_miu() gives them; the kernel's own DMA
  * engines are given plain MIU addresses and keep their window of the
- * CPU's map.
+ * CPU's map. The CPU reaches the MMU's window too: the MI layer writes
+ * its buffers at their CPU-bus address (0x60000000 and up on the
+ * YMF46D), so the CPU's decode window above the DRAM's repeat, to the
+ * IMI, is the same view.
  */
 #define I6C_MIU_MMU_BANK    0x1659
 #define I6C_MIU_MMU_LINE    14
 
-static void i6c_miu_mmu_init(SigmaStarI6CMachineState *s)
+static void i6c_miu_mmu_init(SigmaStarI6CMachineState *s,
+                             MachineState *machine)
 {
     SysBusDevice *sbd;
 
     object_initialize_child(OBJECT(s), "miu-mmu", &s->miu_mmu,
                             TYPE_SSTAR_MIU_MMU);
     sbd = SYS_BUS_DEVICE(&s->miu_mmu);
-    object_property_set_link(OBJECT(sbd), "downstream",
-                             OBJECT(get_system_memory()), &error_abort);
-    qdev_prop_set_uint64(DEVICE(sbd), "dram-base", I6C_DRAM_BASE);
+    object_property_set_link(OBJECT(sbd), "dram", OBJECT(machine->ram),
+                             &error_abort);
+    qdev_prop_set_uint64(DEVICE(sbd), "dram-window",
+                         I6C_DRAM_REPEAT_END - I6C_DRAM_BASE);
     sysbus_realize(sbd, &error_fatal);
     i6c_riu_map(sbd, I6C_MIU_MMU_BANK, 0);
     sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, I6C_MIU_MMU_LINE));
+    memory_region_init_alias(&s->miu_cpu, OBJECT(s), "sigmastar.miu-cpu",
+                             sysbus_mmio_get_region(sbd, 1),
+                             I6C_DRAM_REPEAT_END - I6C_DRAM_BASE,
+                             I6C_IMI_BASE - I6C_DRAM_REPEAT_END);
+    memory_region_add_subregion(get_system_memory(), I6C_DRAM_REPEAT_END,
+                                &s->miu_cpu);
 }
 
 /* The bus masters' view of memory, through the MIU MMU */
@@ -689,10 +700,8 @@ static void i6c_reset(MachineState *machine, ResetType type)
  * The MIU ignores the address bits above the fitted DRAM, so the DRAM
  * repeats, up to 0x50000000. The IPL sizes the DRAM by that wrap: it
  * writes patterns at 0, 32, 64, 128, 256 and 512 MiB from the base and
- * reads them back. From 0x50000000 to the top of the decode window
- * nothing is modelled. Not confirmed on silicon. The CPU's map is not
- * the bus masters': the MIU MMU's window (MIU 0x40000000 and up) is
- * theirs alone, see i6c_miu_mmu_init().
+ * reads them back. Not confirmed on silicon. The rest of the decode
+ * window, up to the IMI, goes through the MIU MMU (i6c_miu_mmu_init()).
  */
 static void i6c_dram_alias_init(SigmaStarI6CMachineState *s,
                                 MachineState *machine)
@@ -709,9 +718,6 @@ static void i6c_dram_alias_init(SigmaStarI6CMachineState *s,
                                     I6C_DRAM_BASE + i * size,
                                     &s->dram_alias[i]);
     }
-    create_unimplemented_device("sigmastar.dram-decode", I6C_DRAM_REPEAT_END,
-                                I6C_DRAM_BASE + I6C_DRAM_WINDOW -
-                                I6C_DRAM_REPEAT_END);
 }
 
 static void i6c_init(MachineState *machine)
@@ -755,7 +761,7 @@ static void i6c_init(MachineState *machine)
     i6c_aesdma_init(s);
     i6c_uhc_init(s);
     i6c_miic_init(s);
-    i6c_miu_mmu_init(s);
+    i6c_miu_mmu_init(s, machine);
     /*
      * Below the flash window the bus answers: the vendor U-Boot reads
      * address 0 (a NULL string) and goes on. What is there, the boot
