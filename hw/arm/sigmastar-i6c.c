@@ -27,7 +27,7 @@
  *               command queues (CMDQ) at 0x1120, 0x1123-0x1129 and
  *               0x1360-0x1363, the MIU MMU at 0x1659, the video
  *               input: VIF 0x1308-0x130A, ISP 0x1302-0x1304, SCL
- *               0x1210-0x1211
+ *               0x1210-0x1211, the JPEG encoder at 0x1232
  *   0x1F343C00  the EMAC's 32-bit register view
  *   0x20000000  DRAM (MIU0), the part's in-package size, repeated up to
  *   0x50000000  the rest of the decode, through the MIU MMU's table
@@ -557,6 +557,31 @@ static void i6c_vpu_init(SigmaStarI6CMachineState *s)
     sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, I6C_VPU_LINE));
 }
 
+/*
+ * The JPEG encoder (JPE): bank 0x1232 on main intc IRQ 29, its picture
+ * done on the CMDQ trigger bus (JPE0_TRIG). Its frames, tables and output
+ * are in the MIU MMU's view. Its second bank, 0x1233, is RIU storage.
+ */
+#define I6C_JPE_BANK        0x1232
+#define I6C_JPE_LINE        29
+
+static void i6c_jpe_init(SigmaStarI6CMachineState *s)
+{
+    SysBusDevice *sbd;
+
+    object_initialize_child(OBJECT(s), "jpe", &s->jpe, TYPE_SSTAR_JPE);
+    sbd = SYS_BUS_DEVICE(&s->jpe);
+    object_property_set_link(OBJECT(sbd), "miu", OBJECT(i6c_miu(s)),
+                             &error_abort);
+    sysbus_realize(sbd, &error_fatal);
+    i6c_riu_map(sbd, I6C_JPE_BANK, 0);
+    sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, I6C_JPE_LINE));
+    qdev_connect_gpio_out_named(DEVICE(sbd), "trig", 0,
+                                qdev_get_gpio_in_named(DEVICE(&s->cmdq),
+                                                       "event",
+                                                       SSTAR_CMDQ_EV_JPE));
+}
+
 /* The UARTs' MPLL clock, 172.8 MHz */
 #define I6C_UART_CLK_HZ     172800000
 
@@ -890,6 +915,7 @@ static void i6c_init(MachineState *machine)
     i6c_cmdq_init(s);
     i6c_video_init(s);
     i6c_vpu_init(s);
+    i6c_jpe_init(s);
     /*
      * Below the flash window the bus answers: the vendor U-Boot reads
      * address 0 (a NULL string) and goes on. What is there, the boot
