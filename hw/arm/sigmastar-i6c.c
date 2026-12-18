@@ -366,17 +366,34 @@ static void i6c_machine_class_init(ObjectClass *oc, const void *data)
     mc->ignore_memory_transaction_failures = false;
 }
 
-static void i6c_ssc377d_class_init(ObjectClass *oc, const void *data)
-{
-    MachineClass *mc = MACHINE_CLASS(oc);
-    SigmaStarI6CMachineClass *sc = SIGMASTAR_I6C_MACHINE_CLASS(oc);
+/* The parts differ in their in-package DRAM and their package */
+#define I6C_PART(id, part_, mib, package_, pkgname)                         \
+    static void i6c_##id##_class_init(ObjectClass *oc, const void *data) \
+    {                                                                       \
+        MachineClass *mc = MACHINE_CLASS(oc);                               \
+        SigmaStarI6CMachineClass *sc = SIGMASTAR_I6C_MACHINE_CLASS(oc);     \
+                                                                            \
+        sc->part = part_;                                                   \
+        sc->dram_size = (mib) * MiB;                                        \
+        sc->package = package_;                                             \
+        mc->desc = "SigmaStar " part_ " (Infinity6C, Cortex-A35, "          \
+                   #mib " MiB, " pkgname ")";                               \
+        mc->default_ram_size = sc->dram_size;                               \
+    }
 
-    sc->part = "SSC377D";
-    sc->dram_size = 128 * MiB;
-    sc->package = 0;
-    mc->desc = "SigmaStar SSC377D (Infinity6C, Cortex-A35, 128 MiB)";
-    mc->default_ram_size = sc->dram_size;
-}
+I6C_PART(ssc377, "SSC377", 64, 0, "QFN88")
+I6C_PART(ssc377d, "SSC377D", 128, 0, "QFN88")
+I6C_PART(ssc377de, "SSC377DE", 128, 1, "QFN128")
+I6C_PART(ssc377qe, "SSC377QE", 256, 1, "QFN128")
+I6C_PART(ssc378de, "SSC378DE", 128, 1, "QFN128")
+I6C_PART(ssc378qe, "SSC378QE", 256, 1, "QFN128")
+
+#define I6C_PART_TYPE(id)                                                   \
+    {                                                                       \
+        .name = MACHINE_TYPE_NAME(#id),                                     \
+        .parent = TYPE_SIGMASTAR_I6C_MACHINE,                               \
+        .class_init = i6c_##id##_class_init,                                \
+    }
 
 static const TypeInfo i6c_machine_types[] = {
     {
@@ -386,11 +403,13 @@ static const TypeInfo i6c_machine_types[] = {
         .instance_size = sizeof(SigmaStarI6CMachineState),
         .class_size = sizeof(SigmaStarI6CMachineClass),
         .class_init = i6c_machine_class_init,
-    }, {
-        .name = MACHINE_TYPE_NAME("ssc377d"),
-        .parent = TYPE_SIGMASTAR_I6C_MACHINE,
-        .class_init = i6c_ssc377d_class_init,
     },
+    I6C_PART_TYPE(ssc377),
+    I6C_PART_TYPE(ssc377d),
+    I6C_PART_TYPE(ssc377de),
+    I6C_PART_TYPE(ssc377qe),
+    I6C_PART_TYPE(ssc378de),
+    I6C_PART_TYPE(ssc378qe),
 };
 
 DEFINE_TYPES(i6c_machine_types)

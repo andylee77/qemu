@@ -100,6 +100,34 @@ static void test_chip_id(void)
     qtest_quit(qts);
 }
 
+/* The parts: their DRAM size code and package (bits 12:11, 1 = QFN128) */
+static void test_parts(void)
+{
+    static const struct {
+        const char *machine;
+        uint16_t ddr_size;
+        uint16_t partname;
+    } parts[] = {
+        { "ssc377", 6, 0x0000 },
+        { "ssc377d", 7, 0x0000 },
+        { "ssc377de", 7, 0x0800 },
+        { "ssc377qe", 8, 0x0800 },
+        { "ssc378de", 7, 0x0800 },
+        { "ssc378qe", 8, 0x0800 },
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(parts); i++) {
+        QTestState *qts = qtest_initf("-machine %s", parts[i].machine);
+
+        g_assert_cmphex(qtest_readw(qts, MIU_DDR_SIZE), ==,
+                        parts[i].ddr_size);
+        g_assert_cmphex(qtest_readw(qts, MAILBOX_PARTNAME), ==,
+                        parts[i].partname);
+        g_assert_cmphex(qtest_readw(qts, PMTOP_ID), ==, 0x00f9);
+        qtest_quit(qts);
+    }
+}
+
 /* 16-bit registers in 4-byte slots: byte, half and word accesses */
 static void test_riu_widths(void)
 {
@@ -461,6 +489,7 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
 
     qtest_add_func("sigmastar-i6c/chip-id", test_chip_id);
+    qtest_add_func("sigmastar-i6c/parts", test_parts);
     qtest_add_func("sigmastar-i6c/riu-widths", test_riu_widths);
     qtest_add_func("sigmastar-i6c/l3-flush", test_l3_flush);
     qtest_add_func("sigmastar-i6c/cpu-pll", test_cpu_pll);
