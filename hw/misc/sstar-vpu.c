@@ -10,42 +10,90 @@
  * The H.264 and HEVC encoder is a Chips&Media WAVE521 core running its own
  * firmware. The host talks to it through 32-bit registers at 0x1F34D000;
  * the firmware cannot run here, so this device answers the host protocol
- * in its place. This much answers the core's reset, its boot and the
- * register-path commands, so the driver brings the encoder up and the
- * MI layer creates its channels; pictures are not encoded:
+ * in its place, and codes H.264 pictures with the AVPU's H.264 coder:
  *
  *   0x004  VCPU_CUR_PC: 0 until the core is started, then moving
  *   0x020  FIO control: a write starts an indirect access (bit 16 a write
  *          of 0x024, else a read into 0x024); reads have bit 31 (ready)
+ *   0x034  VPU_VINT_REASON_CLR: clears those reason bits
+ *   0x03C  VPU_VINT_CLEAR: ends the interrupt
+ *   0x044  VPU_VPU_INT_STS: 1 while an interrupt is up
+ *   0x04C  VPU_VINT_REASON: bit 8 (ENC_PIC) when a picture is done
  *   0x054  VPU_RESET_STATUS: reads 0, the reset done
  *   0x06C  VPU_REMAP_CORE_START: 1 starts the core
  *   0x070  VPU_BUSY_STATUS: the host sets it; each command clears it
  *   0x098  VPU_RET_VPU_CONFIG0, 0x09C CONFIG1: a camera's values
- *   0x100  COMMAND: runs the command at once: 0x108 (RET_SUCCESS) = 1,
- *          0x10C (RET_FAIL_REASON) = 0, 0x070 = 0, and for a query the
- *          values it returns
- *   0x1F4  command-ring read index: follows 0x1F8, the ring's doorbell,
- *          the slots taken and dropped
+ *   0x100  COMMAND: runs a register-path command at once: 0x108
+ *          (RET_SUCCESS) = 1, 0x10C (RET_FAIL_REASON) = 0, 0x070 = 0, and
+ *          for a query the values it returns
+ *   0x1E8  the instance word of a done picture: slot A the instance, its
+ *          valid bit (24) set; the host takes it
+ *   0x1F4  command-ring read index: follows 0x1F8, the ring's doorbell
+ *
+ * The SigmaStar bridge, bank 0x162A (16-bit RIU registers), is storage;
+ * its reg 0x06 holds the base in MiB that every base-relative address of
+ * the protocol (code, buffers, the ring, the result blocks, the
+ * bitstream) is an offset from. All of them, and the sources, are MIU
+ * addresses through the MIU MMU.
+ *
+ * INIT_VPU's boot parameters 0x16C and 0x170 give the command ring: 16
+ * slots of 256 bytes, each an image of registers 0x100-0x1FF. When the
+ * doorbell moves, the slots from the read index to it are taken at once
+ * and run in order, one picture at a time: an ENC_PIC (0x100) reads its
+ * source (0x148 Y, 0x14C CbCr, NV12, 0x154 the strides), codes it on a
+ * worker thread into the bitstream buffer (0x118, size 0x11C), writes
+ * the instance's result block (CREATE_INSTANCE's 0x14C) and raises
+ * reason bit 8 with the instance in 0x1E8. The next picture waits for
+ * the host to end that interrupt. Other ring commands (parameter
+ * changes) are taken and dropped. A command with no bitstream buffer
+ * (size 0, which the MI layer sends when its output queue is full) is
+ * answered with no picture and no change to the stream, and so is a
+ * picture too big for its buffer even as an IDR at QP 51, after which
+ * the next is an IDR. The QP steps by one a picture towards the bit
+ * rate's share of a picture (ENC_SET_PARAM's 0x154), from 30, within
+ * 22 to 44.
+ *
+ * The stream is H.264 Annex B, High profile, CABAC: an IDR picture with
+ * the SPS and PPS in front of it every GOP (ENC_SET_PARAM's 0x150), P
+ * pictures referring to the picture before, at the size ENC_SET_PARAM
+ * gave (0x11C, width in bits 15:0, height in 31:16). A source taller
+ * than that size is scaled down to it. A source in a buffer no device
+ * fills, of the size of the last picture read and named by another
+ * instance (the second stream, bound to the first channel's output), is
+ * given that picture: the model writes it there and codes it.
  *
  * The FIO bus-status registers (0x88F4 without a backbone, 0x8E14, 0x9E14
  * and 0xFE14 with one) read 0x3F, the bus idle: the driver waits on them
- * with no timeout. No interrupt is raised yet.
+ * with no timeout.
  */
 
 #include "qemu/osdep.h"
+#include <math.h>
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "qemu/module.h"
+#include "qapi/error.h"
+#include "block/thread-pool.h"
 #include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/misc/sstar-riu.h"
 #include "hw/misc/sstar-vpu.h"
+#include "hw/misc/ingenic-avpu.h"
 #include "migration/vmstate.h"
+#include "system/address-spaces.h"
 #include "trace.h"
 
 #define R(off)              ((off) / 4)
+#define S(off)              (((off) - 0x100) / 4)  /* a slot's word */
 
 #define VCPU_CUR_PC         0x004
 #define FIO_CTRL            0x020
 #define FIO_DATA            0x024
+#define VINT_REASON_CLR     0x034
 #define VINT_CLEAR          0x03c
+#define VPU_INT_STS         0x044
+#define VINT_ENABLE         0x048
+#define VINT_REASON         0x04c
 #define RESET_STATUS        0x054
 #define REMAP_CORE_START    0x06c
 #define BUSY_STATUS         0x070
@@ -55,18 +103,104 @@
 #define QUERY_OPTION        0x104
 #define RET_SUCCESS         0x108
 #define RET_FAIL_REASON     0x10c
+#define INSTANCE_INFO       0x110
+#define INST_PIC_DONE       0x1e8
 #define RING_RD             0x1f4
 #define RING_WR             0x1f8
+
+/* INIT_VPU's boot parameters */
+#define BOOT_RING           0x16c
+#define BOOT_RING_SIZE      0x170
+
+/* CREATE_INSTANCE's arguments */
+#define CREATE_RESULT       0x14c
+#define CREATE_RESULT_SIZE  0x150
+
+/* ENC_SET_PARAM's arguments */
+#define SEQ_SIZE            0x11c
+#define SEQ_GOP             0x150   /* not confirmed on silicon */
+#define SEQ_BITRATE         0x154   /* not confirmed on silicon */
+
+/* An ENC_PIC command's fields, in a ring slot or the registers */
+#define PIC_BS_ADDR         0x118
+#define PIC_BS_SIZE         0x11c
+#define PIC_SRC_IDX         0x144
+#define PIC_SRC_Y           0x148
+#define PIC_SRC_C           0x14c
+#define PIC_STRIDE          0x154
+#define PIC_SRC_HI          0x1a8
+#define PIC_TAG             0x1c0
 
 #define FIO_READY           BIT(31)
 #define FIO_WRITE           BIT(16)
 #define FIO_BUS_IDLE        0x3f
 
 #define CMD_INIT_VPU        0x0001
+#define CMD_CREATE_INSTANCE 0x0008
+#define CMD_DESTROY_INSTANCE 0x0020
+#define CMD_ENC_PIC         0x0100
+#define CMD_ENC_SET_PARAM   0x0200
 #define CMD_QUERY           0x4000
 
 #define Q_GET_VPU_INFO      0x00
 #define Q_GET_SEQ_INFO      0x40
+
+#define REASON_ENC_PIC      BIT(8)
+
+#define STD_AVC             3
+
+#define RING_SLOTS          SSTAR_VPU_RING_SLOTS
+#define SLOT_SIZE           0x100
+
+/* The H.264 NAL unit types the stream carries */
+#define NAL_SLICE           1
+#define NAL_IDR             5
+#define NAL_SPS             7
+#define NAL_PPS             8
+
+#define LOG2_MAX_FRAME_NUM  8
+
+/*
+ * The rate: the QP starts here and steps towards the bit rate's share of
+ * a picture at this frame rate (ENC_SET_PARAM's frame rate is not
+ * decoded); not confirmed on silicon
+ */
+#define DEFAULT_BITRATE     2000000
+#define DEFAULT_FPS         25
+#define QP_START            30
+#define QP_MIN              22
+#define QP_MAX              44
+
+/* A picture to code, from the main loop to a worker and back */
+typedef struct SStarVpuJob {
+    SStarVpuState *s;
+    uint32_t gen;               /* the device's, at submission */
+    uint32_t slot[SLOT_SIZE / 4];
+    unsigned inst;
+    IngenicAvpuH264 *coder;
+    /* the source, packed NV12 planes @sw wide */
+    uint8_t *y, *uv;
+    uint32_t sw, sh;
+    /* the picture */
+    uint32_t w, h;
+    bool idr;
+    int qp;
+    uint32_t frame_num, idr_id;
+    uint32_t cap;               /* the bitstream buffer's size */
+    GByteArray *out;
+    bool lost;                  /* coded, but too big for the buffer */
+} SStarVpuJob;
+
+static uint32_t vpu_base(SStarVpuState *s)
+{
+    return (uint32_t)s->bridge[SSTAR_VPU_BRIDGE_BASE] << 20;
+}
+
+/* A base-relative address as a MIU address; the offset wraps at 4 GiB */
+static uint64_t vpu_addr(SStarVpuState *s, uint32_t off)
+{
+    return (uint32_t)(vpu_base(s) + off);
+}
 
 static bool vpu_fio_status(uint32_t addr)
 {
@@ -106,6 +240,475 @@ static void vpu_fio_write(SStarVpuState *s, uint32_t addr, uint32_t data)
     }
 }
 
+/* H.264 headers */
+
+static int vpu_level(uint32_t w, uint32_t h)
+{
+    uint32_t mbs = DIV_ROUND_UP(w, 16) * DIV_ROUND_UP(h, 16);
+
+    return mbs <= 1620 ? 30 : mbs <= 3600 ? 31 : mbs <= 8192 ? 40 :
+           mbs <= 22080 ? 50 : 51;
+}
+
+/* The RBSP's stop bit and alignment */
+static void vpu_trailing(IngenicAvpuBits *b)
+{
+    ingenic_avpu_put_bits(b, 1, 1);
+    if (b->n) {
+        ingenic_avpu_put_bits(b, 0, 8 - b->n);
+    }
+}
+
+/* A NAL unit: start code, header byte and the escaped RBSP */
+static void vpu_nal(GByteArray *out, int ref_idc, int type,
+                    const uint8_t *rbsp, size_t n)
+{
+    uint8_t head[5] = { 0, 0, 0, 1, ref_idc << 5 | type };
+
+    g_byte_array_append(out, head, sizeof(head));
+    ingenic_avpu_escape(out, rbsp, n);
+}
+
+static void vpu_sps(GByteArray *out, uint32_t w, uint32_t h)
+{
+    g_autoptr(GByteArray) rbsp = g_byte_array_new();
+    IngenicAvpuBits b = { .out = rbsp };
+    uint32_t mbw = DIV_ROUND_UP(w, 16), mbh = DIV_ROUND_UP(h, 16);
+    bool crop = w % 16 || h % 16;
+
+    ingenic_avpu_put_bits(&b, 100, 8);         /* profile_idc: High */
+    ingenic_avpu_put_bits(&b, 0, 8);           /* constraint flags */
+    ingenic_avpu_put_bits(&b, vpu_level(w, h), 8);
+    ingenic_avpu_put_ue(&b, 0);                /* seq_parameter_set_id */
+    ingenic_avpu_put_ue(&b, 1);                /* chroma_format_idc 4:2:0 */
+    ingenic_avpu_put_ue(&b, 0);                /* bit_depth_luma_minus8 */
+    ingenic_avpu_put_ue(&b, 0);                /* bit_depth_chroma_minus8 */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* transform bypass */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* no scaling matrix */
+    ingenic_avpu_put_ue(&b, LOG2_MAX_FRAME_NUM - 4);
+    ingenic_avpu_put_ue(&b, 2);                /* pic_order_cnt_type */
+    ingenic_avpu_put_ue(&b, 1);                /* max_num_ref_frames */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* gaps in frame_num */
+    ingenic_avpu_put_ue(&b, mbw - 1);
+    ingenic_avpu_put_ue(&b, mbh - 1);
+    ingenic_avpu_put_bits(&b, 1, 1);           /* frame_mbs_only_flag */
+    ingenic_avpu_put_bits(&b, 1, 1);           /* direct_8x8_inference */
+    ingenic_avpu_put_bits(&b, crop, 1);        /* frame_cropping_flag */
+    if (crop) {
+        ingenic_avpu_put_ue(&b, 0);
+        ingenic_avpu_put_ue(&b, (mbw * 16 - w) / 2);
+        ingenic_avpu_put_ue(&b, 0);
+        ingenic_avpu_put_ue(&b, (mbh * 16 - h) / 2);
+    }
+    ingenic_avpu_put_bits(&b, 0, 1);           /* no VUI */
+    vpu_trailing(&b);
+    vpu_nal(out, 3, NAL_SPS, rbsp->data, rbsp->len);
+}
+
+static void vpu_pps(GByteArray *out)
+{
+    g_autoptr(GByteArray) rbsp = g_byte_array_new();
+    IngenicAvpuBits b = { .out = rbsp };
+
+    ingenic_avpu_put_ue(&b, 0);                /* pic_parameter_set_id */
+    ingenic_avpu_put_ue(&b, 0);                /* seq_parameter_set_id */
+    ingenic_avpu_put_bits(&b, 1, 1);           /* CABAC */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* bottom_field_pic_order */
+    ingenic_avpu_put_ue(&b, 0);                /* one slice group */
+    ingenic_avpu_put_ue(&b, 0);                /* num_ref_idx_l0 - 1 */
+    ingenic_avpu_put_ue(&b, 0);                /* num_ref_idx_l1 - 1 */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* weighted_pred_flag */
+    ingenic_avpu_put_bits(&b, 0, 2);           /* weighted_bipred_idc */
+    ingenic_avpu_put_se(&b, 0);                /* pic_init_qp_minus26 */
+    ingenic_avpu_put_se(&b, 0);                /* pic_init_qs_minus26 */
+    ingenic_avpu_put_se(&b, 0);                /* chroma_qp_index_offset */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* deblocking control */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* constrained_intra_pred */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* redundant_pic_cnt */
+    ingenic_avpu_put_bits(&b, 1, 1);           /* transform_8x8_mode */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* no scaling matrix */
+    ingenic_avpu_put_se(&b, 0);                /* second chroma offset */
+    vpu_trailing(&b);
+    vpu_nal(out, 3, NAL_PPS, rbsp->data, rbsp->len);
+}
+
+/* The slice header, its last bits left in @b for the coder to write */
+static void vpu_slice_header(IngenicAvpuBits *b, const SStarVpuJob *j)
+{
+    ingenic_avpu_put_ue(b, 0);                 /* first_mb_in_slice */
+    ingenic_avpu_put_ue(b, j->idr ? 7 : 5);    /* slice_type: I or P */
+    ingenic_avpu_put_ue(b, 0);                 /* pic_parameter_set_id */
+    ingenic_avpu_put_bits(b, j->frame_num, LOG2_MAX_FRAME_NUM);
+    if (j->idr) {
+        ingenic_avpu_put_ue(b, j->idr_id);
+        ingenic_avpu_put_bits(b, 0, 1);        /* no_output_of_prior_pics */
+        ingenic_avpu_put_bits(b, 0, 1);        /* long_term_reference */
+    } else {
+        ingenic_avpu_put_bits(b, 0, 1);        /* no ref_idx override */
+        ingenic_avpu_put_bits(b, 0, 1);        /* no list modification */
+        ingenic_avpu_put_bits(b, 0, 1);        /* sliding window */
+        ingenic_avpu_put_ue(b, 0);             /* cabac_init_idc */
+    }
+    ingenic_avpu_put_se(b, j->qp - 26);        /* slice_qp_delta */
+}
+
+/*
+ * The mode decisions' lambda by QP, after the H.264 reference model's
+ * sqrt(0.85 * 2^((QP - 12) / 3)) for SATD costs
+ */
+static void vpu_lambda(IngenicAvpuPic *pic)
+{
+    for (int qp = 0; qp < 52; qp++) {
+        double l = sqrt(0.85 * pow(2.0, (qp - 12) / 3.0));
+
+        pic->lambda[qp] = MAX(1, MIN(255, (int)(l + 0.5)));
+    }
+}
+
+/* Area-averaged scaling of a plane of @n interleaved components */
+static void vpu_scale_plane(const uint8_t *src, uint32_t sw, uint32_t sh,
+                            uint32_t sstride, uint8_t *dst, uint32_t dw,
+                            uint32_t dh, int n)
+{
+    for (uint32_t y = 0; y < dh; y++) {
+        uint32_t y0 = (uint64_t)y * sh / dh;
+        uint32_t y1 = MAX((uint64_t)(y + 1) * sh / dh, y0 + 1);
+
+        for (uint32_t x = 0; x < dw; x++) {
+            uint32_t x0 = (uint64_t)x * sw / dw;
+            uint32_t x1 = MAX((uint64_t)(x + 1) * sw / dw, x0 + 1);
+            uint32_t area = (x1 - x0) * (y1 - y0);
+
+            for (int c = 0; c < n; c++) {
+                uint32_t sum = 0;
+
+                for (uint32_t yy = y0; yy < y1; yy++) {
+                    const uint8_t *r = src + (size_t)yy * sstride;
+
+                    for (uint32_t xx = x0; xx < x1; xx++) {
+                        sum += r[xx * n + c];
+                    }
+                }
+                dst[((size_t)y * dw + x) * n + c] = (sum + area / 2) / area;
+            }
+        }
+    }
+}
+
+/* One picture: SPS and PPS before an IDR, then its slice */
+static void vpu_code(SStarVpuJob *j, const uint8_t *y, const uint8_t *uv)
+{
+    g_autoptr(GByteArray) rbsp = g_byte_array_new();
+    g_autoptr(GByteArray) data = g_byte_array_new();
+    IngenicAvpuBits b = { .out = rbsp };
+    IngenicAvpuPic pic = {
+        .width = j->w,
+        .height = j->h,
+        .qp = j->qp,
+        .intra = j->idr,
+        .cabac = true,
+        .transform_8x8 = true,
+        .raw = true,
+    };
+    IngenicAvpuStats st;
+
+    vpu_lambda(&pic);
+    g_byte_array_set_size(j->out, 0);
+    if (j->idr) {
+        vpu_sps(j->out, j->w, j->h);
+        vpu_pps(j->out);
+    }
+    vpu_slice_header(&b, j);
+    pic.hdr_tail = b.acc;
+    pic.hdr_tail_bits = b.n;
+    ingenic_avpu_h264_encode(j->coder, &pic, y, uv, j->w, data, &st);
+    g_byte_array_append(rbsp, data->data, data->len);
+    vpu_nal(j->out, j->idr ? 3 : 2, j->idr ? NAL_IDR : NAL_SLICE,
+            rbsp->data, rbsp->len);
+}
+
+static int vpu_work(void *opaque)
+{
+    SStarVpuJob *j = opaque;
+    g_autofree uint8_t *sy = NULL;
+    g_autofree uint8_t *suv = NULL;
+    const uint8_t *y = j->y, *uv = j->uv;
+
+    if (!j->cap) {
+        return 0;                   /* no buffer: the picture is skipped */
+    }
+    if (j->sw != j->w || j->sh != j->h) {
+        sy = g_malloc((size_t)j->w * j->h);
+        suv = g_malloc((size_t)j->w * (j->h / 2));
+        vpu_scale_plane(j->y, j->sw, j->sh, j->sw, sy, j->w, j->h, 1);
+        vpu_scale_plane(j->uv, j->sw / 2, j->sh / 2, j->sw, suv, j->w / 2,
+                        j->h / 2, 2);
+        y = sy;
+        uv = suv;
+    }
+    vpu_code(j, y, uv);
+    /* too big for its buffer: an IDR at a coarser QP, which needs no ref */
+    while (j->out->len > j->cap && j->qp < 51) {
+        j->qp = MIN(j->qp + 8, 51);
+        j->idr = true;
+        j->frame_num = 0;
+        vpu_code(j, y, uv);
+    }
+    j->lost = j->out->len > j->cap;
+    return 0;
+}
+
+static void vpu_update_irq(SStarVpuState *s)
+{
+    qemu_set_irq(s->irq, s->regs[R(VPU_INT_STS)] &&
+                 (s->regs[R(VINT_REASON)] & s->regs[R(VINT_ENABLE)]));
+}
+
+static void vpu_job_free(SStarVpuJob *j)
+{
+    g_free(j->y);
+    g_free(j->uv);
+    if (j->out) {
+        g_byte_array_unref(j->out);
+    }
+    g_free(j);
+}
+
+/* An instance's coder goes; the one in the core goes when it is done */
+static void vpu_coder_free(SStarVpuState *s, SStarVpuInst *in)
+{
+    if (in->coder && s->busy && in->coder == s->busy_coder) {
+        s->busy_orphan = true;
+    } else if (in->coder) {
+        ingenic_avpu_h264_free(in->coder);
+    }
+    in->coder = NULL;
+}
+
+/* The result block of a done picture, as the firmware writes it */
+static void vpu_result(SStarVpuState *s, SStarVpuJob *j, uint32_t len)
+{
+    SStarVpuInst *in = &s->inst[j->inst];
+    uint32_t r[SLOT_SIZE / 4] = { 0 };
+
+    r[S(0x100)] = j->slot[S(PIC_TAG)];
+    r[S(RET_SUCCESS)] = 1;
+    r[S(INSTANCE_INFO)] = j->slot[S(INSTANCE_INFO)];
+    r[S(0x114)] = j->slot[S(PIC_BS_ADDR)];          /* read pointer */
+    r[S(0x118)] = j->slot[S(PIC_BS_ADDR)] + len;    /* write pointer */
+    r[S(0x124)] = j->idr ? 0 : 1;                   /* picture type */
+    r[S(0x128)] = j->frame_num * 2;                 /* POC */
+    /* the reconstruction's index; negative: no picture */
+    r[S(0x12c)] = len ? 0 : -1;
+    r[S(0x14c)] = len;
+    r[S(0x154)] = j->slot[S(PIC_SRC_IDX)];
+    r[S(0x158)] = in->pics;
+    r[S(0x15c)] = j->idr ? NAL_IDR : NAL_SLICE;
+    r[S(0x1dc)] = 1;
+    for (int i = 0; i < ARRAY_SIZE(r); i++) {
+        r[i] = cpu_to_le32(r[i]);
+    }
+    address_space_write(&s->miu_as, in->result, MEMTXATTRS_UNSPECIFIED, r,
+                        MIN(sizeof(r), in->result_size));
+}
+
+static void vpu_kick(SStarVpuState *s);
+
+static void vpu_done(void *opaque, int ret)
+{
+    SStarVpuJob *j = opaque;
+    SStarVpuState *s = j->s;
+    SStarVpuInst *in = &s->inst[j->inst];
+    uint32_t len = j->lost ? 0 : j->out->len;
+
+    if (j->gen != s->gen) {
+        /* dropped by a reset: its coder is no instance's now */
+        ingenic_avpu_h264_free(j->coder);
+        vpu_job_free(j);
+        return;
+    }
+    s->busy = false;
+    s->busy_coder = NULL;
+    if (s->busy_orphan) {
+        s->busy_orphan = false;
+        ingenic_avpu_h264_free(j->coder);
+        vpu_job_free(j);
+        vpu_kick(s);
+        return;
+    }
+    in->pics++;
+    if (len) {
+        address_space_write(&s->miu_as,
+                            vpu_addr(s, j->slot[S(PIC_BS_ADDR)]),
+                            MEMTXATTRS_UNSPECIFIED, j->out->data, len);
+        in->since_idr = j->idr ? 1 : in->since_idr + 1;
+        if (j->idr) {
+            in->idr_id++;
+        }
+        /* the rate: the QP steps towards the bit rate's share of a picture */
+        if (len > 2 * in->target && in->qp < QP_MAX) {
+            in->qp++;
+        } else if (len < in->target / 2 && in->qp > QP_MIN) {
+            in->qp--;
+        }
+    } else if (j->lost) {
+        in->since_idr = 0;          /* its reference was never sent */
+    }
+    vpu_result(s, j, len);
+    trace_sstar_vpu_picture(j->inst, in->pics, j->idr, j->qp, len);
+
+    s->regs[R(VINT_REASON)] |= REASON_ENC_PIC;
+    s->regs[R(INST_PIC_DONE)] = BIT(24) | 0x00ffff00 | j->inst;
+    s->regs[R(VPU_INT_STS)] = 1;
+    vpu_job_free(j);
+    vpu_update_irq(s);
+}
+
+/* @rows of @width bytes at MIU @a, @stride apart, to or from @p packed */
+static void vpu_rows(SStarVpuState *s, uint64_t a, uint32_t stride,
+                     uint8_t *p, uint32_t width, uint32_t rows, bool write)
+{
+    for (uint32_t r = 0; r < rows; r++) {
+        address_space_rw(&s->miu_as, a + (uint64_t)r * stride,
+                         MEMTXATTRS_UNSPECIFIED, p + (size_t)r * width,
+                         width, write);
+    }
+}
+
+/*
+ * The source of an ENC_PIC: the picture at the slot's addresses, or the
+ * last one read if this is a cascaded channel's (see the top)
+ */
+static bool vpu_source(SStarVpuState *s, SStarVpuJob *j)
+{
+    SStarVpuInst *in = &s->inst[j->inst];
+    uint64_t ya = j->slot[S(PIC_SRC_Y)] |
+                  (uint64_t)(j->slot[S(PIC_SRC_HI)] >> 12) << 32;
+    uint64_t ca = j->slot[S(PIC_SRC_C)];
+    uint32_t ys = j->slot[S(PIC_STRIDE)] >> 16;
+    uint32_t cs = j->slot[S(PIC_STRIDE)] & 0xffff;
+    uint32_t rows = 0;
+    size_t luma;
+
+    if (!ys) {
+        ys = in->width;
+    }
+    if (!cs) {
+        cs = ys;
+    }
+    if (ca > ya && (ca - ya) % ys == 0) {
+        rows = (ca - ya) / ys;
+    }
+    /* a source taller than the picture, by more than alignment, is scaled */
+    if (rows > ROUND_UP(in->height, 16) && ys > in->width) {
+        j->sw = ys & ~1u;
+        j->sh = rows & ~1u;
+    } else {
+        j->sw = in->width;
+        j->sh = in->height;
+    }
+    if (ys < j->sw || cs < j->sw || j->sw > 8192 || j->sh > 8192) {
+        return false;
+    }
+    luma = (size_t)j->sw * j->sh;
+    j->y = g_malloc(luma);
+    j->uv = g_malloc(luma / 2);
+
+    if (s->casc_pic && s->casc_y != ya && s->casc_inst != j->inst &&
+        s->casc_w == j->sw && s->casc_h == j->sh) {
+        /* not confirmed on silicon: the cascade's frame is the encoder's */
+        memcpy(j->y, s->casc_pic, luma);
+        memcpy(j->uv, s->casc_pic + luma, luma / 2);
+        vpu_rows(s, ya, ys, j->y, j->sw, j->sh, true);
+        vpu_rows(s, ca, cs, j->uv, j->sw, j->sh / 2, true);
+        return true;
+    }
+    vpu_rows(s, ya, ys, j->y, j->sw, j->sh, false);
+    vpu_rows(s, ca, cs, j->uv, j->sw, j->sh / 2, false);
+    g_free(s->casc_pic);
+    s->casc_pic = g_malloc(luma * 3 / 2);
+    memcpy(s->casc_pic, j->y, luma);
+    memcpy(s->casc_pic + luma, j->uv, luma / 2);
+    s->casc_y = ya;
+    s->casc_inst = j->inst;
+    s->casc_w = j->sw;
+    s->casc_h = j->sh;
+    return true;
+}
+
+/* Start the next ENC_PIC of the ring, if the core is free */
+static void vpu_kick(SStarVpuState *s)
+{
+    while (!s->busy && !s->regs[R(VPU_INT_STS)] && s->queued) {
+        SStarVpuJob *j = g_new0(SStarVpuJob, 1);
+        IngenicAvpuPic size;
+        SStarVpuInst *in;
+
+        memcpy(j->slot, s->queue[s->q_head], sizeof(j->slot));
+        s->q_head = (s->q_head + 1) % RING_SLOTS;
+        s->queued--;
+        j->inst = j->slot[S(INSTANCE_INFO)] & 0xffff;
+        trace_sstar_vpu_slot(j->slot[S(COMMAND)], j->inst);
+        in = j->inst < SSTAR_VPU_INSTANCES ? &s->inst[j->inst] : NULL;
+        if (j->slot[S(COMMAND)] != CMD_ENC_PIC || !in || !in->used ||
+            in->std != STD_AVC || in->width < 16 || in->height < 16 ||
+            !vpu_source(s, j)) {
+            vpu_job_free(j);
+            continue;
+        }
+        j->s = s;
+        j->gen = s->gen;
+        j->w = in->width;
+        j->h = in->height;
+        size = (IngenicAvpuPic) { .width = j->w, .height = j->h };
+        if (in->coder && !ingenic_avpu_h264_matches(in->coder, &size)) {
+            vpu_coder_free(s, in);
+        }
+        if (!in->coder) {
+            in->coder = ingenic_avpu_h264_new(&size);
+            in->since_idr = 0;
+        }
+        j->coder = in->coder;
+        j->idr = !in->since_idr || (in->gop && in->since_idr >= in->gop);
+        j->frame_num = j->idr ? 0 : in->since_idr % (1 << LOG2_MAX_FRAME_NUM);
+        j->idr_id = in->idr_id & 0xffff;
+        j->qp = in->qp;
+        j->cap = j->slot[S(PIC_BS_SIZE)];
+        j->out = g_byte_array_new();
+        s->busy = true;
+        s->busy_coder = j->coder;
+        thread_pool_submit_aio(vpu_work, j, vpu_done, j);
+    }
+}
+
+static void vpu_kick_bh(void *opaque)
+{
+    vpu_kick(opaque);
+}
+
+/* The doorbell: take the slots up to @wr */
+static void vpu_ring(SStarVpuState *s, uint32_t wr)
+{
+    uint32_t rd = s->regs[R(RING_RD)] % RING_SLOTS;
+
+    wr %= RING_SLOTS;
+    trace_sstar_vpu_ring(wr);
+    while (s->ring_size >= RING_SLOTS * SLOT_SIZE && rd != wr &&
+           s->queued < RING_SLOTS) {
+        uint32_t *q = s->queue[(s->q_head + s->queued) % RING_SLOTS];
+
+        address_space_read(&s->miu_as, vpu_addr(s, s->ring) + rd * SLOT_SIZE,
+                           MEMTXATTRS_UNSPECIFIED, q, SLOT_SIZE);
+        for (int i = 0; i < SLOT_SIZE / 4; i++) {
+            q[i] = le32_to_cpu(q[i]);
+        }
+        s->queued++;
+        rd = (rd + 1) % RING_SLOTS;
+    }
+    s->regs[R(RING_RD)] = wr;
+    vpu_kick(s);
+}
+
 static void vpu_query(SStarVpuState *s, uint32_t option)
 {
     uint32_t *r = s->regs;
@@ -136,11 +739,74 @@ static void vpu_query(SStarVpuState *s, uint32_t option)
     }
 }
 
+/* A header-only ENC_PIC through the registers: the SPS and the PPS */
+static void vpu_header(SStarVpuState *s, SStarVpuInst *in)
+{
+    g_autoptr(GByteArray) out = g_byte_array_new();
+    uint32_t bs = s->regs[R(PIC_BS_ADDR)];
+    uint32_t len;
+
+    vpu_sps(out, in->width, in->height);
+    vpu_pps(out);
+    len = MIN(out->len, s->regs[R(PIC_BS_SIZE)]);
+    address_space_write(&s->miu_as, vpu_addr(s, bs), MEMTXATTRS_UNSPECIFIED,
+                        out->data, len);
+    s->regs[R(0x114)] = bs;
+    s->regs[R(0x118)] = bs + len;
+    s->regs[R(0x12c)] = -3;         /* header only */
+    s->regs[R(0x14c)] = len;
+}
+
 static void vpu_command(SStarVpuState *s, uint32_t cmd)
 {
+    uint32_t info = s->regs[R(INSTANCE_INFO)];
+    unsigned idx = info & 0xffff;
+    SStarVpuInst *in = idx < SSTAR_VPU_INSTANCES ? &s->inst[idx] : NULL;
+    uint32_t size = s->regs[R(SEQ_SIZE)];
+
     trace_sstar_vpu_command(cmd, s->regs[R(QUERY_OPTION)]);
-    if (cmd == CMD_QUERY) {
+    switch (cmd) {
+    case CMD_INIT_VPU:
+        s->ring = s->regs[R(BOOT_RING)];
+        s->ring_size = s->regs[R(BOOT_RING_SIZE)];
+        break;
+    case CMD_QUERY:
         vpu_query(s, s->regs[R(QUERY_OPTION)]);
+        break;
+    case CMD_CREATE_INSTANCE:
+        if (in) {
+            vpu_coder_free(s, in);
+            memset(in, 0, sizeof(*in));
+            in->used = true;
+            in->std = info >> 16;
+            in->result = vpu_addr(s, s->regs[R(CREATE_RESULT)]);
+            in->result_size = s->regs[R(CREATE_RESULT_SIZE)];
+            in->qp = QP_START;
+            in->target = DEFAULT_BITRATE / 8 / DEFAULT_FPS;
+        }
+        break;
+    case CMD_ENC_SET_PARAM:
+        /* the call that carries the size: both halves at least 16 */
+        if (in && (size & 0xffff) >= 16 && (size >> 16) >= 16) {
+            in->width = MIN(size & 0xffff, 8192) & ~1u;
+            in->height = MIN(size >> 16, 8192) & ~1u;
+            in->gop = s->regs[R(SEQ_GOP)];
+            if (s->regs[R(SEQ_BITRATE)]) {
+                in->target = s->regs[R(SEQ_BITRATE)] / 8 / DEFAULT_FPS;
+            }
+        }
+        break;
+    case CMD_ENC_PIC:
+        if (in && in->used && in->width) {
+            vpu_header(s, in);
+        }
+        break;
+    case CMD_DESTROY_INSTANCE:
+        if (in) {
+            vpu_coder_free(s, in);
+            memset(in, 0, sizeof(*in));
+        }
+        break;
     }
     s->regs[R(RET_SUCCESS)] = 1;
     s->regs[R(RET_FAIL_REASON)] = 0;
@@ -170,6 +836,16 @@ static void vpu_write(void *opaque, hwaddr addr, uint64_t value,
 {
     SStarVpuState *s = SSTAR_VPU(opaque);
 
+    switch (addr) {
+    case VPU_INT_STS:
+    case VINT_REASON:
+    case RING_RD:
+        return;                     /* the core's */
+    case VINT_REASON_CLR:
+        s->regs[R(VINT_REASON)] &= ~value;
+        vpu_update_irq(s);
+        return;
+    }
     s->regs[R(addr)] = value;
     switch (addr) {
     case FIO_CTRL:
@@ -179,8 +855,13 @@ static void vpu_write(void *opaque, hwaddr addr, uint64_t value,
             s->regs[R(FIO_DATA)] = vpu_fio_read(s, value & 0xffff);
         }
         break;
+    case VINT_ENABLE:
+        vpu_update_irq(s);
+        break;
     case VINT_CLEAR:
-        qemu_irq_lower(s->irq);
+        s->regs[R(VPU_INT_STS)] = 0;
+        vpu_update_irq(s);
+        qemu_bh_schedule(s->kick_bh);
         break;
     case REMAP_CORE_START:
         if (value & 1) {
@@ -194,9 +875,7 @@ static void vpu_write(void *opaque, hwaddr addr, uint64_t value,
         }
         break;
     case RING_WR:
-        /* The slots are taken at once and dropped: no picture yet */
-        trace_sstar_vpu_ring(value);
-        s->regs[R(RING_RD)] = value;
+        vpu_ring(s, value);
         break;
     }
 }
@@ -209,14 +888,60 @@ static const MemoryRegionOps vpu_ops = {
     .impl = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+static uint64_t vpu_bridge_read(void *opaque, hwaddr addr, unsigned size)
+{
+    SStarVpuState *s = SSTAR_VPU(opaque);
+
+    return sstar_riu_slot_read(s->bridge[SSTAR_RIU_REG(addr)], addr, size);
+}
+
+static void vpu_bridge_write(void *opaque, hwaddr addr, uint64_t value,
+                             unsigned size)
+{
+    SStarVpuState *s = SSTAR_VPU(opaque);
+    uint16_t *r = &s->bridge[SSTAR_RIU_REG(addr)];
+
+    *r = sstar_riu_slot_write(*r, addr, size, value);
+}
+
+static const MemoryRegionOps vpu_bridge_ops = {
+    .read = vpu_bridge_read,
+    .write = vpu_bridge_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/* Everything queued and in flight goes; a job in flight is dropped */
+static void vpu_drop(SStarVpuState *s)
+{
+    for (int i = 0; i < SSTAR_VPU_INSTANCES; i++) {
+        if (s->inst[i].coder && !(s->busy &&
+                                  s->inst[i].coder == s->busy_coder)) {
+            ingenic_avpu_h264_free(s->inst[i].coder);
+        }
+        memset(&s->inst[i], 0, sizeof(s->inst[i]));
+    }
+    s->gen++;
+    s->busy = s->busy_orphan = false;
+    s->busy_coder = NULL;
+    s->queued = s->q_head = 0;
+    g_free(s->casc_pic);
+    s->casc_pic = NULL;
+    s->casc_y = 0;
+}
+
 static void vpu_reset_hold(Object *obj, ResetType type)
 {
     SStarVpuState *s = SSTAR_VPU(obj);
 
+    vpu_drop(s);
     memset(s->regs, 0, sizeof(s->regs));
+    memset(s->bridge, 0, sizeof(s->bridge));
     memset(s->fio_addr, 0, sizeof(s->fio_addr));
     memset(s->fio_data, 0, sizeof(s->fio_data));
     s->pc = 0;
+    s->ring = s->ring_size = 0;
     s->regs[R(RET_VPU_CONFIG0)] = 0x004f0908;
     s->regs[R(RET_VPU_CONFIG1)] = 0xc8e18003;
 }
@@ -234,20 +959,91 @@ static void vpu_init(Object *obj)
     memory_region_init_io(&s->iomem, obj, &vpu_ops, s, TYPE_SSTAR_VPU,
                           SSTAR_VPU_IOSIZE);
     sysbus_init_mmio(sbd, &s->iomem);
+    memory_region_init_io(&s->bridge_mem, obj, &vpu_bridge_ops, s,
+                          TYPE_SSTAR_VPU "-bridge", SSTAR_VPU_BRIDGE_IOSIZE);
+    sysbus_init_mmio(sbd, &s->bridge_mem);
     sysbus_init_irq(sbd, &s->irq);
 }
 
-static const VMStateDescription vmstate_sstar_vpu = {
-    .name = TYPE_SSTAR_VPU,
+static void vpu_realize(DeviceState *dev, Error **errp)
+{
+    SStarVpuState *s = SSTAR_VPU(dev);
+
+    if (!s->miu) {
+        error_setg(errp, "the 'miu' link must be set");
+        return;
+    }
+    address_space_init(&s->miu_as, s->miu, "sstar-vpu-miu");
+    s->kick_bh = qemu_bh_new(vpu_kick_bh, s);
+}
+
+/* No coder is migrated: each instance starts again at an IDR */
+static int vpu_post_load(void *opaque, int version_id)
+{
+    SStarVpuState *s = opaque;
+
+    for (int i = 0; i < SSTAR_VPU_INSTANCES; i++) {
+        s->inst[i].coder = NULL;
+        s->inst[i].since_idr = 0;
+    }
+    s->busy = s->busy_orphan = false;
+    s->busy_coder = NULL;
+    s->casc_pic = NULL;
+    s->casc_y = 0;
+    qemu_bh_schedule(s->kick_bh);
+    return 0;
+}
+
+static const VMStateDescription vmstate_sstar_vpu_inst = {
+    .name = TYPE_SSTAR_VPU "-inst",
     .version_id = 1,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(used, SStarVpuInst),
+        VMSTATE_UINT32(std, SStarVpuInst),
+        VMSTATE_UINT64(result, SStarVpuInst),
+        VMSTATE_UINT32(result_size, SStarVpuInst),
+        VMSTATE_UINT32(width, SStarVpuInst),
+        VMSTATE_UINT32(height, SStarVpuInst),
+        VMSTATE_UINT32(gop, SStarVpuInst),
+        VMSTATE_UINT32(target, SStarVpuInst),
+        VMSTATE_INT32(qp, SStarVpuInst),
+        VMSTATE_UINT32(pics, SStarVpuInst),
+        VMSTATE_UINT32(idr_id, SStarVpuInst),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+/*
+ * A picture in the core is not migrated: its command is lost, and the
+ * host's MI layer times the task out
+ */
+static const VMStateDescription vmstate_sstar_vpu = {
+    .name = TYPE_SSTAR_VPU,
+    .version_id = 2,
+    .minimum_version_id = 2,
+    .post_load = vpu_post_load,
+    .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, SStarVpuState, SSTAR_VPU_IOSIZE / 4),
+        VMSTATE_UINT16_ARRAY(bridge, SStarVpuState, SSTAR_VPU_BRIDGE_REGS),
         VMSTATE_UINT32_ARRAY(fio_addr, SStarVpuState, SSTAR_VPU_NUM_FIO),
         VMSTATE_UINT32_ARRAY(fio_data, SStarVpuState, SSTAR_VPU_NUM_FIO),
         VMSTATE_UINT32(pc, SStarVpuState),
+        VMSTATE_UINT32(ring, SStarVpuState),
+        VMSTATE_UINT32(ring_size, SStarVpuState),
+        VMSTATE_UINT32_2DARRAY(queue, SStarVpuState, SSTAR_VPU_RING_SLOTS,
+                               SLOT_SIZE / 4),
+        VMSTATE_UINT32(q_head, SStarVpuState),
+        VMSTATE_UINT32(queued, SStarVpuState),
+        VMSTATE_STRUCT_ARRAY(inst, SStarVpuState, SSTAR_VPU_INSTANCES, 1,
+                             vmstate_sstar_vpu_inst, SStarVpuInst),
         VMSTATE_END_OF_LIST()
     }
+};
+
+static const Property vpu_props[] = {
+    DEFINE_PROP_LINK("miu", SStarVpuState, miu, TYPE_MEMORY_REGION,
+                     MemoryRegion *),
 };
 
 static void vpu_class_init(ObjectClass *oc, const void *data)
@@ -255,7 +1051,9 @@ static void vpu_class_init(ObjectClass *oc, const void *data)
     DeviceClass *dc = DEVICE_CLASS(oc);
     ResettableClass *rc = RESETTABLE_CLASS(oc);
 
+    dc->realize = vpu_realize;
     dc->vmsd = &vmstate_sstar_vpu;
+    device_class_set_props(dc, vpu_props);
     rc->phases.hold = vpu_reset_hold;
     rc->phases.exit = vpu_reset_exit;
 }

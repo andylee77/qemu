@@ -23,6 +23,8 @@ sstar_scl_output(int port, uint32_t w, uint32_t h, uint64_t addr) "port %d %ux%u
 # sstar-vpu.c
 sstar_vpu_command(uint32_t cmd, uint32_t option) "command 0x%x option 0x%x"
 sstar_vpu_ring(uint32_t wr) "ring write index %u"
+sstar_vpu_slot(uint32_t cmd, unsigned inst) "ring command 0x%x instance %u"
+sstar_vpu_picture(unsigned inst, uint32_t n, bool idr, int qp, uint32_t len) "instance %u picture %u idr %d qp %d %u bytes"
 
 # sstar-miu-mmu.c
 sstar_miu_mmu_ctrl(uint16_t ctrl) "ctrl 0x%04x"

@@ -243,6 +243,7 @@ config SSTAR_SCL
 
 config SSTAR_VPU
     bool
+    select INGENIC_AVPU_H264
 
 config UNIMP
     bool

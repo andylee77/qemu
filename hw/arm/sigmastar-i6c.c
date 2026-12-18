@@ -533,10 +533,12 @@ static void i6c_video_init(SigmaStarI6CMachineState *s)
 
 /*
  * The video encoder's host interface: 32-bit registers, not the RIU's,
- * at 0x1F34D000 over the RIU window, on main intc IRQ 26
+ * at 0x1F34D000 over the RIU window, on main intc IRQ 26, with its
+ * bridge at bank 0x162A. Its buffers are in the MIU MMU's view.
  */
 #define I6C_VPU_BASE        0x1F34D000
 #define I6C_VPU_LINE        26
+#define I6C_VPU_BRIDGE_BANK 0x162A
 
 static void i6c_vpu_init(SigmaStarI6CMachineState *s)
 {
@@ -544,9 +546,14 @@ static void i6c_vpu_init(SigmaStarI6CMachineState *s)
 
     object_initialize_child(OBJECT(s), "vpu", &s->vpu, TYPE_SSTAR_VPU);
     sbd = SYS_BUS_DEVICE(&s->vpu);
+    object_property_set_link(OBJECT(sbd), "miu", OBJECT(i6c_miu(s)),
+                             &error_abort);
     sysbus_realize(sbd, &error_fatal);
     memory_region_add_subregion_overlap(get_system_memory(), I6C_VPU_BASE,
                                         sysbus_mmio_get_region(sbd, 0), 1);
+    memory_region_add_subregion_overlap(get_system_memory(),
+                                        I6C_RIU_REG(I6C_VPU_BRIDGE_BANK, 0),
+                                        sysbus_mmio_get_region(sbd, 1), 1);
     sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, I6C_VPU_LINE));
 }
 
