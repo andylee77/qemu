@@ -34,17 +34,38 @@
  * and 3 for instance 1, 24 and 4 for instance 2, 25 and 5 for instance 3.
  *
  * Only instance 0 is fed: its frames are the ISP's, from the "frame"
- * inputs. At a frame's end it sets source 2 and status bit 2 and pulses
- * SC_LV_TRIG0, which completes the waiting job. No pixel is written yet.
+ * inputs. At a frame's end it writes the picture out, then sets source 2
+ * and status bit 2 and pulses SC_LV_TRIG0, which completes the waiting
+ * job.
+ *
+ * The picture is the image sensor's scene, drawn at each output port's
+ * size. Output port p (0-3) has its address blocks in bank 0x1253 + p,
+ * which are RIU storage the jobs write; block k's registers are 0x20 * k
+ * apart, block 0 the luma and block 1 the chroma of an NV12 frame:
+ *
+ *   0x02   the line pitch in 16-byte units
+ *   0x03   the lines
+ *   0x05   the width in bytes
+ *   0x06   the buffer's address >> 4, bits 15:0 (0x07: bits 31:16)
+ *
+ * A port enabled in bank 0x125D reg 0x03 (0x11 << port) whose luma block
+ * has an address, a width and lines is written, through the MIU MMU's
+ * view of memory. Port 0 is the ring into the
+ * encoder; the model writes it a whole frame at a time, not by lines, and
+ * leaves its IFC side data (blocks 2 and 3) alone.
  */
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qapi/error.h"
 #include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/misc/sstar-riu.h"
 #include "hw/misc/sstar-scl.h"
+#include "hw/sensor/image-sensor.h"
 #include "migration/vmstate.h"
+#include "system/address-spaces.h"
 #include "trace.h"
 
 #define BANK_TOP        0
@@ -56,6 +77,19 @@
 
 #define R_LOCK          0x10
 #define R_CLEAR         0x40
+
+/* The output ports' address blocks */
+#define PORT_BANK       0x1253
+#define PORT_BLOCK      0x20
+#define P_PITCH         0x02
+#define P_LINES         0x03
+#define P_WIDTH         0x05
+#define P_ADDR_LO       0x06
+#define P_ADDR_HI       0x07
+/* The ports' enables: bank 0x125D reg 0x03, 0x11 << port */
+#define PORT_EN_BANK    0x125d
+#define PORT_EN_REG     0x03
+#define PORT_EN         0x11
 
 static const uint8_t top_mask_reg[SSTAR_SCL_INSTANCES] = {
     0x20, 0x22, 0x28, 0x2a,
@@ -84,6 +118,86 @@ static void scl_update(SStarSclState *s)
     }
 }
 
+static uint16_t scl_port_reg(SStarSclState *s, int port, int reg)
+{
+    hwaddr a = s->riu_base + (PORT_BANK + port) * 0x200 + reg * 4;
+
+    return address_space_lduw_le(&s->bus_as, a, MEMTXATTRS_UNSPECIFIED,
+                                 NULL);
+}
+
+static uint16_t scl_enables(SStarSclState *s)
+{
+    return address_space_lduw_le(&s->bus_as,
+                                 s->riu_base + PORT_EN_BANK * 0x200 +
+                                 PORT_EN_REG * 4,
+                                 MEMTXATTRS_UNSPECIFIED, NULL);
+}
+
+/* Block @k of port @port: false if it has no buffer */
+static bool scl_block(SStarSclState *s, int port, int k, uint64_t *addr,
+                      uint32_t *pitch, uint32_t *width, uint32_t *lines)
+{
+    int r = k * PORT_BLOCK;
+
+    *addr = ((uint64_t)scl_port_reg(s, port, r + P_ADDR_HI) << 16 |
+             scl_port_reg(s, port, r + P_ADDR_LO)) << 4;
+    *pitch = scl_port_reg(s, port, r + P_PITCH) * 16;
+    *width = scl_port_reg(s, port, r + P_WIDTH);
+    *lines = scl_port_reg(s, port, r + P_LINES);
+    *pitch = MAX(*pitch, *width);
+    return *addr && *width && *lines;
+}
+
+static void scl_put(SStarSclState *s, uint64_t addr, uint32_t pitch,
+                    const uint8_t *p, uint32_t width, uint32_t lines)
+{
+    if (pitch == width) {
+        address_space_write(&s->miu_as, addr, MEMTXATTRS_UNSPECIFIED, p,
+                            (hwaddr)width * lines);
+        return;
+    }
+    for (uint32_t y = 0; y < lines; y++) {
+        address_space_write(&s->miu_as, addr + (hwaddr)y * pitch,
+                            MEMTXATTRS_UNSPECIFIED, p + (size_t)y * width,
+                            width);
+    }
+}
+
+/* Each output port with a buffer gets the frame, NV12 at its size */
+static void scl_output(SStarSclState *s)
+{
+    ImageSensorState *sensor = image_sensor_find(0);
+
+    if (!sensor || !s->miu) {
+        return;
+    }
+    for (int port = 0; port < SSTAR_SCL_PORTS; port++) {
+        uint64_t ya, ca;
+        uint32_t yp, yw, yl, cp, cw, cl;
+        g_autofree uint8_t *luma = NULL;
+        g_autofree uint8_t *uv = NULL;
+
+        if (!(scl_enables(s) & (PORT_EN << port)) ||
+            !scl_block(s, port, 0, &ya, &yp, &yw, &yl)) {
+            continue;
+        }
+        yw &= ~1u;
+        yl &= ~1u;
+        if (yw < 2 || yl < 2) {
+            continue;
+        }
+        luma = g_malloc((size_t)yw * yl);
+        uv = g_malloc((size_t)yw * yl / 2);
+        image_sensor_render_planes(sensor, s->frames, yw, yl, luma, uv);
+        trace_sstar_scl_output(port, yw, yl, ya);
+        scl_put(s, ya, yp, luma, yw, yl);
+        if (scl_block(s, port, 1, &ca, &cp, &cw, &cl)) {
+            scl_put(s, ca, cp, uv, MIN(cw, yw), MIN(cl, yl / 2));
+        }
+    }
+}
+
 static void scl_frame(void *opaque, int n, int level)
 {
     SStarSclState *s = opaque;
@@ -102,6 +216,7 @@ static void scl_frame(void *opaque, int n, int level)
     }
     s->frames++;
     trace_sstar_scl_frame(inst, s->frames, "done");
+    scl_output(s);
     s->pending |= BIT_ULL(src_done[inst]);
     *top |= TOP_STS_DONE;
     scl_update(s);
@@ -226,6 +341,20 @@ static void scl_reset_exit(Object *obj, ResetType type)
     scl_update(SSTAR_SCL(obj));
 }
 
+static void scl_realize(DeviceState *dev, Error **errp)
+{
+    SStarSclState *s = SSTAR_SCL(dev);
+
+    if (!s->miu != !s->bus) {
+        error_setg(errp, "the 'miu' and 'bus' links go together");
+        return;
+    }
+    if (s->miu) {
+        address_space_init(&s->miu_as, s->miu, "sstar-scl-miu");
+        address_space_init(&s->bus_as, s->bus, "sstar-scl-riu");
+    }
+}
+
 static void scl_init(Object *obj)
 {
     SStarSclState *s = SSTAR_SCL(obj);
@@ -255,11 +384,25 @@ static const VMStateDescription vmstate_sstar_scl = {
     }
 };
 
+/*
+ * Without the links (a bare device) the frame events run and nothing is
+ * written
+ */
+static const Property scl_props[] = {
+    DEFINE_PROP_LINK("miu", SStarSclState, miu, TYPE_MEMORY_REGION,
+                     MemoryRegion *),
+    DEFINE_PROP_LINK("bus", SStarSclState, bus, TYPE_MEMORY_REGION,
+                     MemoryRegion *),
+    DEFINE_PROP_UINT64("riu-base", SStarSclState, riu_base, 0x1f000000),
+};
+
 static void scl_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
     ResettableClass *rc = RESETTABLE_CLASS(oc);
 
+    dc->realize = scl_realize;
+    device_class_set_props(dc, scl_props);
     dc->vmsd = &vmstate_sstar_scl;
     rc->phases.hold = scl_reset_hold;
     rc->phases.exit = scl_reset_exit;

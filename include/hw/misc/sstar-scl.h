@@ -20,6 +20,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SStarSclState, SSTAR_SCL)
 #define SSTAR_SCL_NUM_REGS      0x80
 #define SSTAR_SCL_IOSIZE        (SSTAR_SCL_NUM_BANKS * SSTAR_SCL_NUM_REGS * 4)
 #define SSTAR_SCL_INSTANCES     4
+#define SSTAR_SCL_PORTS         4
 
 struct SStarSclState {
     /*< private >*/
@@ -29,6 +30,13 @@ struct SStarSclState {
     MemoryRegion iomem;
     qemu_irq irq[SSTAR_SCL_INSTANCES];
     qemu_irq trig[SSTAR_SCL_INSTANCES];     /* SC_LV_TRIG0-3, to CMDQ */
+
+    /* Where the output ports write, and the RIU their blocks are in */
+    MemoryRegion *miu;
+    MemoryRegion *bus;
+    uint64_t riu_base;
+    AddressSpace miu_as;
+    AddressSpace bus_as;
 
     uint16_t regs[SSTAR_SCL_NUM_BANKS][SSTAR_SCL_NUM_REGS];
     uint64_t pending;           /* the 48 interrupt sources */

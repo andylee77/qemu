@@ -18,6 +18,7 @@ sstar_isp_frame(const char *what) "%s"
 
 # sstar-scl.c
 sstar_scl_frame(int inst, uint64_t frame, const char *what) "instance %d frame %" PRIu64 " %s"
+sstar_scl_output(int port, uint32_t w, uint32_t h, uint64_t addr) "port %d %ux%u at 0x%" PRIx64
 
 # sstar-vpu.c
 sstar_vpu_command(uint32_t cmd, uint32_t option) "command 0x%x option 0x%x"
