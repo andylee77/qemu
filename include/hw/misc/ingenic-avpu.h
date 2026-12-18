@@ -257,6 +257,22 @@ typedef struct IngenicAvpuSlice {
 typedef struct IngenicAvpuH264 IngenicAvpuH264;
 typedef struct IngenicAvpuHevc IngenicAvpuHevc;
 
+/*
+ * The coder's bit writer, for a caller that writes its own headers: bits
+ * go out most significant first, whole bytes appended to @out as they
+ * fill; @n bits (0 to 7) wait in @acc
+ */
+typedef struct IngenicAvpuBits {
+    GByteArray *out;
+    uint32_t acc;
+    int n;
+} IngenicAvpuBits;
+
+/* The low @n bits of @v; ue(v) and se(v), the Exp-Golomb codes */
+void ingenic_avpu_put_bits(IngenicAvpuBits *b, uint32_t v, int n);
+void ingenic_avpu_put_ue(IngenicAvpuBits *b, uint32_t v);
+void ingenic_avpu_put_se(IngenicAvpuBits *b, int v);
+
 /* Append @p to @out with emulation prevention bytes, as in a NAL unit */
 void ingenic_avpu_escape(GByteArray *out, const uint8_t *p, size_t n);
 

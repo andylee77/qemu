@@ -895,11 +895,7 @@ static void quant_setup(H264Quant *q, bool lists, const uint8_t *const *scale8)
     }
 }
 
-typedef struct BitWriter {
-    GByteArray *out;
-    uint32_t acc;
-    int n;
-} BitWriter;
+typedef IngenicAvpuBits BitWriter;
 
 static void put_bits(BitWriter *b, uint32_t v, int n)
 {
@@ -925,6 +921,21 @@ static void put_ue(BitWriter *b, uint32_t v)
 static void put_se(BitWriter *b, int v)
 {
     put_ue(b, v > 0 ? 2 * v - 1 : -2 * v);
+}
+
+void ingenic_avpu_put_bits(IngenicAvpuBits *b, uint32_t v, int n)
+{
+    put_bits(b, v, n);
+}
+
+void ingenic_avpu_put_ue(IngenicAvpuBits *b, uint32_t v)
+{
+    put_ue(b, v);
+}
+
+void ingenic_avpu_put_se(IngenicAvpuBits *b, int v)
+{
+    put_se(b, v);
 }
 
 /*
