@@ -344,6 +344,8 @@ qtests_aarch64 = \
    config_all_devices.has_key('CONFIG_ARM_VIRT') ?
    ['iommu-smmuv3-test'] : []) + \
   (config_all_devices.has_key('CONFIG_WDT_SBSA') ? ['sbsa-gwdt-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_SIGMASTAR_I6C') ?
+    ['sigmastar-i6c-regs-test', 'sigmastar-i6c-cpu-test'] : []) + \
   qtests_cxl +                                                                                  \
   ['arm-cpu-features',
    'numa-test',
