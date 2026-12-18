@@ -19,6 +19,8 @@
  *               the UARTs are 16550s with their registers 8 bytes
  *               apart: UART0 (the console) at 0x1F221000, UART1 at
  *               0x1F221200 and the FUART at 0x1F220400
+ *               the EMAC at banks 0x1510 and 0x1518
+ *   0x1F343C00  the EMAC's 32-bit register view
  *   0x20000000  DRAM (MIU0), the part's in-package size, repeated up to
  *   0x50000000  the MIU MMU's window and the rest of the decode: reads 0
  *   0xA0000000  IMI SRAM, 240 KiB
@@ -232,6 +234,34 @@ static void i6c_bdma_init(SigmaStarI6CMachineState *s)
         i6c_riu_map(sbd, i6c_bdma[i].bank, 0);
         sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, i6c_bdma[i].line));
     }
+}
+
+/*
+ * The EMAC: its RIU view on banks 0x1510 to 0x1513, its 32-bit view at
+ * 0x1F343C00 and its PHY's registers on bank 0x1518, on main intc IRQ 19.
+ * It takes the first -nic.
+ */
+#define I6C_EMAC_BANK       0x1510
+#define I6C_EMAC_X32        0x1F343C00
+#define I6C_EMAC_PHY_BANK   0x1518
+#define I6C_EMAC_LINE       19
+
+static void i6c_emac_init(SigmaStarI6CMachineState *s)
+{
+    SysBusDevice *sbd;
+
+    object_initialize_child(OBJECT(s), "emac", &s->emac, TYPE_SSTAR_EMAC);
+    sbd = SYS_BUS_DEVICE(&s->emac);
+    qemu_configure_nic_device(DEVICE(sbd), true, NULL);
+    qdev_prop_set_uint64(DEVICE(sbd), "dram-base", I6C_DRAM_BASE);
+    sysbus_realize(sbd, &error_fatal);
+    i6c_riu_map(sbd, I6C_EMAC_BANK, 0);
+    memory_region_add_subregion_overlap(get_system_memory(), I6C_EMAC_X32,
+                                        sysbus_mmio_get_region(sbd, 1), 1);
+    memory_region_add_subregion_overlap(get_system_memory(),
+                                        I6C_RIU_REG(I6C_EMAC_PHY_BANK, 0),
+                                        sysbus_mmio_get_region(sbd, 2), 1);
+    sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, I6C_EMAC_LINE));
 }
 
 /* The UARTs' MPLL clock, 172.8 MHz */
@@ -562,6 +592,7 @@ static void i6c_init(MachineState *machine)
     i6c_uart_init(s);
     i6c_fsp_init(s);
     i6c_bdma_init(s);
+    i6c_emac_init(s);
     /*
      * Below the flash window the bus answers: the vendor U-Boot reads
      * address 0 (a NULL string) and goes on. What is there, the boot
