@@ -22,7 +22,8 @@
  *   0xA0000000  IMI SRAM, 240 KiB
  *
  * A -kernel boot enters the kernel in Secure SVC, as the vendor boot
- * chain does.
+ * chain does, after a stub in the IMI makes the Secure set-up the IPL
+ * leaves for a kernel that turns itself Non-secure.
  */
 
 #include "qemu/osdep.h"
@@ -31,6 +32,7 @@
 #include "qapi/error.h"
 #include "hw/arm/sigmastar-i6c.h"
 #include "hw/core/boards.h"
+#include "hw/core/loader.h"
 #include "hw/char/serial-mm.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/misc/unimp.h"
@@ -252,6 +254,63 @@ static void i6c_uart_init(SigmaStarI6CMachineState *s)
     }
 }
 
+/*
+ * What the IPL leaves for the kernel, run in Secure SVC before it: VFP and
+ * NEON open to Non-secure (NSACR.cp10, cp11), the system register
+ * interface enabled at every level, the priority mask open, the
+ * redistributor awake, every interrupt in Group 1 Non-secure and affinity
+ * routing on for both states. The kernel itself then sets SCR.NS.
+ */
+static const uint32_t i6c_ipl_state[] = {
+    0xee110f51, /* mrc   p15, 0, r0, c1, c1, 2     NSACR */
+    0xe3800b03, /* orr   r0, r0, #0xc00            cp10, cp11 */
+    0xee010f51, /* mcr   p15, 0, r0, c1, c1, 2 */
+    0xe3a0000f, /* mov   r0, #0xf */
+    0xeecc0fbc, /* mcr   p15, 6, r0, c12, c12, 5   ICC_MSRE */
+    0xe3a00007, /* mov   r0, #0x7 */
+    0xee0c0fbc, /* mcr   p15, 0, r0, c12, c12, 5   ICC_SRE */
+    0xe3a000ff, /* mov   r0, #0xff */
+    0xee040f16, /* mcr   p15, 0, r0, c4, c6, 0     ICC_PMR */
+    0xe3001000, /* movw  r1, #0x0000 */
+    0xe3411604, /* movt  r1, #0x1604               GICR RD_base */
+    0xe5910014, /* ldr   r0, [r1, #0x14]           GICR_WAKER */
+    0xe3c00002, /* bic   r0, r0, #2                ProcessorSleep */
+    0xe5810014, /* str   r0, [r1, #0x14] */
+    0xe5910014, /* 1: ldr r0, [r1, #0x14] */
+    0xe3100004, /* tst   r0, #4                    ChildrenAsleep */
+    0x1afffffc, /* bne   1b */
+    0xe3e00000, /* mvn   r0, #0 */
+    0xe3001000, /* movw  r1, #0x0000 */
+    0xe3411605, /* movt  r1, #0x1605               GICR SGI_base */
+    0xe5810080, /* str   r0, [r1, #0x80]           GICR_IGROUPR0 */
+    0xe3001000, /* movw  r1, #0x0000 */
+    0xe3411600, /* movt  r1, #0x1600               GICD */
+    0xe5810084, /* str   r0, [r1, #0x84]           GICD_IGROUPR1..7 */
+    0xe5810088, /* str   r0, [r1, #0x88] */
+    0xe581008c, /* str   r0, [r1, #0x8c] */
+    0xe5810090, /* str   r0, [r1, #0x90] */
+    0xe5810094, /* str   r0, [r1, #0x94] */
+    0xe5810098, /* str   r0, [r1, #0x98] */
+    0xe581009c, /* str   r0, [r1, #0x9c] */
+    0xe5910000, /* ldr   r0, [r1]                  GICD_CTLR */
+    0xe3800030, /* orr   r0, r0, #0x30             ARE_S, ARE_NS */
+    0xe5810000, /* str   r0, [r1] */
+    0xe12fff1e, /* bx    lr */
+};
+
+static void i6c_write_ipl_state(ARMCPU *cpu,
+                                const struct arm_boot_info *info)
+{
+    uint32_t blob[ARRAY_SIZE(i6c_ipl_state)];
+
+    for (int i = 0; i < ARRAY_SIZE(blob); i++) {
+        blob[i] = cpu_to_le32(i6c_ipl_state[i]);
+    }
+    rom_add_blob_fixed_as("sigmastar.ipl-state", blob, sizeof(blob),
+                          info->board_setup_addr,
+                          arm_boot_address_space(cpu, info));
+}
+
 static void i6c_init(MachineState *machine)
 {
     SigmaStarI6CMachineState *s = SIGMASTAR_I6C_MACHINE(machine);
@@ -290,6 +349,8 @@ static void i6c_init(MachineState *machine)
     s->binfo.ram_size = machine->ram_size;
     /* The vendor U-Boot enters the kernel in Secure SVC */
     s->binfo.secure_boot = true;
+    s->binfo.board_setup_addr = I6C_IMI_BASE;
+    s->binfo.write_board_setup = i6c_write_ipl_state;
     arm_load_kernel(&s->cpu, machine, &s->binfo);
 }
 
