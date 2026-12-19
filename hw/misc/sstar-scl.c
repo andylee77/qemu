@@ -48,6 +48,10 @@
  *   0x03   the lines
  *   0x05   the width in bytes
  *   0x06   the buffer's address >> 4, bits 15:0 (0x07: bits 31:16)
+ *   0x18   the block's ring length >> 4, bits 15:0 (0x19 bits 7:0: bits
+ *          23:16); 0x19 bit 15 set on each block of the ring port
+ *   0x1C   the block's last 16-byte slot, its address >> 4, bits 15:0
+ *          (0x1D: bits 31:16)
  *
  * A port whose luma block is enabled (reg 0x00 bit 0) and has an address,
  * a width and lines is written, through the MIU MMU's view of memory, at
@@ -57,19 +61,22 @@
  * frame ports (raptor's JPEG snapshot takes port 1) get each frame the
  * job gives them whole, in the buffer its blocks name.
  *
- * Port 0 feeds the encoder through a ring. The HAL sizes it as a whole
- * frame or as a fraction of one, a quarter unless asked otherwise. Its
- * luma part runs from block 0's address up to block 1's (the chroma), and
- * its chroma part from block 1's address up to block 2's, where the IFC
- * side data sits; block 2 is never written. On silicon the ring is
- * written and read at the same time while a frame is in progress. This
- * model works per frame instead: frame line y goes to ring line y modulo
- * the ring's depth, so a ring shallower than the frame ends up holding
- * the frame's final lines and no byte lands past the ring's end. The
- * complete frame is also stored; when an encoder job names the ring's
- * base as its source, sstar_scl_ring_picture() hands over that stored
- * frame, whatever the ring's depth. That hand-over is not confirmed on
- * silicon.
+ * Port 0 feeds the encoder through a ring. A port is the ring when block
+ * 0 has bit 15 of reg 0x00 or of reg 0x19: one HAL sets both, another
+ * only the latter. The HAL sizes the ring as a whole frame or as a
+ * fraction of one, a quarter unless asked otherwise. Its luma part runs
+ * from block 0's address up to block 1's (the chroma), and its chroma
+ * part from block 1's address up to block 2's, where the IFC side data
+ * sits; block 2 is never written. A block with no higher block after it
+ * ends at its ring length, or else after its last slot. On silicon the
+ * ring is written and read at the same time while a frame is in
+ * progress. This model works per frame instead: frame line y goes to ring
+ * line y modulo the ring's depth, so a ring shallower than the frame ends
+ * up holding the frame's final lines and no byte lands past the ring's
+ * end. The complete frame is also stored; when an encoder job names the
+ * ring's base as its source, sstar_scl_ring_picture() hands over that
+ * stored frame, whatever the ring's depth. That hand-over is not
+ * confirmed on silicon.
  */
 
 #include "qemu/osdep.h"
@@ -105,7 +112,11 @@
 #define P_WIDTH         0x05
 #define P_ADDR_LO       0x06
 #define P_ADDR_HI       0x07
-#define P_RING          BIT(15)
+#define P_RING          BIT(15)     /* in P_CTRL or P_RING_LEN_HI */
+#define P_RING_LEN_LO   0x18
+#define P_RING_LEN_HI   0x19
+#define P_RING_LAST_LO  0x1c
+#define P_RING_LAST_HI  0x1d
 
 static const uint8_t top_mask_reg[SSTAR_SCL_INSTANCES] = {
     0x20, 0x22, 0x28, 0x2a,
@@ -149,6 +160,39 @@ static uint64_t scl_block_addr(SStarSclState *s, int port, int k)
 
     return ((uint64_t)scl_port_reg(s, port, r + P_ADDR_HI) << 16 |
             scl_port_reg(s, port, r + P_ADDR_LO)) << 4;
+}
+
+/* Port @port is the encoder's ring */
+static bool scl_port_is_ring(SStarSclState *s, int port)
+{
+    return (scl_port_reg(s, port, P_CTRL) & P_RING) ||
+           (scl_port_reg(s, port, P_RING_LEN_HI) & P_RING);
+}
+
+/*
+ * The end of ring block @k of port @port, which starts at @addr: @next
+ * (the next block's address) if it is above @addr, else the block's ring
+ * length, else the end of its last slot; 0 if none is set (no bound).
+ * Not confirmed on silicon: the order of the three, and bits 14:8 of reg
+ * 0x19, taken as no part of the length.
+ */
+static uint64_t scl_ring_end(SStarSclState *s, int port, int k,
+                             uint64_t addr, uint64_t next)
+{
+    int r = k * PORT_BLOCK;
+    uint64_t len, last;
+
+    if (next > addr) {
+        return next;
+    }
+    len = (uint64_t)(scl_port_reg(s, port, r + P_RING_LEN_HI) & 0xff) << 16;
+    len = (len | scl_port_reg(s, port, r + P_RING_LEN_LO)) << 4;
+    if (len) {
+        return addr + len;
+    }
+    last = ((uint64_t)scl_port_reg(s, port, r + P_RING_LAST_HI) << 16 |
+            scl_port_reg(s, port, r + P_RING_LAST_LO)) << 4;
+    return last >= addr ? last + 16 : 0;
 }
 
 /* Block @k of port @port: false if it is not enabled or has no buffer */
@@ -259,7 +303,7 @@ static void scl_output(SStarSclState *s)
         uv = g_malloc((size_t)yw * yl / 2);
         image_sensor_render_planes(sensor, s->frames, yw, yl, luma, uv);
         trace_sstar_scl_output(port, yw, yl, ya);
-        if (!(scl_port_reg(s, port, P_CTRL) & P_RING)) {
+        if (!scl_port_is_ring(s, port)) {
             scl_put(s, ya, yp, luma, yw, yl);
             if (scl_block(s, port, 1, &ca, &cp, &cw, &cl)) {
                 scl_put(s, ca, cp, uv, MIN(cw, yw), MIN(cl, yl / 2));
@@ -268,11 +312,15 @@ static void scl_output(SStarSclState *s)
         }
         scl_keep_ring(s, ya, luma, uv, yw, yl);
         if (scl_block(s, port, 1, &ca, &cp, &cw, &cl)) {
-            scl_put_ring(s, ya, ca, yp, luma, yw, yl);
-            scl_put_ring(s, ca, scl_block_addr(s, port, 2), cp, uv,
-                         MIN(cw, yw), MIN(cl, yl / 2));
+            scl_put_ring(s, ya, scl_ring_end(s, port, 0, ya, ca), yp, luma,
+                         yw, yl);
+            scl_put_ring(s, ca,
+                         scl_ring_end(s, port, 1, ca,
+                                      scl_block_addr(s, port, 2)),
+                         cp, uv, MIN(cw, yw), MIN(cl, yl / 2));
         } else {
-            scl_put_ring(s, ya, 0, yp, luma, yw, yl);
+            scl_put_ring(s, ya, scl_ring_end(s, port, 0, ya, 0), yp, luma,
+                         yw, yl);
         }
     }
 }
