@@ -15,7 +15,7 @@
  *             count 0 to MAX once and hold; setting one clears the other
  *             and restarts the count from 0. Bit 8: interrupt on a hit.
  *   +1 HIT    bit 0 set as the count reaches MAX; write 1, or start the
- *             count or write MAX, to clear. Bits 15:8 read 1.
+ *             count or write MAX, to clear. Bits 15:8 read 0.
  *   +2,+3     MAX, low and high halves
  *   +4,+5     the count, low and high; reading the low half latches the
  *             high half
@@ -72,8 +72,6 @@
 #define CTRL_TRIG           BIT(1)
 #define CTRL_INT_EN         BIT(8)
 #define CTRL_RUN            (CTRL_EN | CTRL_TRIG)
-
-#define HIT_RESERVED        0xff00
 
 /* WDT_RST_RSTLEN at power-on; bits 8 and 11 as silicon reads them */
 #define WDT_RST_POWER_ON    0x0900
@@ -172,7 +170,7 @@ static uint64_t ch_read(SStarTimerChannel *c, unsigned r)
     case TMR_CTRL:
         return c->ctrl;
     case TMR_HIT:
-        return c->hit | HIT_RESERVED;
+        return c->hit;
     case TMR_MAX_L:
         return c->max & 0xffff;
     case TMR_MAX_H:

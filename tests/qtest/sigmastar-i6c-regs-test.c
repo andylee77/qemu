@@ -289,7 +289,7 @@ static void test_timer_reset(void)
 
     for (int i = 0; i < 3; i++) {
         g_assert_cmphex(qtest_readw(qts, TMR(i, TMR_CTRL)), ==, 0);
-        g_assert_cmphex(qtest_readw(qts, TMR(i, TMR_HIT)), ==, 0xff00);
+        g_assert_cmphex(qtest_readw(qts, TMR(i, TMR_HIT)), ==, 0);
         g_assert_cmphex(qtest_readw(qts, TMR(i, TMR_MAX_L)), ==, 0xffff);
         g_assert_cmphex(qtest_readw(qts, TMR(i, TMR_MAX_H)), ==, 0xffff);
         g_assert_cmphex(tmr_count(qts, i), ==, 0);
