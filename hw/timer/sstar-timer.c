@@ -29,7 +29,9 @@
  *             chip; it survives that reset
  *   0x04,0x05 the timeout in counts, low and high; 0 is off
  *   0x06,0x07 the running count, low and high
- * The count reaching the timeout resets the chip.
+ * The count matching the timeout resets the chip. The count is 32 bits
+ * and wraps; a timeout written at or below it matches only after the wrap,
+ * so a stop that clears MAX_H before MAX_L does not reset on the way.
  *
  * The bank's other registers hold what is written.
  */
@@ -238,13 +240,22 @@ static uint32_t wdt_count(SStarTimerState *s)
                        s->wdt_start_ns);
 }
 
+/* Schedule the next match of the 32-bit count with the timeout */
 static void wdt_arm(SStarTimerState *s)
 {
+    uint64_t k, n;
+
     if (!s->wdt_max) {
         timer_del(s->wdt_timer);
         return;
     }
-    timer_mod(s->wdt_timer, s->wdt_start_ns + ticks_to_ns(s->wdt_max));
+    k = ns_to_ticks(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->wdt_start_ns);
+    n = deposit64(k, 0, 32, s->wdt_max);
+    /* not confirmed on silicon: a timeout at or below the count waits */
+    if (n <= k) {
+        n += 1ULL << 32;
+    }
+    timer_mod(s->wdt_timer, s->wdt_start_ns + ticks_to_ns(n));
 }
 
 static void wdt_expire(void *opaque)
