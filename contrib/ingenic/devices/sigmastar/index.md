@@ -6,12 +6,12 @@ One page per machine, generated from the model. How to boot them and run their q
 
 | Machine | Part | DRAM | Package | Blocks |
 |---|---|---|---|---|
-| [ssc377](ssc377.md) | SSC377 | 64 MiB | QFN88 | 55 |
-| [ssc377d](ssc377d.md) | SSC377D | 128 MiB | QFN88 | 55 |
-| [ssc377de](ssc377de.md) | SSC377DE | 128 MiB | QFN128 | 55 |
-| [ssc377qe](ssc377qe.md) | SSC377QE | 256 MiB | QFN128 | 55 |
-| [ssc378de](ssc378de.md) | SSC378DE | 128 MiB | QFN128 | 55 |
-| [ssc378qe](ssc378qe.md) | SSC378QE | 256 MiB | QFN128 | 55 |
+| [ssc377](ssc377.md) | SSC377 | 64 MiB | QFN88 | 57 |
+| [ssc377d](ssc377d.md) | SSC377D | 128 MiB | QFN88 | 57 |
+| [ssc377de](ssc377de.md) | SSC377DE | 128 MiB | QFN128 | 57 |
+| [ssc377qe](ssc377qe.md) | SSC377QE | 256 MiB | QFN128 | 57 |
+| [ssc378de](ssc378de.md) | SSC378DE | 128 MiB | QFN128 | 57 |
+| [ssc378qe](ssc378qe.md) | SSC378QE | 256 MiB | QFN128 | 57 |
 
 ## States
 
