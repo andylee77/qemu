@@ -22,6 +22,7 @@
 #include "hw/misc/sstar-aesdma.h"
 #include "hw/misc/sstar-cmdq.h"
 #include "hw/misc/sstar-fsp.h"
+#include "hw/misc/sstar-ipu.h"
 #include "hw/misc/sstar-isp.h"
 #include "hw/misc/sstar-jpe.h"
 #include "hw/misc/sstar-miu-mmu.h"
@@ -112,6 +113,7 @@ struct SigmaStarI6CMachineState {
     SStarVpuState vpu;
     SStarJpeState jpe;
     SStarBachState bach;
+    SStarIpuState ipu;
     OrIRQState miic_irq;
     MemoryRegion imi;
     MemoryRegion *dram_alias;

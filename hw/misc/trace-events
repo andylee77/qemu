@@ -31,6 +31,11 @@ sstar_vpu_picture(unsigned inst, uint32_t n, bool idr, int qp, uint32_t len) "in
 sstar_jpe_fire(uint32_t w, uint32_t h, uint32_t fmt, uint64_t in, uint64_t out) "%ux%u format %u from 0x%" PRIx64 " to 0x%" PRIx64
 sstar_jpe_done(uint32_t n, uint32_t len, bool full) "picture %u %u bytes full %d"
 
+# sstar-ipu.c
+sstar_ipu_start(uint32_t pending) "job started, %u before it"
+sstar_ipu_done(uint32_t pending) "job done, %u still to end"
+sstar_ipu_ack(bool done) "done cleared (was %d)"
+
 # sstar-miu-mmu.c
 sstar_miu_mmu_ctrl(uint16_t ctrl) "ctrl 0x%04x"
 sstar_miu_mmu_map(unsigned entry, unsigned page) "entry 0x%03x -> page 0x%03x"

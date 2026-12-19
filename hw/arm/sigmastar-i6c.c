@@ -15,7 +15,8 @@
  *   0x00000000  not known (the boot ROM?): reads 0, ignores writes
  *   0x14000000  SPI NOR read window, 32 MiB
  *   0x16000000  GICv3: distributor, one redistributor at +0x40000
- *   0x19000000  IPU (DLA) engine aperture, read 0, writes ignored
+ *   0x19000000  IPU (DLA) engine aperture: the job handshake, the rest
+ *               reads 0 and ignores writes
  *   0x1F000000  RIU, 4 MiB: banks 0x0000-0x0FFF (PM), 0x1000-0x1FFF;
  *               the UARTs are 16550s with their registers 8 bytes
  *               apart: UART0 (the console) at 0x1F221000, UART1 at
@@ -785,6 +786,30 @@ static void i6c_write_ipl_state(ARMCPU *cpu,
 #define BOOT_NOR_SKIP_SD    BIT(1)
 #define BOOT_NOR            BIT(5)
 
+/*
+ * The IPU (DLA) engine aperture, in the gap below the RIU window. Core
+ * 0's CoreCtrl is at 0x19360000 (power staging +0x08, the profiling
+ * timer +0xA0, the SR-write enable +0x9C); its job registers (the start
+ * at +0x24) and its done status (+0x6C, mask +0x70, clear +0x74) are at
+ * 0x19000000. A started job ends after a delay with the done status set
+ * and SPI 85 (main intc IRQ 53, level) raised; nothing is computed and
+ * no memory is touched. The rest of the aperture reads 0 and ignores
+ * writes, so the OEM mi_ipu HAL's power-on, a read-modify-write of
+ * CoreCtrl +0x08, completes.
+ */
+#define I6C_IPU_LINE        53
+
+static void i6c_ipu_init(SigmaStarI6CMachineState *s)
+{
+    SysBusDevice *sbd;
+
+    object_initialize_child(OBJECT(s), "ipu", &s->ipu, TYPE_SSTAR_IPU);
+    sbd = SYS_BUS_DEVICE(&s->ipu);
+    sysbus_realize(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, I6C_IPU_BASE);
+    sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, I6C_IPU_LINE));
+}
+
 /* An IPL's stage header: branch, magic "IPL_", size, auth, CID, CRC */
 #define IPL_MAGIC           0x5f4c5049
 #define IPL_HDR_SIZE        16
@@ -951,27 +976,13 @@ static void i6c_init(MachineState *machine)
     i6c_vpu_init(s);
     i6c_jpe_init(s);
     i6c_bach_init(s, machine);
+    i6c_ipu_init(s);
     /*
      * Below the flash window the bus answers: the vendor U-Boot reads
      * address 0 (a NULL string) and goes on. What is there, the boot
      * ROM or nothing, is not known; it reads 0 here.
      */
     create_unimplemented_device("sigmastar.low", 0, I6C_NOR_BASE);
-    /*
-     * The IPU (DLA) engine aperture, in the gap below the RIU window. Core
-     * 0's CoreCtrl is at 0x19360000 (power staging +0x08, the profiling
-     * timer +0xA0, the SR-write enable +0x9C); its job registers (the
-     * start at +0x24) and its done status (+0x6C, mask +0x70, clear
-     * +0x74) are at 0x19000000. The OEM mi_ipu HAL's power-on does a
-     * read-modify-write of CoreCtrl +0x08; with nothing mapped that
-     * raised an external abort and MI_IPU_CreateDevice failed. Reads give
-     * 0 and writes are ignored, so the create and power-on complete. The
-     * done bit then always reads 0, so the IPU raises no interrupt and an
-     * inference times out and returns gracefully: the app keeps running
-     * with the IPU idle. The engine itself is not modelled. Not confirmed
-     * on silicon.
-     */
-    create_unimplemented_device("sigmastar.ipu", I6C_IPU_BASE, I6C_IPU_SIZE);
     /*
      * Past the RIU window up to DRAM, and above the IMI, the bus
      * completes a CPU access too: the vendor kernel loads below its ATAG
