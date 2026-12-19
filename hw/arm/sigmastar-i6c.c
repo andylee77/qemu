@@ -30,9 +30,11 @@
  *               0x1210-0x1211, the JPEG encoder at 0x1232, the audio
  *               codec's capture DMA at 0x1502-0x1503
  *   0x1F343C00  the EMAC's 32-bit register view
+ *   0x1F400000  not known: reads 0, ignores writes
  *   0x20000000  DRAM (MIU0), the part's in-package size, repeated up to
  *   0x50000000  the rest of the decode, through the MIU MMU's table
  *   0xA0000000  IMI SRAM, 240 KiB
+ *   0xA003C000  not known: reads 0, ignores writes
  *
  * A -kernel boot enters the kernel in Secure SVC, as the vendor boot
  * chain does, after a stub in the IMI makes the Secure set-up the IPL
@@ -950,6 +952,19 @@ static void i6c_init(MachineState *machine)
      * ROM or nothing, is not known; it reads 0 here.
      */
     create_unimplemented_device("sigmastar.low", 0, I6C_NOR_BASE);
+    /*
+     * Past the RIU window up to DRAM, and above the IMI, the bus
+     * completes a CPU access too: the vendor kernel loads below its ATAG
+     * list and stores to a link address with the MMU off, and boots.
+     * What answers there, an alias or nothing, is not known; it reads 0
+     * here and ignores writes.
+     */
+    /* not confirmed on silicon */
+    create_unimplemented_device("sigmastar.riu-gap",
+                                I6C_RIU_BASE + I6C_RIU_SIZE,
+                                I6C_DRAM_BASE - I6C_RIU_BASE - I6C_RIU_SIZE);
+    create_unimplemented_device("sigmastar.high", I6C_IMI_BASE + I6C_IMI_SIZE,
+                                4 * GiB - I6C_IMI_BASE - I6C_IMI_SIZE);
 
     s->binfo.loader_start = I6C_DRAM_BASE;
     s->binfo.ram_size = machine->ram_size;
