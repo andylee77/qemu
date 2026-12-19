@@ -58,6 +58,7 @@ Memory map of the `ssc377de` machine (SSC377DE: Infinity6C, 128 MiB of DRAM in t
 | 0x1f2a3000 | 0x200 | sstar-emac.phy | `sstar-emac` | modelled |
 | 0x1f2c5400 | 0x200 | sstar-vpu-bridge | `sstar-vpu` | modelled |
 | 0x1f2cb200 | 0x30 | sstar-miu-mmu | `sstar-miu-mmu` | modelled |
+| 0x1f2cb250 | 0x4 | sstar-miu-mmu-inv | `sstar-miu-mmu` | modelled |
 | 0x1f343c00 | 0x600 | sstar-emac.x32 | `sstar-emac` | modelled |
 | 0x1f34d000 | 2 KiB | sstar-vpu | `sstar-vpu` | modelled |
 | 0x1f400000 | 12 MiB | sigmastar.riu-gap | `unimplemented-device` | stub |
@@ -67,6 +68,6 @@ Memory map of the `ssc377de` machine (SSC377DE: Infinity6C, 128 MiB of DRAM in t
 | 0xa0000000 | 240 KiB | sigmastar.imi | `memory region (ram)` | helper region |
 | 0xa003c000 | 1572624 KiB | sigmastar.high | `unimplemented-device` | stub |
 
-58 blocks: 4 helper region, 49 modelled, 1 register storage, 4 stub.
+59 blocks: 4 helper region, 50 modelled, 1 register storage, 4 stub.
 
 A block is listed with the span its region maps. The stub and the RIU window have the lowest priorities, so any block inside their span answers in their place. No silicon census has been taken of this machine.
