@@ -15,6 +15,7 @@
  *   0x00000000  not known (the boot ROM?): reads 0, ignores writes
  *   0x14000000  SPI NOR read window, 32 MiB
  *   0x16000000  GICv3: distributor, one redistributor at +0x40000
+ *   0x19000000  IPU (DLA) engine aperture, read 0, writes ignored
  *   0x1F000000  RIU, 4 MiB: banks 0x0000-0x0FFF (PM), 0x1000-0x1FFF;
  *               the UARTs are 16550s with their registers 8 bytes
  *               apart: UART0 (the console) at 0x1F221000, UART1 at
@@ -952,6 +953,18 @@ static void i6c_init(MachineState *machine)
      * ROM or nothing, is not known; it reads 0 here.
      */
     create_unimplemented_device("sigmastar.low", 0, I6C_NOR_BASE);
+    /*
+     * The IPU (DLA) engine aperture, in the gap below the RIU window. The
+     * OEM mi_ipu HAL ioremaps it and does a read-modify-write of the core
+     * control register during power-on; with nothing mapped the write
+     * raised an external abort and MI_IPU_CreateDevice failed. Reads give
+     * 0 and writes are ignored, so the create and power-on complete. The
+     * engine-done status bit then always reads 0, so the IPU raises no
+     * interrupt and an inference times out and returns gracefully: the
+     * app keeps running with the IPU idle. The engine itself is not
+     * modelled. Not confirmed on silicon.
+     */
+    create_unimplemented_device("sigmastar.ipu", I6C_IPU_BASE, I6C_IPU_SIZE);
     /*
      * Past the RIU window up to DRAM, and above the IMI, the bus
      * completes a CPU access too: the vendor kernel loads below its ATAG
