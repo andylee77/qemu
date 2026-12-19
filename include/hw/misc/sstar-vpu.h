@@ -26,6 +26,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SStarVpuState, SSTAR_VPU)
 #define SSTAR_VPU_RING_SLOTS    16
 
 typedef struct IngenicAvpuH264 IngenicAvpuH264;
+typedef struct IngenicAvpuHevc IngenicAvpuHevc;
 
 /* An encoder instance (a channel), from CREATE_INSTANCE */
 typedef struct SStarVpuInst {
@@ -40,7 +41,9 @@ typedef struct SStarVpuInst {
     uint32_t pics;              /* pictures done */
     uint32_t since_idr;         /* pictures since the last IDR, 0: none */
     uint32_t idr_id;
-    IngenicAvpuH264 *coder;
+    IngenicAvpuH264 *coder;     /* an AVC instance's */
+    IngenicAvpuHevc *hevc;      /* an HEVC instance's */
+    uint32_t hevc_w, hevc_h;    /* the size @hevc codes */
 } SStarVpuInst;
 
 struct SStarVpuState {
@@ -72,7 +75,7 @@ struct SStarVpuState {
     /* The picture in the core, on a worker thread */
     bool busy;
     uint32_t gen;               /* a job of another generation is dropped */
-    IngenicAvpuH264 *busy_coder;
+    const void *busy_coder;     /* its instance's coder, either kind */
     bool busy_orphan;           /* its instance went: drop the result */
 
     /* The last source read, for a channel cascaded from it */

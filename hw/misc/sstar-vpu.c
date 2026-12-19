@@ -10,7 +10,7 @@
  * The H.264 and HEVC encoder is a Chips&Media WAVE521 core running its own
  * firmware. The host talks to it through 32-bit registers at 0x1F34D000;
  * the firmware cannot run here, so this device answers the host protocol
- * in its place, and codes H.264 pictures with the AVPU's H.264 coder:
+ * in its place, and codes H.264 and H.265 pictures with the AVPU's coders:
  *
  *   0x004  VCPU_CUR_PC: 0 until the core is started, then moving
  *   0x020  FIO control: a write starts an indirect access (bit 16 a write
@@ -53,10 +53,16 @@
  * rate's share of a picture (ENC_SET_PARAM's 0x154), from 30, within
  * 22 to 44.
  *
- * The stream is H.264 Annex B, High profile, CABAC: an IDR picture with
- * the SPS and PPS in front of it every GOP (ENC_SET_PARAM's 0x150), P
- * pictures referring to the picture before, at the size ENC_SET_PARAM
- * gave (0x11C, width in bits 15:0, height in 31:16). A source taller
+ * An instance's standard is CREATE_INSTANCE's (0x110 bits 31:16): 3, AVC,
+ * or 1, HEVC. An AVC stream is H.264 Annex B, High profile, CABAC: an IDR
+ * picture with the SPS and PPS in front of it every GOP (ENC_SET_PARAM's
+ * 0x150), P pictures referring to the picture before, at the size
+ * ENC_SET_PARAM gave (0x11C, width in bits 15:0, height in 31:16). An HEVC
+ * stream is H.265 Annex B, Main profile, in the same pattern: an IDR
+ * picture (IDR_W_RADL) with the VPS, SPS and PPS in front of it, then P
+ * pictures (TRAIL_R) referring to the picture before. Its pictures are
+ * coded in whole 8x8 blocks, the edge samples repeated, and the SPS's
+ * conformance window crops them to the size. A source taller
  * than that size is scaled down to it. A source at the base of the
  * scaler's ring (the "scl" link) is the frame the scaler last put in the
  * ring, whole, whatever the ring's depth. A source in a buffer no device
@@ -150,6 +156,7 @@
 
 #define REASON_ENC_PIC      BIT(8)
 
+#define STD_HEVC            1
 #define STD_AVC             3
 
 #define RING_SLOTS          SSTAR_VPU_RING_SLOTS
@@ -162,6 +169,15 @@
 #define NAL_PPS             8
 
 #define LOG2_MAX_FRAME_NUM  8
+
+/* The H.265 NAL unit types the stream carries */
+#define HEVC_NAL_TRAIL_R    1
+#define HEVC_NAL_IDR_W_RADL 19
+#define HEVC_NAL_VPS        32
+#define HEVC_NAL_SPS        33
+#define HEVC_NAL_PPS        34
+
+#define LOG2_MAX_POC_LSB    8
 
 /*
  * The rate: the QP starts here and steps towards the bit rate's share of
@@ -180,12 +196,14 @@ typedef struct SStarVpuJob {
     uint32_t gen;               /* the device's, at submission */
     uint32_t slot[SLOT_SIZE / 4];
     unsigned inst;
-    IngenicAvpuH264 *coder;
+    IngenicAvpuH264 *coder;     /* an AVC instance's, else NULL */
+    IngenicAvpuHevc *hevc;      /* an HEVC instance's, else NULL */
     /* the source, packed NV12 planes @sw wide */
     uint8_t *y, *uv;
     uint32_t sw, sh;
-    /* the picture */
+    /* the picture, and for HEVC its size in whole 8x8 blocks */
     uint32_t w, h;
+    uint32_t cw, ch;
     bool idr;
     int qp;
     uint32_t frame_num, idr_id;
@@ -355,6 +373,252 @@ static void vpu_slice_header(IngenicAvpuBits *b, const SStarVpuJob *j)
     ingenic_avpu_put_se(b, j->qp - 26);        /* slice_qp_delta */
 }
 
+/* H.265 headers */
+
+/* A NAL unit: start code, the two header bytes and the escaped RBSP */
+static void vpu_hevc_nal(GByteArray *out, int type, const uint8_t *rbsp,
+                         size_t n)
+{
+    /* nuh_layer_id 0, nuh_temporal_id_plus1 1 */
+    uint8_t head[6] = { 0, 0, 0, 1, type << 1, 1 };
+
+    g_byte_array_append(out, head, sizeof(head));
+    ingenic_avpu_escape(out, rbsp, n);
+}
+
+/* general_level_idc: the lowest level whose MaxLumaPs holds the picture */
+static int vpu_hevc_level(uint32_t w, uint32_t h)
+{
+    static const struct {
+        uint32_t ps;
+        int idc;
+    } lv[] = {
+        { 36864, 30 }, { 122880, 60 }, { 245760, 63 }, { 552960, 90 },
+        { 983040, 93 }, { 2228224, 120 }, { 8912896, 150 },
+    };
+    uint64_t ps = (uint64_t)w * h;
+
+    for (int i = 0; i < ARRAY_SIZE(lv); i++) {
+        if (ps <= lv[i].ps) {
+            return lv[i].idc;
+        }
+    }
+    return 180;
+}
+
+/* profile_tier_level() of one sub-layer: Main profile, Main tier */
+static void vpu_hevc_ptl(IngenicAvpuBits *b, uint32_t w, uint32_t h)
+{
+    ingenic_avpu_put_bits(b, 0, 2);            /* general_profile_space */
+    ingenic_avpu_put_bits(b, 0, 1);            /* general_tier_flag */
+    ingenic_avpu_put_bits(b, 1, 5);            /* general_profile_idc */
+    ingenic_avpu_put_bits(b, 0x60000000, 32);  /* Main and Main 10 */
+    ingenic_avpu_put_bits(b, 1, 1);            /* progressive_source */
+    ingenic_avpu_put_bits(b, 0, 1);            /* interlaced_source */
+    ingenic_avpu_put_bits(b, 0, 1);            /* non_packed_constraint */
+    ingenic_avpu_put_bits(b, 1, 1);            /* frame_only_constraint */
+    ingenic_avpu_put_bits(b, 0, 32);           /* 43 reserved bits ... */
+    ingenic_avpu_put_bits(b, 0, 12);           /* ... and inbld_flag */
+    ingenic_avpu_put_bits(b, vpu_hevc_level(w, h), 8);
+}
+
+static void vpu_hevc_vps(GByteArray *out, uint32_t w, uint32_t h)
+{
+    g_autoptr(GByteArray) rbsp = g_byte_array_new();
+    IngenicAvpuBits b = { .out = rbsp };
+
+    ingenic_avpu_put_bits(&b, 0, 4);           /* vps_video_parameter_set_id */
+    ingenic_avpu_put_bits(&b, 1, 1);           /* base_layer_internal */
+    ingenic_avpu_put_bits(&b, 1, 1);           /* base_layer_available */
+    ingenic_avpu_put_bits(&b, 0, 6);           /* vps_max_layers_minus1 */
+    ingenic_avpu_put_bits(&b, 0, 3);           /* vps_max_sub_layers_minus1 */
+    ingenic_avpu_put_bits(&b, 1, 1);           /* temporal_id_nesting */
+    ingenic_avpu_put_bits(&b, 0xffff, 16);     /* vps_reserved_0xffff_16bits */
+    vpu_hevc_ptl(&b, w, h);
+    ingenic_avpu_put_bits(&b, 1, 1);           /* sub_layer_ordering_info */
+    ingenic_avpu_put_ue(&b, 1);                /* max_dec_pic_buffering - 1 */
+    ingenic_avpu_put_ue(&b, 0);                /* max_num_reorder_pics */
+    ingenic_avpu_put_ue(&b, 0);                /* max_latency_increase + 1 */
+    ingenic_avpu_put_bits(&b, 0, 6);           /* vps_max_layer_id */
+    ingenic_avpu_put_ue(&b, 0);                /* vps_num_layer_sets_minus1 */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* no timing info */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* vps_extension_flag */
+    vpu_trailing(&b);
+    vpu_hevc_nal(out, HEVC_NAL_VPS, rbsp->data, rbsp->len);
+}
+
+/*
+ * The SPS of what the AVPU's H.265 coder codes: CTBs of 32, coding blocks
+ * of 8 to 32, transform blocks of 4 to 32 one level deep, flat scaling, no
+ * AMP, SAO, PCM or temporal vector prediction, strong intra smoothing; one
+ * short-term reference picture set, the picture before
+ */
+static void vpu_hevc_sps(GByteArray *out, uint32_t w, uint32_t h)
+{
+    g_autoptr(GByteArray) rbsp = g_byte_array_new();
+    IngenicAvpuBits b = { .out = rbsp };
+    uint32_t cw = ROUND_UP(w, 8), ch = ROUND_UP(h, 8);
+    bool crop = cw != w || ch != h;
+
+    ingenic_avpu_put_bits(&b, 0, 4);           /* sps_video_parameter_set_id */
+    ingenic_avpu_put_bits(&b, 0, 3);           /* sps_max_sub_layers_minus1 */
+    ingenic_avpu_put_bits(&b, 1, 1);           /* temporal_id_nesting */
+    vpu_hevc_ptl(&b, cw, ch);
+    ingenic_avpu_put_ue(&b, 0);                /* sps_seq_parameter_set_id */
+    ingenic_avpu_put_ue(&b, 1);                /* chroma_format_idc 4:2:0 */
+    ingenic_avpu_put_ue(&b, cw);               /* pic_width_in_luma_samples */
+    ingenic_avpu_put_ue(&b, ch);               /* pic_height_in_luma_samples */
+    ingenic_avpu_put_bits(&b, crop, 1);        /* conformance_window_flag */
+    if (crop) {
+        ingenic_avpu_put_ue(&b, 0);            /* in chroma samples */
+        ingenic_avpu_put_ue(&b, (cw - w) / 2);
+        ingenic_avpu_put_ue(&b, 0);
+        ingenic_avpu_put_ue(&b, (ch - h) / 2);
+    }
+    ingenic_avpu_put_ue(&b, 0);                /* bit_depth_luma_minus8 */
+    ingenic_avpu_put_ue(&b, 0);                /* bit_depth_chroma_minus8 */
+    ingenic_avpu_put_ue(&b, LOG2_MAX_POC_LSB - 4);
+    ingenic_avpu_put_bits(&b, 1, 1);           /* sub_layer_ordering_info */
+    ingenic_avpu_put_ue(&b, 1);                /* max_dec_pic_buffering - 1 */
+    ingenic_avpu_put_ue(&b, 0);                /* max_num_reorder_pics */
+    ingenic_avpu_put_ue(&b, 0);                /* max_latency_increase + 1 */
+    ingenic_avpu_put_ue(&b, 0);                /* log2_min_luma_cb - 3: 8 */
+    ingenic_avpu_put_ue(&b, 2);                /* CTB 32 */
+    ingenic_avpu_put_ue(&b, 0);                /* log2_min_luma_tb - 2: 4 */
+    ingenic_avpu_put_ue(&b, 3);                /* largest TB 32 */
+    ingenic_avpu_put_ue(&b, 1);                /* max_transform_depth_inter */
+    ingenic_avpu_put_ue(&b, 1);                /* max_transform_depth_intra */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* scaling_list_enabled_flag */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* amp_enabled_flag */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* sample_adaptive_offset */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* pcm_enabled_flag */
+    ingenic_avpu_put_ue(&b, 1);                /* num_short_term_ref_pic_sets */
+    ingenic_avpu_put_ue(&b, 1);                /* num_negative_pics */
+    ingenic_avpu_put_ue(&b, 0);                /* num_positive_pics */
+    ingenic_avpu_put_ue(&b, 0);                /* delta_poc_s0_minus1: -1 */
+    ingenic_avpu_put_bits(&b, 1, 1);           /* used_by_curr_pic_s0_flag */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* long_term_ref_pics */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* sps_temporal_mvp_enabled */
+    ingenic_avpu_put_bits(&b, 1, 1);           /* strong_intra_smoothing */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* no VUI */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* sps_extension_present */
+    vpu_trailing(&b);
+    vpu_hevc_nal(out, HEVC_NAL_SPS, rbsp->data, rbsp->len);
+}
+
+/* The PPS: CABAC with no init flag, cu_qp_delta per CTB, the rest off */
+static void vpu_hevc_pps(GByteArray *out)
+{
+    g_autoptr(GByteArray) rbsp = g_byte_array_new();
+    IngenicAvpuBits b = { .out = rbsp };
+
+    ingenic_avpu_put_ue(&b, 0);                /* pps_pic_parameter_set_id */
+    ingenic_avpu_put_ue(&b, 0);                /* pps_seq_parameter_set_id */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* dependent_slice_segments */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* output_flag_present */
+    ingenic_avpu_put_bits(&b, 0, 3);           /* num_extra_slice_header_bits */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* sign_data_hiding */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* cabac_init_present */
+    ingenic_avpu_put_ue(&b, 0);                /* num_ref_idx_l0_default - 1 */
+    ingenic_avpu_put_ue(&b, 0);                /* num_ref_idx_l1_default - 1 */
+    ingenic_avpu_put_se(&b, 0);                /* init_qp_minus26 */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* constrained_intra_pred */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* transform_skip_enabled */
+    ingenic_avpu_put_bits(&b, 1, 1);           /* cu_qp_delta_enabled_flag */
+    ingenic_avpu_put_ue(&b, 0);                /* diff_cu_qp_delta_depth */
+    ingenic_avpu_put_se(&b, 0);                /* pps_cb_qp_offset */
+    ingenic_avpu_put_se(&b, 0);                /* pps_cr_qp_offset */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* slice_chroma_qp_offsets */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* weighted_pred_flag */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* weighted_bipred_flag */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* transquant_bypass */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* tiles_enabled_flag */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* entropy_coding_sync */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* loop_filter_across_slices */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* deblocking_filter_control */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* pps_scaling_list_data */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* lists_modification_present */
+    ingenic_avpu_put_ue(&b, 0);                /* log2_parallel_merge - 2 */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* slice_header_extension */
+    ingenic_avpu_put_bits(&b, 0, 1);           /* pps_extension_present */
+    vpu_trailing(&b);
+    vpu_hevc_nal(out, HEVC_NAL_PPS, rbsp->data, rbsp->len);
+}
+
+/* The slice segment header, to its byte alignment */
+static void vpu_hevc_slice_header(IngenicAvpuBits *b, const SStarVpuJob *j)
+{
+    ingenic_avpu_put_bits(b, 1, 1);            /* first_slice_segment_in_pic */
+    if (j->idr) {
+        ingenic_avpu_put_bits(b, 0, 1);        /* no_output_of_prior_pics */
+    }
+    ingenic_avpu_put_ue(b, 0);                 /* slice_pic_parameter_set_id */
+    ingenic_avpu_put_ue(b, j->idr ? 2 : 1);    /* slice_type: I or P */
+    if (!j->idr) {
+        ingenic_avpu_put_bits(b, j->frame_num, LOG2_MAX_POC_LSB);
+        ingenic_avpu_put_bits(b, 1, 1);        /* the SPS's ref pic set */
+        ingenic_avpu_put_bits(b, 0, 1);        /* num_ref_idx override */
+        ingenic_avpu_put_ue(b, 0);             /* five_minus_max_merge_cand */
+    }
+    ingenic_avpu_put_se(b, j->qp - 26);        /* slice_qp_delta */
+    vpu_trailing(b);                           /* byte_alignment() */
+}
+
+/* One H.265 picture: VPS, SPS and PPS before an IDR, then its slice */
+static bool vpu_code_hevc(SStarVpuJob *j, const uint8_t *y, const uint8_t *uv)
+{
+    g_autoptr(GByteArray) rbsp = g_byte_array_new();
+    IngenicAvpuBits b = { .out = rbsp };
+    IngenicAvpuPic pic = {
+        .width = j->cw,
+        .height = j->ch,
+        .qp = j->qp,
+        .hevc = true,
+        .intra = j->idr,
+        .raw = true,
+    };
+    IngenicAvpuStats st;
+
+    g_byte_array_set_size(j->out, 0);
+    if (j->idr) {
+        vpu_hevc_vps(j->out, j->w, j->h);
+        vpu_hevc_sps(j->out, j->w, j->h);
+        vpu_hevc_pps(j->out);
+    }
+    vpu_hevc_slice_header(&b, j);
+    if (!ingenic_avpu_hevc_encode(j->hevc, &pic, y, uv, j->cw, rbsp, &st)) {
+        g_byte_array_set_size(j->out, 0);
+        return false;
+    }
+    vpu_hevc_nal(j->out, j->idr ? HEVC_NAL_IDR_W_RADL : HEVC_NAL_TRAIL_R,
+                 rbsp->data, rbsp->len);
+    return true;
+}
+
+/* NV12 of @w x @h as @cw x @ch, its last column and row repeated */
+static void vpu_pad(const uint8_t *y, const uint8_t *uv, uint32_t w,
+                    uint32_t h, uint8_t *py, uint8_t *puv, uint32_t cw,
+                    uint32_t ch)
+{
+    for (uint32_t r = 0; r < ch; r++) {
+        const uint8_t *s = y + (size_t)MIN(r, h - 1) * w;
+        uint8_t *d = py + (size_t)r * cw;
+
+        memcpy(d, s, w);
+        memset(d + w, s[w - 1], cw - w);
+    }
+    for (uint32_t r = 0; r < ch / 2; r++) {
+        const uint8_t *s = uv + (size_t)MIN(r, h / 2 - 1) * w;
+        uint8_t *d = puv + (size_t)r * cw;
+
+        memcpy(d, s, w);
+        for (uint32_t x = w; x < cw; x += 2) {
+            d[x] = s[w - 2];
+            d[x + 1] = s[w - 1];
+        }
+    }
+}
+
 /*
  * The mode decisions' lambda by QP, after the H.264 reference model's
  * sqrt(0.85 * 2^((QP - 12) / 3)) for SATD costs
@@ -430,6 +694,32 @@ static void vpu_code(SStarVpuJob *j, const uint8_t *y, const uint8_t *uv)
             rbsp->data, rbsp->len);
 }
 
+/* vpu_work() for an HEVC instance's picture of @w x @h at @y and @uv */
+static int vpu_work_hevc(SStarVpuJob *j, const uint8_t *y, const uint8_t *uv)
+{
+    g_autofree uint8_t *py = NULL;
+    g_autofree uint8_t *puv = NULL;
+    bool ok;
+
+    if (j->cw != j->w || j->ch != j->h) {
+        py = g_malloc((size_t)j->cw * j->ch);
+        puv = g_malloc((size_t)j->cw * (j->ch / 2));
+        vpu_pad(y, uv, j->w, j->h, py, puv, j->cw, j->ch);
+        y = py;
+        uv = puv;
+    }
+    ok = vpu_code_hevc(j, y, uv);
+    /* as vpu_work()'s: an IDR at a coarser QP */
+    while (ok && j->out->len > j->cap && j->qp < 51) {
+        j->qp = MIN(j->qp + 8, 51);
+        j->idr = true;
+        j->frame_num = 0;
+        ok = vpu_code_hevc(j, y, uv);
+    }
+    j->lost = !ok || j->out->len > j->cap;
+    return 0;
+}
+
 static int vpu_work(void *opaque)
 {
     SStarVpuJob *j = opaque;
@@ -448,6 +738,9 @@ static int vpu_work(void *opaque)
                         j->h / 2, 2);
         y = sy;
         uv = suv;
+    }
+    if (j->hevc) {
+        return vpu_work_hevc(j, y, uv);
     }
     vpu_code(j, y, uv);
     /* too big for its buffer: an IDR at a coarser QP, which needs no ref */
@@ -477,15 +770,31 @@ static void vpu_job_free(SStarVpuJob *j)
     g_free(j);
 }
 
+static const void *vpu_inst_coder(const SStarVpuInst *in)
+{
+    return in->coder ? (const void *)in->coder : (const void *)in->hevc;
+}
+
+/* A job's coder, either kind */
+static void vpu_job_coder_free(SStarVpuJob *j)
+{
+    ingenic_avpu_h264_free(j->coder);
+    ingenic_avpu_hevc_free(j->hevc);
+}
+
 /* An instance's coder goes; the one in the core goes when it is done */
 static void vpu_coder_free(SStarVpuState *s, SStarVpuInst *in)
 {
-    if (in->coder && s->busy && in->coder == s->busy_coder) {
+    const void *c = vpu_inst_coder(in);
+
+    if (c && s->busy && c == s->busy_coder) {
         s->busy_orphan = true;
-    } else if (in->coder) {
+    } else {
         ingenic_avpu_h264_free(in->coder);
+        ingenic_avpu_hevc_free(in->hevc);
     }
     in->coder = NULL;
+    in->hevc = NULL;
 }
 
 /* The result block of a done picture, as the firmware writes it */
@@ -500,13 +809,17 @@ static void vpu_result(SStarVpuState *s, SStarVpuJob *j, uint32_t len)
     r[S(0x114)] = j->slot[S(PIC_BS_ADDR)];          /* read pointer */
     r[S(0x118)] = j->slot[S(PIC_BS_ADDR)] + len;    /* write pointer */
     r[S(0x124)] = j->idr ? 0 : 1;                   /* picture type */
-    r[S(0x128)] = j->frame_num * 2;                 /* POC */
+    r[S(0x128)] = j->hevc ? j->frame_num : j->frame_num * 2;   /* POC */
     /* the reconstruction's index; negative: no picture */
     r[S(0x12c)] = len ? 0 : -1;
     r[S(0x14c)] = len;
     r[S(0x154)] = j->slot[S(PIC_SRC_IDX)];
     r[S(0x158)] = in->pics;
-    r[S(0x15c)] = j->idr ? NAL_IDR : NAL_SLICE;
+    if (j->hevc) {
+        r[S(0x15c)] = j->idr ? HEVC_NAL_IDR_W_RADL : HEVC_NAL_TRAIL_R;
+    } else {
+        r[S(0x15c)] = j->idr ? NAL_IDR : NAL_SLICE;
+    }
     r[S(0x1dc)] = 1;
     for (int i = 0; i < ARRAY_SIZE(r); i++) {
         r[i] = cpu_to_le32(r[i]);
@@ -526,7 +839,7 @@ static void vpu_done(void *opaque, int ret)
 
     if (j->gen != s->gen) {
         /* dropped by a reset: its coder is no instance's now */
-        ingenic_avpu_h264_free(j->coder);
+        vpu_job_coder_free(j);
         vpu_job_free(j);
         return;
     }
@@ -534,7 +847,7 @@ static void vpu_done(void *opaque, int ret)
     s->busy_coder = NULL;
     if (s->busy_orphan) {
         s->busy_orphan = false;
-        ingenic_avpu_h264_free(j->coder);
+        vpu_job_coder_free(j);
         vpu_job_free(j);
         vpu_kick(s);
         return;
@@ -679,8 +992,8 @@ static void vpu_kick(SStarVpuState *s)
         trace_sstar_vpu_slot(j->slot[S(COMMAND)], j->inst);
         in = j->inst < SSTAR_VPU_INSTANCES ? &s->inst[j->inst] : NULL;
         if (j->slot[S(COMMAND)] != CMD_ENC_PIC || !in || !in->used ||
-            in->std != STD_AVC || in->width < 16 || in->height < 16 ||
-            !vpu_source(s, j)) {
+            (in->std != STD_AVC && in->std != STD_HEVC) ||
+            in->width < 16 || in->height < 16 || !vpu_source(s, j)) {
             vpu_job_free(j);
             continue;
         }
@@ -688,15 +1001,30 @@ static void vpu_kick(SStarVpuState *s)
         j->gen = s->gen;
         j->w = in->width;
         j->h = in->height;
-        size = (IngenicAvpuPic) { .width = j->w, .height = j->h };
-        if (in->coder && !ingenic_avpu_h264_matches(in->coder, &size)) {
-            vpu_coder_free(s, in);
+        if (in->std == STD_HEVC) {
+            j->cw = ROUND_UP(j->w, 8);
+            j->ch = ROUND_UP(j->h, 8);
+            if (in->hevc && (in->hevc_w != j->cw || in->hevc_h != j->ch)) {
+                vpu_coder_free(s, in);
+            }
+            if (!in->hevc) {
+                in->hevc = ingenic_avpu_hevc_new();
+                in->hevc_w = j->cw;
+                in->hevc_h = j->ch;
+                in->since_idr = 0;
+            }
+            j->hevc = in->hevc;
+        } else {
+            size = (IngenicAvpuPic) { .width = j->w, .height = j->h };
+            if (in->coder && !ingenic_avpu_h264_matches(in->coder, &size)) {
+                vpu_coder_free(s, in);
+            }
+            if (!in->coder) {
+                in->coder = ingenic_avpu_h264_new(&size);
+                in->since_idr = 0;
+            }
+            j->coder = in->coder;
         }
-        if (!in->coder) {
-            in->coder = ingenic_avpu_h264_new(&size);
-            in->since_idr = 0;
-        }
-        j->coder = in->coder;
         j->idr = !in->since_idr || (in->gop && in->since_idr >= in->gop);
         j->frame_num = j->idr ? 0 : in->since_idr % (1 << LOG2_MAX_FRAME_NUM);
         j->idr_id = in->idr_id & 0xffff;
@@ -704,7 +1032,7 @@ static void vpu_kick(SStarVpuState *s)
         j->cap = j->slot[S(PIC_BS_SIZE)];
         j->out = g_byte_array_new();
         s->busy = true;
-        s->busy_coder = j->coder;
+        s->busy_coder = vpu_inst_coder(in);
         thread_pool_submit_aio(vpu_work, j, vpu_done, j);
     }
 }
@@ -767,15 +1095,24 @@ static void vpu_query(SStarVpuState *s, uint32_t option)
     }
 }
 
-/* A header-only ENC_PIC through the registers: the SPS and the PPS */
+/*
+ * A header-only ENC_PIC through the registers: the SPS and the PPS, and
+ * for HEVC the VPS before them
+ */
 static void vpu_header(SStarVpuState *s, SStarVpuInst *in)
 {
     g_autoptr(GByteArray) out = g_byte_array_new();
     uint32_t bs = s->regs[R(PIC_BS_ADDR)];
     uint32_t len;
 
-    vpu_sps(out, in->width, in->height);
-    vpu_pps(out);
+    if (in->std == STD_HEVC) {
+        vpu_hevc_vps(out, in->width, in->height);
+        vpu_hevc_sps(out, in->width, in->height);
+        vpu_hevc_pps(out);
+    } else {
+        vpu_sps(out, in->width, in->height);
+        vpu_pps(out);
+    }
     len = MIN(out->len, s->regs[R(PIC_BS_SIZE)]);
     address_space_write(&s->miu_as, vpu_addr(s, bs), MEMTXATTRS_UNSPECIFIED,
                         out->data, len);
@@ -944,11 +1281,13 @@ static const MemoryRegionOps vpu_bridge_ops = {
 static void vpu_drop(SStarVpuState *s)
 {
     for (int i = 0; i < SSTAR_VPU_INSTANCES; i++) {
-        if (s->inst[i].coder && !(s->busy &&
-                                  s->inst[i].coder == s->busy_coder)) {
-            ingenic_avpu_h264_free(s->inst[i].coder);
+        SStarVpuInst *in = &s->inst[i];
+
+        if (!(s->busy && vpu_inst_coder(in) == s->busy_coder)) {
+            ingenic_avpu_h264_free(in->coder);
+            ingenic_avpu_hevc_free(in->hevc);
         }
-        memset(&s->inst[i], 0, sizeof(s->inst[i]));
+        memset(in, 0, sizeof(*in));
     }
     s->gen++;
     s->busy = s->busy_orphan = false;
@@ -1012,6 +1351,7 @@ static int vpu_post_load(void *opaque, int version_id)
 
     for (int i = 0; i < SSTAR_VPU_INSTANCES; i++) {
         s->inst[i].coder = NULL;
+        s->inst[i].hevc = NULL;
         s->inst[i].since_idr = 0;
     }
     s->busy = s->busy_orphan = false;
