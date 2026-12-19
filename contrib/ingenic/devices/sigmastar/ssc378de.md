@@ -12,7 +12,7 @@ Memory map of the `ssc378de` machine (SSC378DE: Infinity6C, 128 MiB of DRAM in t
 | 0x14000000 | 32 MiB | sstar-fsp.window | `sstar-fsp` | modelled |
 | 0x16000000 | 64 KiB | gicv3_dist | `arm-gicv3` | modelled |
 | 0x16040000 | 128 KiB | gicv3_redist_region[0] | `arm-gicv3` | modelled |
-| 0x19000000 | 3648 KiB | sigmastar.ipu | `unimplemented-device` | stub |
+| 0x19000000 | 3648 KiB | sstar-ipu | `sstar-ipu` | modelled |
 | 0x1f000000 | 4 MiB | sstar-riu | `sstar-riu` | register storage |
 | 0x1f002c00 | 0x200 | sstar-fsp.fsp | `sstar-fsp` | modelled |
 | 0x1f002e00 | 0x200 | sstar-fsp.qspi | `sstar-fsp` | modelled |
@@ -68,6 +68,6 @@ Memory map of the `ssc378de` machine (SSC378DE: Infinity6C, 128 MiB of DRAM in t
 | 0xa0000000 | 240 KiB | sigmastar.imi | `memory region (ram)` | helper region |
 | 0xa003c000 | 1572624 KiB | sigmastar.high | `unimplemented-device` | stub |
 
-59 blocks: 4 helper region, 50 modelled, 1 register storage, 4 stub.
+59 blocks: 4 helper region, 51 modelled, 1 register storage, 3 stub.
 
 A block is listed with the span its region maps. The stub and the RIU window have the lowest priorities, so any block inside their span answers in their place. No silicon census has been taken of this machine.
