@@ -21,7 +21,8 @@
  * each enabled output port's luma and chroma blocks (bank 0x1253 + port,
  * each block's enable in its reg 0x00) with the block's pitch, the ring
  * port and a frame port alike (a ring shallower than the frame gets the
- * frame's lines round it), and the ISP its AE statistics (bank
+ * frame's lines round it; a port is the ring by bit 15 of block 0's reg
+ * 0x00 or of its reg 0x19), and the ISP its AE statistics (bank
  * 0x131B) of the same picture: 32 x 32 records of R, G, B and their luma.
  * With the MIU MMU off, MIU addresses are the DRAM's offsets.
  */
@@ -359,18 +360,9 @@ static void test_frame_port(void)
 #define RING_C              (RING_Y + 8 * OUT_PITCH)
 #define RING_SIDE           (RING_C + 4 * OUT_PITCH)
 
-static void test_ring(void)
+/* Port 1, a frame port of the ring's frame size, for the lines to compare */
+static void ring_frame_port(QTestState *qts)
 {
-    QTestState *qts = video_start();
-    uint8_t row[OUT_PITCH], want[OUT_PITCH];
-
-    port_block(qts, 0, RING_Y, OUT_H);
-    port_block(qts, 1, RING_C, OUT_H / 2);
-    qtest_writew(qts, PORT(0, 0x46), RING_SIDE >> 4 & 0xffff);
-    qtest_writew(qts, PORT(0, 0x47), RING_SIDE >> 20);
-    qtest_writew(qts, PORT(0, 0x00), 0x8000 | PORT_EN);
-    qtest_writew(qts, PORT(0, 0x20), 0x8000 | PORT_EN);
-    /* port 1, a frame port of the same size, for the lines to compare */
     for (int k = 0; k < 2; k++) {
         uint32_t addr = k ? OUT_C : OUT_Y;
         int r = k * 0x20;
@@ -382,6 +374,13 @@ static void test_ring(void)
         qtest_writew(qts, PORT(1, r + 0x07), addr >> 20);
         qtest_writew(qts, PORT(1, r + 0x00), PORT_EN);
     }
+}
+
+/* After a frame: the ring holds the frame's last lines, and no more */
+static void ring_check(QTestState *qts)
+{
+    uint8_t row[OUT_PITCH], want[OUT_PITCH];
+
     qtest_memset(qts, DRAM + RING_Y, 0xaa, 32 * OUT_PITCH);
     qtest_clock_step(qts, 101 * MS + FRAME);
 
@@ -404,6 +403,51 @@ static void test_ring(void)
             g_assert_cmpuint(row[x], ==, 0xaa);
         }
     }
+}
+
+static void test_ring(void)
+{
+    QTestState *qts = video_start();
+
+    port_block(qts, 0, RING_Y, OUT_H);
+    port_block(qts, 1, RING_C, OUT_H / 2);
+    qtest_writew(qts, PORT(0, 0x46), RING_SIDE >> 4 & 0xffff);
+    qtest_writew(qts, PORT(0, 0x47), RING_SIDE >> 20);
+    qtest_writew(qts, PORT(0, 0x00), 0x8000 | PORT_EN);
+    qtest_writew(qts, PORT(0, 0x20), 0x8000 | PORT_EN);
+    ring_frame_port(qts);
+    ring_check(qts);
+    qtest_quit(qts);
+}
+
+/*
+ * The same ring marked as the other HAL marks it: reg 0x00 bit 15 clear,
+ * each block's reg 0x19 bit 15 set with its ring length (0x18, 0x19 bits
+ * 7:0) and its last 16-byte slot (0x1C, 0x1D), all >> 4, and no block 2
+ * address: the chroma ends at its own length
+ */
+static void ring_block(QTestState *qts, int k, uint32_t addr, uint32_t len)
+{
+    int r = k * 0x20;
+    uint32_t last = addr + len - 16;
+
+    qtest_writew(qts, PORT(0, r + 0x18), len >> 4 & 0xffff);
+    qtest_writew(qts, PORT(0, r + 0x19), 0x8000 | (len >> 20 & 0xff));
+    qtest_writew(qts, PORT(0, r + 0x1c), last >> 4 & 0xffff);
+    qtest_writew(qts, PORT(0, r + 0x1d), last >> 20);
+    qtest_writew(qts, PORT(0, r + 0x00), PORT_EN);
+}
+
+static void test_ring_flag(void)
+{
+    QTestState *qts = video_start();
+
+    port_block(qts, 0, RING_Y, OUT_H);
+    port_block(qts, 1, RING_C, OUT_H / 2);
+    ring_block(qts, 0, RING_Y, RING_C - RING_Y);
+    ring_block(qts, 1, RING_C, RING_SIDE - RING_C);
+    ring_frame_port(qts);
+    ring_check(qts);
     qtest_quit(qts);
 }
 
@@ -452,6 +496,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/video/output", test_output);
     qtest_add_func("/sigmastar-i6c/video/frame_port", test_frame_port);
     qtest_add_func("/sigmastar-i6c/video/ring", test_ring);
+    qtest_add_func("/sigmastar-i6c/video/ring_flag", test_ring_flag);
     qtest_add_func("/sigmastar-i6c/video/statistics", test_statistics);
 
     return g_test_run();
