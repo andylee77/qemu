@@ -10,10 +10,10 @@
  * As the ssc377d machine has them, with no firmware: the chip ID and boot
  * strap, the RIU's access widths, the L3 bridge's flush status, the CPU
  * PLL's done bit and boot word, the USB PHY's calibration, the chip reset
- * key; the main intc's masks, polarities and FIQ
- * latches as they reach the GIC; the PM timers' counts, wrap and
- * interrupt; the watchdog's count and its reset; UART0's transmitter and
- * its URDMA engine's.
+ * key; the GPIO pads' input levels; the PM ISP port's ready bits; the
+ * main intc's masks, polarities and FIQ latches as they reach the GIC;
+ * the PM timers' counts, wrap and interrupt; the watchdog's count, its
+ * reset and its stop; UART0's transmitter and its URDMA engine's.
  */
 
 #include "qemu/osdep.h"
@@ -36,6 +36,8 @@
 #define MIU_DDR_SIZE        REG(0x1659, 0x0d)
 #define UTMI_CAL            REG(0x1421, 0x1e)
 #define PM_SLEEP_RESET      REG(0x000e, 0x2e)
+#define PADGPIO(r)          REG(0x103e, (r))
+#define PM_ISP(r)           REG(0x0008, (r))
 
 #define INTC(r)             REG(0x1009, (r))
 #define FIQ_MASK            0x44
@@ -203,6 +205,64 @@ static void test_chip_reset(void)
     qtest_writeb(qts, PM_SLEEP_RESET, 0x79);
     qtest_qmp_eventwait(qts, "RESET");
     g_assert_cmphex(qtest_readw(qts, MAILBOX_0), ==, 0);
+    qtest_quit(qts);
+}
+
+static const char *const part_names[] = {
+    "ssc377", "ssc377d", "ssc377de", "ssc377qe", "ssc378de", "ssc378qe",
+};
+
+/*
+ * Pad n's input is bit 0 of PADGPIO register n for pads 0 to 23 and of
+ * register n + 1 for the PM pads 24 to 41; an undriven pad reads high.
+ */
+static void test_pads(void)
+{
+    for (int i = 0; i < ARRAY_SIZE(part_names); i++) {
+        QTestState *qts = qtest_initf("-machine %s", part_names[i]);
+
+        for (unsigned r = 0; r <= 0x2a; r++) {
+            g_assert_cmphex(qtest_readw(qts, PADGPIO(r)) & 1, ==,
+                            r != 0x18);
+        }
+        g_assert_cmphex(qtest_readw(qts, PADGPIO(0x2b)), ==, 0);
+        /* PAD_PM_GPIO4, pad 30: the input bit ignores writes */
+        qtest_writew(qts, PADGPIO(0x1f), 0x0004);
+        g_assert_cmphex(qtest_readw(qts, PADGPIO(0x1f)), ==, 0x0005);
+        qtest_set_irq_in(qts, "/machine/riu", "pad-in", 30, 0);
+        g_assert_cmphex(qtest_readw(qts, PADGPIO(0x1f)), ==, 0x0004);
+        g_assert_cmphex(qtest_readw(qts, PADGPIO(0x1e)) & 1, ==, 1);
+        g_assert_cmphex(qtest_readw(qts, PADGPIO(0x20)) & 1, ==, 1);
+        qtest_set_irq_in(qts, "/machine/riu", "pad-in", 30, 1);
+        g_assert_cmphex(qtest_readw(qts, PADGPIO(0x1f)), ==, 0x0005);
+        /* PAD_PM_LED1, pad 41 */
+        qtest_set_irq_in(qts, "/machine/riu", "pad-in", 41, 0);
+        g_assert_cmphex(qtest_readw(qts, PADGPIO(0x2a)) & 1, ==, 0);
+        qtest_quit(qts);
+    }
+}
+
+/*
+ * The PM ISP port answers the vendor restart's status read at once: data
+ * ready, flash not busy. The restart then reaches the reset key.
+ */
+static void test_pm_isp(void)
+{
+    QTestState *qts = start(NULL);
+
+    qtest_writew(qts, MAILBOX_0, 0x1234);
+    qtest_writew(qts, PM_ISP(0x00), 0xaaaa);
+    qtest_writew(qts, PM_ISP(0x01), 0x0005);
+    qtest_writew(qts, PM_ISP(0x0c), 0x0001);
+    g_assert_cmphex(qtest_readw(qts, PM_ISP(0x15)) & 1, ==, 1);
+    g_assert_cmphex(qtest_readw(qts, PM_ISP(0x05)) & 1, ==, 0);
+    qtest_writew(qts, PM_ISP(0x05), 0x0003);
+    g_assert_cmphex(qtest_readw(qts, PM_ISP(0x05)), ==, 0x0002);
+    g_assert_cmphex(qtest_readw(qts, PM_ISP(0x00)), ==, 0xaaaa);
+    qtest_writeb(qts, PM_SLEEP_RESET, 0x79);
+    qtest_qmp_eventwait(qts, "RESET");
+    g_assert_cmphex(qtest_readw(qts, MAILBOX_0), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, PM_ISP(0x15)) & 1, ==, 1);
     qtest_quit(qts);
 }
 
@@ -414,6 +474,77 @@ static void test_wdt(void)
     qtest_quit(qts);
 }
 
+/* 60 s, as the OEM app sets it: MAX_H, then MAX_L, as the vendor start */
+static void wdt_start_60s(QTestState *qts)
+{
+    qtest_writew(qts, WDT(0), 1);
+    qtest_writew(qts, WDT(5), 720000000 >> 16);
+    qtest_writew(qts, WDT(4), 720000000 & 0xffff);
+}
+
+/*
+ * The vendor stop, CLR 0 then MAX_H 0 then MAX_L 0, half a second after a
+ * kick: the half-written MAX (0x5400) is below the count, and no reset
+ * follows, then or later.
+ */
+static void test_wdt_stop(void)
+{
+    QTestState *qts = start("-action watchdog=none");
+
+    wdt_start_60s(qts);
+    qtest_clock_step(qts, 5000 * MS);
+    qtest_writew(qts, WDT(0), 1);
+    qtest_clock_step(qts, 500 * MS);
+    g_assert_cmpuint(wdt_count(qts), ==, 6000000);
+    qtest_writew(qts, WDT(0), 0);
+    qtest_writew(qts, WDT(5), 0);
+    g_assert_cmphex(qtest_readw(qts, WDT(4)), ==, 0x5400);
+    qtest_clock_step(qts, 1 * MS);
+    g_assert_cmphex(qtest_readw(qts, WDT(2)), ==, 0x0900);
+    qtest_writew(qts, WDT(4), 0);
+    g_assert_cmpuint(wdt_count(qts), ==, 0);
+    qtest_clock_step(qts, 400000 * MS);
+    g_assert_cmphex(qtest_readw(qts, WDT(2)), ==, 0x0900);
+    qtest_quit(qts);
+}
+
+/*
+ * A timeout left below the count matches once the 32-bit count wraps:
+ * 2^32 + 0x5400 counts from the kick, 357.91 s
+ */
+static void test_wdt_below(void)
+{
+    QTestState *qts = start("-action watchdog=none");
+
+    wdt_start_60s(qts);
+    qtest_clock_step(qts, 1000 * MS);
+    qtest_writew(qts, WDT(5), 0);
+    qtest_clock_step(qts, 356000 * MS);
+    g_assert_cmphex(qtest_readw(qts, WDT(2)), ==, 0x0900);
+    qtest_clock_step(qts, 2000 * MS);
+    g_assert_cmphex(qtest_readw(qts, WDT(2)), ==, 0x0901);
+    qtest_quit(qts);
+}
+
+/* An expiry with the default action resets the machine; bit 0 survives */
+static void test_wdt_expiry_reset(void)
+{
+    QTestState *qts = start(NULL);
+
+    qtest_writew(qts, MAILBOX_0, 0x1234);
+    wdt_start_60s(qts);
+    qtest_clock_step(qts, 59999 * MS);
+    g_assert_cmphex(qtest_readw(qts, MAILBOX_0), ==, 0x1234);
+    qtest_clock_step(qts, 2 * MS);
+    qtest_qmp_eventwait(qts, "RESET");
+    g_assert_cmphex(qtest_readw(qts, MAILBOX_0), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, WDT(2)), ==, 0x0901);
+    /* The reset stops the watchdog */
+    g_assert_cmphex(qtest_readw(qts, WDT(4)), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, WDT(5)), ==, 0);
+    qtest_quit(qts);
+}
+
 /* UART0: a 16550 with its registers 8 bytes apart */
 static void test_uart_tx(void)
 {
@@ -495,6 +626,8 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/cpu-pll", test_cpu_pll);
     qtest_add_func("sigmastar-i6c/utmi-cal", test_utmi_cal);
     qtest_add_func("sigmastar-i6c/chip-reset", test_chip_reset);
+    qtest_add_func("sigmastar-i6c/pads", test_pads);
+    qtest_add_func("sigmastar-i6c/pm-isp", test_pm_isp);
     qtest_add_func("sigmastar-i6c/intc/reset", test_intc_reset);
     qtest_add_func("sigmastar-i6c/intc/irq", test_intc_irq);
     qtest_add_func("sigmastar-i6c/intc/fiq", test_intc_fiq);
@@ -503,6 +636,9 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/timer/oneshot", test_timer_oneshot);
     qtest_add_func("sigmastar-i6c/timer/irq", test_timer_irq);
     qtest_add_func("sigmastar-i6c/wdt", test_wdt);
+    qtest_add_func("sigmastar-i6c/wdt/stop", test_wdt_stop);
+    qtest_add_func("sigmastar-i6c/wdt/below", test_wdt_below);
+    qtest_add_func("sigmastar-i6c/wdt/expiry-reset", test_wdt_expiry_reset);
     qtest_add_func("sigmastar-i6c/uart/tx", test_uart_tx);
     qtest_add_func("sigmastar-i6c/uart/urdma-tx", test_urdma_tx);
 
