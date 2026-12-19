@@ -958,15 +958,18 @@ static void i6c_init(MachineState *machine)
      */
     create_unimplemented_device("sigmastar.low", 0, I6C_NOR_BASE);
     /*
-     * The IPU (DLA) engine aperture, in the gap below the RIU window. The
-     * OEM mi_ipu HAL ioremaps it and does a read-modify-write of the core
-     * control register during power-on; with nothing mapped the write
+     * The IPU (DLA) engine aperture, in the gap below the RIU window. Core
+     * 0's CoreCtrl is at 0x19360000 (power staging +0x08, the profiling
+     * timer +0xA0, the SR-write enable +0x9C); its job registers (the
+     * start at +0x24) and its done status (+0x6C, mask +0x70, clear
+     * +0x74) are at 0x19000000. The OEM mi_ipu HAL's power-on does a
+     * read-modify-write of CoreCtrl +0x08; with nothing mapped that
      * raised an external abort and MI_IPU_CreateDevice failed. Reads give
      * 0 and writes are ignored, so the create and power-on complete. The
-     * engine-done status bit then always reads 0, so the IPU raises no
-     * interrupt and an inference times out and returns gracefully: the
-     * app keeps running with the IPU idle. The engine itself is not
-     * modelled. Not confirmed on silicon.
+     * done bit then always reads 0, so the IPU raises no interrupt and an
+     * inference times out and returns gracefully: the app keeps running
+     * with the IPU idle. The engine itself is not modelled. Not confirmed
+     * on silicon.
      */
     create_unimplemented_device("sigmastar.ipu", I6C_IPU_BASE, I6C_IPU_SIZE);
     /*
