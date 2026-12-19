@@ -245,6 +245,7 @@ config SSTAR_SCL
 config SSTAR_VPU
     bool
     select INGENIC_AVPU_H264
+    select INGENIC_AVPU_HEVC
     select SSTAR_SCL
 
 config SSTAR_JPE
@@ -365,11 +366,18 @@ config INGENIC_AVPU
     bool
     select INGENIC_HOLD
     select INGENIC_AVPU_H264
+    select INGENIC_AVPU_HEVC
     select INGENIC_AVPU_JPEG
 
 # The H.264 coder (slice data and NAL escaping), for any encoder model
 config INGENIC_AVPU_H264
     bool
+
+# The H.265 coder (slice data), for any encoder model; it escapes its NAL
+# units with the H.264 coder's ingenic_avpu_escape()
+config INGENIC_AVPU_HEVC
+    bool
+    select INGENIC_AVPU_H264
 
 # The baseline JPEG coder (DCT, quantizer, Huffman scan), for any encoder
 config INGENIC_AVPU_JPEG
