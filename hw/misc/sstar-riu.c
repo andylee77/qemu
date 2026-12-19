@@ -39,9 +39,10 @@
  *   FCIE0 (0x1413) 0x3F       the first SD host's soft reset: bits 3:1
  *                             (MIU, MIE, MCU in reset) read 1 while bit 0
  *                             (active low) is 0, and 0 once it is 1
- *   PADGPIO (0x103E) 0x00-0x17  pads 0 to 23: bit 0 reads the level on
- *                             the device's "pad-in" input n, high when
- *                             nothing drives it
+ *   PADGPIO (0x103E) 0x00-0x17, 0x19-0x2A  pads 0 to 23, then the PM
+ *                             pads 24 to 41 (PM_UART_RX to PM_LED1): bit 0
+ *                             reads the level on the device's "pad-in"
+ *                             input n, high when nothing drives it
  *   MIU_DIG (0x1012) 0x70     DRAM self-test (BIST): a write of bit 0
  *                             (start) ends it at once, bit 15 (done) set
  *                             and bits 14:13 (fail) clear
@@ -89,6 +90,30 @@
 #define MIU_BIST_FAIL           0x6000
 #define MIU_BIST_DONE           0x8000
 
+/* PADGPIO: pads 0 to 23 at registers 0 to 23, pads 24 to 41 one further */
+#define PAD_LOW_NUM             24
+#define PAD_PM_FIRST_REG        0x19
+
+/* The pad whose input bit register @idx holds, or -1 */
+static int riu_pad_of(uint32_t idx)
+{
+    uint32_t r;
+
+    if (idx < IDX(BANK_PADGPIO, 0) ||
+        idx >= IDX(BANK_PADGPIO, SSTAR_RIU_BANK_REGS)) {
+        return -1;
+    }
+    r = idx - IDX(BANK_PADGPIO, 0);
+    if (r < PAD_LOW_NUM) {
+        return r;
+    }
+    if (r >= PAD_PM_FIRST_REG &&
+        r < PAD_PM_FIRST_REG + SSTAR_RIU_NUM_PAD_IN - PAD_LOW_NUM) {
+        return r - PAD_PM_FIRST_REG + PAD_LOW_NUM;
+    }
+    return -1;
+}
+
 static const struct {
     uint32_t idx;
     uint16_t value;
@@ -113,6 +138,8 @@ static const struct {
 
 static uint16_t riu_reg_read(SStarRiuState *s, uint32_t idx)
 {
+    int pad;
+
     switch (idx) {
     case L3_FLUSH_STATUS:
         return L3_FLUSH_STATUS_VAL;
@@ -123,11 +150,9 @@ static uint16_t riu_reg_read(SStarRiuState *s, uint32_t idx)
         return (s->regs[idx] & ~FCIE_RST_STS) |
                (s->regs[idx] & FCIE_SOFT_RST ? 0 : FCIE_RST_STS);
     default:
-        if (idx >= IDX(BANK_PADGPIO, 0) &&
-            idx < IDX(BANK_PADGPIO, SSTAR_RIU_NUM_PAD_IN)) {
-            unsigned pad = idx - IDX(BANK_PADGPIO, 0);
-
-            return deposit32(s->regs[idx], 0, 1, extract32(s->pad_in, pad, 1));
+        pad = riu_pad_of(idx);
+        if (pad >= 0) {
+            return deposit32(s->regs[idx], 0, 1, extract64(s->pad_in, pad, 1));
         }
         return s->regs[idx];
     }
@@ -194,7 +219,7 @@ static void sstar_riu_set_pad(void *opaque, int n, int level)
 {
     SStarRiuState *s = SSTAR_RIU(opaque);
 
-    s->pad_in = deposit32(s->pad_in, n, 1, level);
+    s->pad_in = deposit64(s->pad_in, n, 1, level);
 }
 
 static void sstar_riu_init(Object *obj)
@@ -226,11 +251,11 @@ static void sstar_riu_realize(DeviceState *dev, Error **errp)
 
 static const VMStateDescription vmstate_sstar_riu = {
     .name = TYPE_SSTAR_RIU,
-    .version_id = 2,
-    .minimum_version_id = 1,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(regs, SStarRiuState, SSTAR_RIU_NUM_REGS),
-        VMSTATE_UINT32_V(pad_in, SStarRiuState, 2),
+        VMSTATE_UINT64(pad_in, SStarRiuState),
         VMSTATE_END_OF_LIST()
     }
 };
