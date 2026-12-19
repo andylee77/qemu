@@ -13,7 +13,12 @@
  * aperture and the core 0 registers the HAL uses: CoreCtrl at 0x19360000
  * (power, timer, SR-write enable) and the job and done registers at
  * 0x19000000 (the done status at +0x6C). A write is accepted and a read
- * gives zero, so the done bit the HAL reads is never set.
+ * gives zero, so the done bit the HAL reads is never set without a job.
+ *
+ * A job: a write of bit 0 to +0x24 starts it; after the delay (2 ms of
+ * virtual time by default) +0x6C bit 0 is set and SPI 85 (main intc IRQ
+ * 53) is raised, unless +0x70 bit 0 masks it; a write of bit 0 to +0x74
+ * clears both. One done comes per start.
  */
 
 #include "qemu/osdep.h"
@@ -21,6 +26,19 @@
 
 #define IPU_BASE        0x19000000
 #define IPU_SIZE        0x00390000
+#define IPU_START       (IPU_BASE + 0x24)
+#define IPU_DONE        (IPU_BASE + 0x6c)
+#define IPU_MASK        (IPU_BASE + 0x70)
+#define IPU_CLEAR       (IPU_BASE + 0x74)
+#define IPU_SWDISP      (IPU_BASE + 0x4078)
+
+#define RIU             0x1F000000
+#define REG(bank, r)    (RIU + (bank) * 0x200 + (r) * 4)
+#define INTC_IRQ_MASK(k) REG(0x1009, 0x54 + (k) / 16)
+#define SPI_IRQ(k)      (32 + (k))
+#define IPU_LINE        53
+
+#define DELAY_NS        2000000
 
 static void test_ipu_aperture(void)
 {
@@ -39,9 +57,105 @@ static void test_ipu_aperture(void)
     qtest_quit(qts);
 }
 
+static QTestState *ipu_start(void)
+{
+    QTestState *qts = qtest_init("-machine ssc378de");
+
+    qtest_irq_intercept_in(qts, "/machine/gic");
+    qtest_writew(qts, INTC_IRQ_MASK(IPU_LINE),
+                 0xffff & ~(1 << (IPU_LINE % 16)));
+    return qts;
+}
+
+static bool ipu_irq(QTestState *qts)
+{
+    return qtest_get_irq(qts, SPI_IRQ(IPU_LINE));
+}
+
+/* A job ends after the delay, and the clear takes the done back */
+static void test_ipu_job(void)
+{
+    QTestState *qts = ipu_start();
+
+    /* a write without bit 0 starts nothing */
+    qtest_writel(qts, IPU_START, 0x2);
+    qtest_clock_step(qts, DELAY_NS * 2);
+    g_assert_cmphex(qtest_readl(qts, IPU_DONE), ==, 0);
+    g_assert_false(ipu_irq(qts));
+
+    /* the driver's read-modify-write of +0x24 */
+    qtest_writel(qts, IPU_START, qtest_readl(qts, IPU_START) | 1);
+    qtest_clock_step(qts, DELAY_NS - 1);
+    g_assert_cmphex(qtest_readl(qts, IPU_DONE), ==, 0);
+    g_assert_false(ipu_irq(qts));
+    qtest_clock_step(qts, 1);
+    g_assert_cmphex(qtest_readl(qts, IPU_DONE), ==, 1);
+    g_assert_true(ipu_irq(qts));
+    /* the swdisp status and the start read 0 all the while */
+    g_assert_cmphex(qtest_readl(qts, IPU_SWDISP), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, IPU_START), ==, 0);
+
+    /* the handler's read-modify-write of +0x74 */
+    qtest_writel(qts, IPU_CLEAR, qtest_readl(qts, IPU_CLEAR) | 1);
+    g_assert_cmphex(qtest_readl(qts, IPU_DONE), ==, 0);
+    g_assert_false(ipu_irq(qts));
+    g_assert_cmphex(qtest_readl(qts, IPU_CLEAR), ==, 0);
+
+    /* one done per start: a second clear does nothing, no done follows */
+    qtest_writel(qts, IPU_CLEAR, 1);
+    g_assert_cmphex(qtest_readl(qts, IPU_DONE), ==, 0);
+    g_assert_false(ipu_irq(qts));
+    qtest_clock_step(qts, DELAY_NS * 4);
+    g_assert_cmphex(qtest_readl(qts, IPU_DONE), ==, 0);
+    g_assert_false(ipu_irq(qts));
+    qtest_quit(qts);
+}
+
+/* With +0x70 bit 0 set the done is seen but raises no interrupt */
+static void test_ipu_mask(void)
+{
+    QTestState *qts = ipu_start();
+
+    qtest_writel(qts, IPU_MASK, 1);
+    g_assert_cmphex(qtest_readl(qts, IPU_MASK), ==, 1);
+    qtest_writel(qts, IPU_START, 1);
+    qtest_clock_step(qts, DELAY_NS);
+    g_assert_cmphex(qtest_readl(qts, IPU_DONE), ==, 1);
+    g_assert_false(ipu_irq(qts));
+    /* Hal_Ipu_UnmaskIpuDoneIrq: the pending done raises the line */
+    qtest_writel(qts, IPU_MASK, qtest_readl(qts, IPU_MASK) & ~1);
+    g_assert_true(ipu_irq(qts));
+    qtest_writel(qts, IPU_CLEAR, 1);
+    g_assert_false(ipu_irq(qts));
+    qtest_quit(qts);
+}
+
+/* Two starts give two dones, the second after the first is cleared */
+static void test_ipu_two_jobs(void)
+{
+    QTestState *qts = ipu_start();
+
+    qtest_writel(qts, IPU_START, 1);
+    qtest_writel(qts, IPU_START, 1);
+    qtest_clock_step(qts, DELAY_NS);
+    g_assert_true(ipu_irq(qts));
+    qtest_writel(qts, IPU_CLEAR, 1);
+    g_assert_false(ipu_irq(qts));
+    qtest_clock_step(qts, DELAY_NS);
+    g_assert_true(ipu_irq(qts));
+    qtest_writel(qts, IPU_CLEAR, 1);
+    g_assert_false(ipu_irq(qts));
+    qtest_clock_step(qts, DELAY_NS * 4);
+    g_assert_false(ipu_irq(qts));
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/sigmastar-i6c/ipu/aperture", test_ipu_aperture);
+    qtest_add_func("/sigmastar-i6c/ipu/job", test_ipu_job);
+    qtest_add_func("/sigmastar-i6c/ipu/mask", test_ipu_mask);
+    qtest_add_func("/sigmastar-i6c/ipu/two_jobs", test_ipu_two_jobs);
     return g_test_run();
 }
