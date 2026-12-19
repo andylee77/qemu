@@ -20,9 +20,10 @@
  * While the MMU is on, an address whose region is VPA_PASS goes to the
  * region VPA_REPLACE, the page the entry holds, and the same offset. An
  * entry of 0xFFF is not mapped: the access reads 0 and its write is
- * lost, and the invalid access flag is set. Every other address passes
- * unchanged, to the DRAM, which repeats up to the dram-window property;
- * above that nothing answers (reads 0).
+ * lost, and the invalid access flag is set. The first such access while
+ * the flag is clear latches its entry and whether it was a write. Every
+ * other address passes unchanged, to the DRAM, which repeats up to the
+ * dram-window property; above that nothing answers (reads 0).
  *
  * Registers, 16 bits in the RIU's 4-byte slots, bank 0x1659:
  *
@@ -37,10 +38,14 @@
  *         the invalid access flag, 3 mask it
  *   0x09  IRQ_FLAG: bit 0 collision, bit 8 invalid access
  *   0x0A  ACCESS: 3 runs the entry read or write RW_ENTRY names
- *   0x0B  the client of the last invalid access (not known here: 0)
+ *   0x0B  the latched invalid access: bit 8 a write, bits 7:0 its client
+ *         (not known here: 0)
+ *   0x14  the latched invalid access's entry, bits 12:0 (a region of its
+ *         own, the device's third)
  *
- * The rest of the bank (MIU protect, the DRAM size) stays plain storage.
- * The MMU's interrupt (main intc IRQ 14) follows the unmasked flags.
+ * The rest of the bank (MIU protect, the DRAM size, the collision entry
+ * at 0x10: collisions are not modelled) stays plain storage. The MMU's
+ * interrupt (main intc IRQ 14) follows the unmasked flags.
  */
 
 #include "qemu/osdep.h"
@@ -79,6 +84,7 @@
 #define FLAG_COLL       BIT(0)
 #define FLAG_INV        BIT(8)
 #define ACCESS_RUN      3
+#define INVALID_WRITE   BIT(8)
 
 #define MIU_SIZE        (1ULL << 32)
 
@@ -141,6 +147,14 @@ static IOMMUTLBEntry mmu_translate(IOMMUMemoryRegion *iommu, hwaddr addr,
 
         if (page == ENTRY_INVALID) {
             trace_sstar_miu_mmu_invalid(addr);
+            /*
+             * One access latched per flag; not confirmed on silicon. The
+             * CPU's translations do not say read or write: taken as reads
+             */
+            if (!(s->regs[R_IRQ_FLAG] & FLAG_INV)) {
+                s->inv_entry = (addr >> shift) & ENTRY_MASK;
+                s->regs[R_INVALID_ID] = flag & IOMMU_WO ? INVALID_WRITE : 0;
+            }
             s->regs[R_IRQ_FLAG] |= FLAG_INV;
             /* The CPU may translate without the BQL */
             qemu_bh_schedule(s->irq_bh);
@@ -222,6 +236,9 @@ static void mmu_write(void *opaque, hwaddr addr, uint64_t value,
         if (v & CTRL_RESET) {
             mmu_reset_table(s);
             s->regs[R_IRQ_FLAG] = 0;
+            /* not confirmed on silicon: a reset clears the latch */
+            s->regs[R_INVALID_ID] = 0;
+            s->inv_entry = 0;
             s->init_done = true;
         }
         trace_sstar_miu_mmu_ctrl(s->regs[reg]);
@@ -272,9 +289,31 @@ static void mmu_reset_hold(Object *obj, ResetType type)
 
     /* Reset values are not known: off, 32 KiB pages, nothing mapped */
     memset(s->regs, 0, sizeof(s->regs));
+    s->inv_entry = 0;
     s->init_done = false;
     mmu_reset_table(s);
 }
+
+/* Register 0x14: read only */
+static uint64_t mmu_inv_read(void *opaque, hwaddr addr, unsigned size)
+{
+    SStarMiuMmuState *s = SSTAR_MIU_MMU(opaque);
+
+    return sstar_riu_slot_read(s->inv_entry, addr, size);
+}
+
+static void mmu_inv_write(void *opaque, hwaddr addr, uint64_t value,
+                          unsigned size)
+{
+}
+
+static const MemoryRegionOps mmu_inv_ops = {
+    .read = mmu_inv_read,
+    .write = mmu_inv_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
 
 static void mmu_reset_exit(Object *obj, ResetType type)
 {
@@ -292,6 +331,8 @@ static void mmu_init(Object *obj)
     memory_region_init_io(&s->iomem, obj, &mmu_ops, s, TYPE_SSTAR_MIU_MMU,
                           SSTAR_MIU_MMU_IOSIZE);
     sysbus_init_mmio(sbd, &s->iomem);
+    memory_region_init_io(&s->inv_iomem, obj, &mmu_inv_ops, s,
+                          TYPE_SSTAR_MIU_MMU "-inv", 4);
     sysbus_init_irq(sbd, &s->irq);
 }
 
@@ -352,6 +393,7 @@ static void mmu_realize(DeviceState *dev, Error **errp)
                              OBJECT(dev), "sigmastar.miu", MIU_SIZE);
     /* The bus masters' view, for their "miu" links */
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), MEMORY_REGION(&s->miu));
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->inv_iomem);
 }
 
 static int mmu_post_load(void *opaque, int version_id)
@@ -362,11 +404,12 @@ static int mmu_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_sstar_miu_mmu = {
     .name = TYPE_SSTAR_MIU_MMU,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .post_load = mmu_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(regs, SStarMiuMmuState, SSTAR_MIU_MMU_NUM_REGS),
+        VMSTATE_UINT16(inv_entry, SStarMiuMmuState),
         VMSTATE_BOOL(init_done, SStarMiuMmuState),
         VMSTATE_UINT16_ARRAY(entry, SStarMiuMmuState, SSTAR_MIU_MMU_ENTRIES),
         VMSTATE_END_OF_LIST()

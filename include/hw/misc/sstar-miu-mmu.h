@@ -20,6 +20,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(SStarMiuMmuState, SSTAR_MIU_MMU)
 /* Registers 0x00 to 0x0B of bank 0x1659; the rest is MIU protect */
 #define SSTAR_MIU_MMU_NUM_REGS  0x0c
 #define SSTAR_MIU_MMU_IOSIZE    (SSTAR_MIU_MMU_NUM_REGS * 4)
+/* Register 0x14, the invalid entry, a region of its own (mmio 2) */
+#define SSTAR_MIU_MMU_INV_REG   0x14
 #define SSTAR_MIU_MMU_ENTRIES   4096
 
 struct SStarMiuMmuState {
@@ -28,6 +30,7 @@ struct SStarMiuMmuState {
     /*< public >*/
 
     MemoryRegion iomem;
+    MemoryRegion inv_iomem;
     /* The view through the MMU: MIU addresses, 4 GiB */
     IOMMUMemoryRegion miu;
     /* What it translates to: the DRAM, repeated, and nothing above */
@@ -42,6 +45,7 @@ struct SStarMiuMmuState {
     qemu_irq irq;
 
     uint16_t regs[SSTAR_MIU_MMU_NUM_REGS];
+    uint16_t inv_entry;         /* register 0x14 */
     bool init_done;
     uint16_t entry[SSTAR_MIU_MMU_ENTRIES];
 };

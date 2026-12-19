@@ -399,9 +399,9 @@ static void i6c_miic_init(SigmaStarI6CMachineState *s)
 }
 
 /*
- * The MIU MMU: registers 0x00 to 0x0B of bank 0x1659, main intc IRQ 14.
- * The MI engines (CMDQ, ISP, SCL, VENC) reach DRAM through its view of
- * the MIU space, which i6c_miu() gives them; the kernel's own DMA
+ * The MIU MMU: registers 0x00 to 0x0B and 0x14 of bank 0x1659, main intc
+ * IRQ 14. The MI engines (CMDQ, ISP, SCL, VENC) reach DRAM through its
+ * view of the MIU space, which i6c_miu() gives them; the kernel's own DMA
  * engines are given plain MIU addresses and keep their window of the
  * CPU's map. The CPU reaches the MMU's window too: the MI layer writes
  * its buffers at their CPU-bus address (0x60000000 and up on the
@@ -425,6 +425,10 @@ static void i6c_miu_mmu_init(SigmaStarI6CMachineState *s,
                          I6C_DRAM_REPEAT_END - I6C_DRAM_BASE);
     sysbus_realize(sbd, &error_fatal);
     i6c_riu_map(sbd, I6C_MIU_MMU_BANK, 0);
+    memory_region_add_subregion_overlap(get_system_memory(),
+                                        I6C_RIU_REG(I6C_MIU_MMU_BANK,
+                                                    SSTAR_MIU_MMU_INV_REG),
+                                        sysbus_mmio_get_region(sbd, 2), 1);
     sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, I6C_MIU_MMU_LINE));
     memory_region_init_alias(&s->miu_cpu, OBJECT(s), "sigmastar.miu-cpu",
                              sysbus_mmio_get_region(sbd, 1),
