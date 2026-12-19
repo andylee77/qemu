@@ -43,6 +43,9 @@
  *                             pads 24 to 41 (PM_UART_RX to PM_LED1): bit 0
  *                             reads the level on the device's "pad-in"
  *                             input n, high when nothing drives it
+ *   PM ISP (0x0008) 0x15, 0x05  the serial-flash side port: read data
+ *                             always ready (0x15 bit 0 reads 1), and the
+ *                             flash never busy (0x05 bit 0, WIP, reads 0)
  *   MIU_DIG (0x1012) 0x70     DRAM self-test (BIST): a write of bit 0
  *                             (start) ends it at once, bit 15 (done) set
  *                             and bits 14:13 (fail) clear
@@ -60,6 +63,7 @@
 
 #define IDX(bank, reg)          ((bank) * SSTAR_RIU_BANK_REGS + (reg))
 
+#define BANK_PM_ISP             0x0008
 #define BANK_PM_SLEEP           0x000e
 #define BANK_PMTOP              0x001e
 #define BANK_DIDKEY             0x0038
@@ -74,6 +78,10 @@
 #define BANK_FCIE0              0x1413
 #define BANK_MIU_PROTECT        0x1659
 
+#define PM_ISP_RDATA            IDX(BANK_PM_ISP, 0x05)
+#define PM_ISP_RDATA_WIP        0x0001
+#define PM_ISP_RD_DATARDY       IDX(BANK_PM_ISP, 0x15)
+#define PM_ISP_RD_DATARDY_BIT   0x0001
 #define PM_SLEEP_RESET          IDX(BANK_PM_SLEEP, 0x2e)
 #define PM_SLEEP_RESET_KEY      0x79
 #define L3_FLUSH_STATUS         IDX(BANK_L3BRIDGE, 0x10)
@@ -149,6 +157,11 @@ static uint16_t riu_reg_read(SStarRiuState *s, uint32_t idx)
         /* The status bits show the reset held by bit 0, at once */
         return (s->regs[idx] & ~FCIE_RST_STS) |
                (s->regs[idx] & FCIE_SOFT_RST ? 0 : FCIE_RST_STS);
+    case PM_ISP_RD_DATARDY:
+        /* not confirmed on silicon: ready at once, after any request */
+        return s->regs[idx] | PM_ISP_RD_DATARDY_BIT;
+    case PM_ISP_RDATA:
+        return s->regs[idx] & ~PM_ISP_RDATA_WIP;
     default:
         pad = riu_pad_of(idx);
         if (pad >= 0) {
