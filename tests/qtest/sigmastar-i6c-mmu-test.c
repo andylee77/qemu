@@ -13,8 +13,10 @@
  * CTRL then reading a camera's 0x0301. The CPU reaches the window at
  * 0x60000000 (MIU 0x40000000): a mapped page is the DRAM page the entry
  * names; an unmapped one reads 0, drops writes and raises the invalid
- * access flag and the line until cleared. Off, the window passes
- * unchanged, above the DRAM's repeat: nothing.
+ * access flag and the line until cleared; the first such access while the
+ * flag is clear latches its entry (reg 0x14) and, in reg 0x0B bit 8,
+ * whether it was a write. Off, the window passes unchanged, above the
+ * DRAM's repeat: nothing.
  */
 
 #include "qemu/osdep.h"
@@ -36,6 +38,8 @@
 #define IRQ_CTRL            0x08
 #define IRQ_FLAG            0x09
 #define ACCESS              0x0a
+#define INVALID_ID          0x0b
+#define INVALID_ENTRY       0x14
 
 #define DRAM                0x20000000
 #define WINDOW_CPU          0x60000000
@@ -130,6 +134,47 @@ static void test_invalid(void)
     qtest_quit(qts);
 }
 
+static void test_latch(void)
+{
+    QTestState *qts = mmu_start();
+
+    mmu_on(qts);
+    g_assert_cmphex(qtest_readw(qts, MMU(INVALID_ENTRY)), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, MMU(INVALID_ID)), ==, 0);
+
+    /* A write to entry 0xC00 latches; a later miss does not replace it */
+    qtest_writel(qts, WINDOW_CPU + 0xc00 * PAGE + 8, 0x1);
+    g_assert_cmphex(qtest_readw(qts, MMU(INVALID_ENTRY)), ==, 0xc00);
+    g_assert_cmphex(qtest_readw(qts, MMU(INVALID_ID)), ==, 0x100);
+    g_assert_cmphex(qtest_readl(qts, WINDOW_CPU + 7 * PAGE), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, MMU(INVALID_ENTRY)), ==, 0xc00);
+    g_assert_cmphex(qtest_readw(qts, MMU(INVALID_ID)), ==, 0x100);
+
+    /* Read only */
+    qtest_writew(qts, MMU(INVALID_ENTRY), 0x123);
+    qtest_writew(qts, MMU(INVALID_ID), 0x0ff);
+    g_assert_cmphex(qtest_readw(qts, MMU(INVALID_ENTRY)), ==, 0xc00);
+    g_assert_cmphex(qtest_readw(qts, MMU(INVALID_ID)), ==, 0x100);
+
+    /* Cleared, the next miss latches: a read of entry 7 */
+    qtest_writew(qts, MMU(IRQ_CTRL), 0x0004);
+    g_assert_cmphex(qtest_readl(qts, WINDOW_CPU + 7 * PAGE + 4), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, MMU(INVALID_ENTRY)), ==, 7);
+    g_assert_cmphex(qtest_readw(qts, MMU(INVALID_ID)), ==, 0);
+
+    /* A mapped page latches nothing */
+    qtest_writew(qts, MMU(IRQ_CTRL), 0x0004);
+    qtest_writel(qts, WINDOW_CPU, 0x2);
+    g_assert_cmphex(qtest_readw(qts, MMU(IRQ_FLAG)), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, MMU(INVALID_ENTRY)), ==, 7);
+
+    /* A reset clears the latch */
+    qtest_writew(qts, MMU(CTRL), 0x0010);
+    g_assert_cmphex(qtest_readw(qts, MMU(INVALID_ENTRY)), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, MMU(INVALID_ID)), ==, 0);
+    qtest_quit(qts);
+}
+
 static void test_off(void)
 {
     QTestState *qts = mmu_start();
@@ -151,6 +196,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/mmu/table", test_table);
     qtest_add_func("/sigmastar-i6c/mmu/cpu_window", test_cpu_window);
     qtest_add_func("/sigmastar-i6c/mmu/invalid", test_invalid);
+    qtest_add_func("/sigmastar-i6c/mmu/latch", test_latch);
     qtest_add_func("/sigmastar-i6c/mmu/off", test_off);
 
     return g_test_run();
