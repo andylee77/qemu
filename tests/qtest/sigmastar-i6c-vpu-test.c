@@ -24,6 +24,12 @@
  * first instance's picture, scaled, and so it does when that picture is
  * 96x48 (its buffer's lines rounded up to 32). A command with no
  * bitstream buffer gets no picture.
+ *
+ * An HEVC instance (CREATE_INSTANCE's standard 1) is answered the same way
+ * in H.265 Annex B: its first picture is an IDR (IDR_W_RADL) after the
+ * VPS, SPS and PPS, its second a P picture (TRAIL_R) alone, and its
+ * header-only ENC_PIC through the registers gives the VPS, SPS and PPS.
+ * At 96x60 the size is not of whole 8x8 blocks, and it is still coded.
  */
 
 #include "qemu/osdep.h"
@@ -140,8 +146,9 @@ static void test_bring_up(void)
     qtest_quit(qts);
 }
 
-static void ring_cmd(QTestState *qts, int slot, uint32_t inst,
-                     uint32_t bs, uint32_t bs_size, uint32_t y, uint32_t tag)
+static void ring_cmd_std(QTestState *qts, int std, int slot, uint32_t inst,
+                         uint32_t bs, uint32_t bs_size, uint32_t y,
+                         uint32_t tag)
 {
     uint64_t a = DRAM + BASE + RING + slot * 0x100;
 
@@ -149,13 +156,19 @@ static void ring_cmd(QTestState *qts, int slot, uint32_t inst,
         qtest_writel(qts, a + i, 0);
     }
     qtest_writel(qts, a + 0x00, 0x100);               /* ENC_PIC */
-    qtest_writel(qts, a + 0x10, 0x30000 | inst);
+    qtest_writel(qts, a + 0x10, std << 16 | inst);
     qtest_writel(qts, a + 0x18, bs);
     qtest_writel(qts, a + 0x1c, bs_size);
     qtest_writel(qts, a + 0x48, y);
     qtest_writel(qts, a + 0x4c, y + W * H);
     qtest_writel(qts, a + 0x54, W << 16 | W);
     qtest_writel(qts, a + 0xc0, tag);
+}
+
+static void ring_cmd(QTestState *qts, int slot, uint32_t inst,
+                     uint32_t bs, uint32_t bs_size, uint32_t y, uint32_t tag)
+{
+    ring_cmd_std(qts, 3, slot, inst, bs, bs_size, y, tag);
 }
 
 /* Wait for the picture's interrupt; false if none comes */
@@ -197,8 +210,8 @@ static int nal_types(QTestState *qts, uint32_t bs, uint32_t len,
     return n;
 }
 
-/* Instance 0 at W by @h; its source buffer W by H all the same */
-static QTestState *enc_start_h(int h)
+/* Instance 0 of standard @std at W by @h; its source W by H all the same */
+static QTestState *enc_start_std(int std, int h)
 {
     QTestState *qts = qtest_init("-machine ssc377d");
 
@@ -215,7 +228,7 @@ static QTestState *enc_start_h(int h)
     qtest_writel(qts, VPU(VINT_ENABLE), 0xbd40);
 
     /* Instance 0: CREATE_INSTANCE, then the size and the GOP */
-    qtest_writel(qts, VPU(INST_INFO), 0x30000);
+    qtest_writel(qts, VPU(INST_INFO), std << 16);
     qtest_writel(qts, VPU(0x14c), RESULT0);
     qtest_writel(qts, VPU(0x150), 0x100);
     command(qts, 0x8);
@@ -234,6 +247,11 @@ static QTestState *enc_start_h(int h)
     }
     qtest_memset(qts, DRAM + SRC + W * H, 128, W * H / 2);
     return qts;
+}
+
+static QTestState *enc_start_h(int h)
+{
+    return enc_start_std(3, h);
 }
 
 static QTestState *enc_start(void)
@@ -359,6 +377,97 @@ static void test_cascade_aligned(void)
     cascade(H - 16);
 }
 
+/* The H.265 NAL unit types in @len bytes of Annex B at MIU @bs, in order */
+static int hevc_nal_types(QTestState *qts, uint32_t bs, uint32_t len,
+                          uint8_t *types, int max)
+{
+    g_autofree uint8_t *b = g_malloc(len);
+    int n = 0;
+
+    qtest_memread(qts, DRAM + BASE + bs, b, len);
+    g_assert_cmphex(b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3], ==, 1);
+    for (uint32_t i = 0; i + 5 < len && n < max; i++) {
+        if (!b[i] && !b[i + 1] && b[i + 2] == 1) {
+            types[n++] = b[i + 3] >> 1 & 0x3f;
+            i += 2;
+        }
+    }
+    return n;
+}
+
+/* A done H.265 picture: its result block, and its NAL units' types */
+static int hevc_picture(QTestState *qts, uint32_t bs, uint32_t tag, int nal,
+                        uint8_t *types, int max)
+{
+    uint64_t r = DRAM + BASE + RESULT0;
+    uint32_t len;
+
+    g_assert_true(wait_done(qts));
+    g_assert_cmphex(qtest_readl(qts, VPU(VINT_REASON)) & 0x100, ==, 0x100);
+    g_assert_true(qtest_get_irq(qts, SPI_IRQ(VPU_LINE)));
+    g_assert_cmphex(qtest_readl(qts, VPU(INST_PIC_DONE)), ==, 0x01ffff00);
+    g_assert_cmphex(qtest_readl(qts, r + 0x00), ==, tag);
+    g_assert_cmphex(qtest_readl(qts, r + 0x08), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, r + 0xdc), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, r + 0x5c), ==, nal);
+    len = qtest_readl(qts, r + 0x4c);
+    g_assert_cmpuint(len, >, 6);
+    g_assert_cmphex(qtest_readl(qts, r + 0x14), ==, bs);
+    g_assert_cmphex(qtest_readl(qts, r + 0x18), ==, bs + len);
+    return hevc_nal_types(qts, bs, len, types, max);
+}
+
+static void hevc(int h)
+{
+    QTestState *qts = enc_start_std(1, h);
+    uint8_t types[8];
+    int n;
+
+    /* The header-only ENC_PIC: VPS, SPS and PPS */
+    qtest_writel(qts, VPU(INST_INFO), 0x10000);
+    qtest_writel(qts, VPU(0x118), BS1);
+    qtest_writel(qts, VPU(0x11c), 0x1000);
+    command(qts, 0x100);
+    g_assert_cmphex(qtest_readl(qts, VPU(0x12c)), ==, 0xfffffffd);
+    n = hevc_nal_types(qts, BS1, qtest_readl(qts, VPU(0x14c)), types,
+                       ARRAY_SIZE(types));
+    g_assert_cmpint(n, ==, 3);
+    g_assert_cmpint(types[0], ==, 32);
+    g_assert_cmpint(types[1], ==, 33);
+    g_assert_cmpint(types[2], ==, 34);
+
+    /* An IDR after the VPS, SPS and PPS */
+    ring_cmd_std(qts, 1, 0, 0, BS0, 0x10000, SRC, 0x71);
+    qtest_writel(qts, VPU(RING_WR), 1);
+    n = hevc_picture(qts, BS0, 0x71, 19, types, ARRAY_SIZE(types));
+    g_assert_cmpint(n, ==, 4);
+    g_assert_cmpint(types[0], ==, 32);
+    g_assert_cmpint(types[1], ==, 33);
+    g_assert_cmpint(types[2], ==, 34);
+    g_assert_cmpint(types[3], ==, 19);
+    end_irq(qts);
+
+    /* Then a P picture alone */
+    ring_cmd_std(qts, 1, 1, 0, BS0 + 0x1000, 0x10000, SRC, 0x72);
+    qtest_writel(qts, VPU(RING_WR), 2);
+    n = hevc_picture(qts, BS0 + 0x1000, 0x72, 1, types, ARRAY_SIZE(types));
+    g_assert_cmpint(n, ==, 1);
+    g_assert_cmpint(types[0], ==, 1);
+    end_irq(qts);
+    qtest_quit(qts);
+}
+
+static void test_hevc(void)
+{
+    hevc(H);
+}
+
+/* A size not of whole 8x8 blocks */
+static void test_hevc_crop(void)
+{
+    hevc(H - 4);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -368,6 +477,8 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/vpu/cascade", test_cascade);
     qtest_add_func("/sigmastar-i6c/vpu/cascade_aligned",
                    test_cascade_aligned);
+    qtest_add_func("/sigmastar-i6c/vpu/hevc", test_hevc);
+    qtest_add_func("/sigmastar-i6c/vpu/hevc_crop", test_hevc_crop);
 
     return g_test_run();
 }
