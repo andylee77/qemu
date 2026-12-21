@@ -1054,6 +1054,13 @@ port the board data would have it (port B on most cameras):
 536870912                               # 0x20000000: PB29
 ```
 
+A vendor dump's pin is often not the reference board's: a T23 camera needed
+PB17, where the default is PB27. The pin trace (below) finds it from one
+boot: start with `-chardev file,id=gpiotrace,path=gpio.jsonl -global
+ingenic-gpio.trace=gpiotrace` and look in `gpio.jsonl` for the line with
+`"fn":"irq"` whose `t` falls where the MMC driver probes (`jzmmc` on the
+console): the `pin` it names is the one for `sd-cd`.
+
 The switch only pulls the pad low for a guest that reads it: a pin the
 guest drives as an output is not disturbed.
 
