@@ -1851,8 +1851,8 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
      * the low 16 bytes at higher priority.
      */
     /*
-     * TMR's reset as a T10L, T20X, T23N, T31X and T32LQ read it: the first
-     * four have channels 0 to 3 only. The T33's is unmeasured.
+     * TMR's reset as a T10L, T20X, T23N, T31X and T32LQ read it: all five
+     * have channels 0 to 3 only. The T33's is unmeasured.
      */
     switch (extract32(s->harb0_cpuid, 12, 16)) {
     case 0x0005:        /* T10 */
@@ -1869,7 +1869,15 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
         qdev_prop_set_uint32(DEVICE(&s->tcu), "stop-drops", 0xf);
         break;
     case 0x0032:
-        qdev_prop_set_uint32(DEVICE(&s->tcu), "flags", 0x01ff80ff);
+        /*
+         * A T32LQ has channels 0 to 3 only: 4 to 7 read 0, drop writes and
+         * their TSR bits cannot be set. The other revision 4 grades are
+         * taken to share its die; the T32 Pro (revision 5) is unmeasured
+         * and keeps eight
+         */
+        qdev_prop_set_uint32(DEVICE(&s->tcu), "flags",
+                             (s->harb0_cpuid & 0xf) == 5 ? 0x01ff80ff :
+                                                           0x010f800f);
         qdev_prop_set_uint32(DEVICE(&s->tcu), "tdfr-reset", 0);
         /* a T32LQ's channels count only with TCSR's extra enable bits */
         qdev_prop_set_uint32(DEVICE(&s->tcu), "tcsr-mask", 0x00fffffc);

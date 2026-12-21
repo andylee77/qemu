@@ -27,7 +27,7 @@
  * it standing.
  * RTC_EN counts EXCLK/512 (a T31X, T33L, T40N and T41NQ against wall
  * time). The T32's and T33's TCNT takes no write, and their TCSR has no
- * EXTAL input.
+ * EXTAL input. A T32LQ has channels 0 to 3 only, as the T31X does.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -86,7 +86,10 @@ static const TcuCase cases[] = {
     { "t23n", "ingenic-t23", "ingenic-t31", 0x000f800f },
     { "t30x", "ingenic-t30", "ingenic-t31", 0x00ff80ff },
     { "t31x", "ingenic-t31", "ingenic-t31", 0x000f800f },
-    { "t32lq", "ingenic-t32", "ingenic-t31", 0x01ff80ff },
+    { "t32lq", "ingenic-t32", "ingenic-t31", 0x010f800f },
+    { "t32nq", "ingenic-t32", "ingenic-t31", 0x010f800f },
+    /* the Pro is not measured: it keeps the model's eight */
+    { "t32prozl", "ingenic-t32", "ingenic-t31", 0x01ff80ff },
     { "t40n", "ingenic-t40", "ingenic-t40", 0x00ff80ff },
     { "t41lq", "ingenic-t41", "ingenic-t40", 0x01ff80ff },
     { "a1n", "ingenic-a1", "ingenic-a1", 0x01ff80ff },
@@ -120,6 +123,12 @@ static void test_case(const void *data)
     g_assert_cmphex(qtest_readl(qts, TCU + TCU_TER), ==, (1u << channels) - 1);
     qtest_writel(qts, TCU + TCU_TECR, 0xff);
     g_assert_cmphex(qtest_readl(qts, TCU + TCU_TER), ==, 0);
+    /* a channel the part lacks cannot be stopped either */
+    qtest_writel(qts, TCU + TCU_TSSR, 0xff);
+    g_assert_cmphex(qtest_readl(qts, TCU + TCU_TSR) & 0xff, ==,
+                    (1u << channels) - 1);
+    qtest_writel(qts, TCU + TCU_TSCR, 0xff);
+    g_assert_cmphex(qtest_readl(qts, TCU + TCU_TSR) & 0xff, ==, 0);
 
     qtest_writel(qts, TCU + TCU_TFCR, 0xffffffff);
     qtest_writel(qts, TCU + 0x0c, 0x1a | 1 << 10);     /* WDT TCSR */
