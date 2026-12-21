@@ -1531,6 +1531,93 @@ static void test_filt_exact(const void *data)
 }
 
 /*
+ * A T32's temporal filter with the guest's own block size, origin and
+ * block count: the age map is bw x bh from them, and a sample's weight is
+ * its block's (the nearest one off the grid). Only blocks of age 15 weigh
+ * the reference; the ages are read back from the statistics. Under ASAN
+ * this is the test that a block size other than 16 does not read the map
+ * out of bounds
+ */
+typedef struct BlockGeom {
+    unsigned bsz, gx, gy;
+    unsigned fewer;                 /* blocks a row and a column short */
+} BlockGeom;
+
+static unsigned blk_of(unsigned c, unsigned g, unsigned bsz, unsigned n)
+{
+    return c < g ? 0 : MIN((c - g) / bsz, n - 1);
+}
+
+static const BlockGeom block_geoms[] = {
+    { 8, 0, 0, 0 }, { 24, 6, 4, 0 }, { 32, 0, 0, 0 }, { 40, 10, 14, 0 },
+    /* a T32 guest's, at 3840 x 2160: 32, from (16, 24), a block short */
+    { 32, 16, 24, 1 },
+};
+
+static void test_filt_blocks(const void *data)
+{
+    const BlockGeom *g = data;
+    const FiltPart *p = &filt_t32_planes;
+    unsigned bw = DIV_ROUND_UP(W - g->gx, g->bsz) - g->fewer;
+    unsigned bh = DIV_ROUND_UP(H - g->gy, g->bsz) - g->fewer;
+    QTestState *qts = filt_start(p, 0x80008080, false);
+    g_autofree uint8_t *cur = g_malloc(W * H), *ref = g_malloc(W * H);
+    g_autofree uint8_t *got = g_malloc(W * H);
+    g_autofree uint8_t *sta = g_malloc0(FP_STA_STRIDE * (bh + 1));
+    unsigned still = 0, bad = 0;
+
+    qtest_writel(qts, p->base + 0x100, g->bsz);
+    qtest_writel(qts, p->base + 0x104, g->gy << 8 | g->gx);
+    qtest_writel(qts, p->base + 0x10c, bh << 16 | bw);
+    qtest_writel(qts, p->base + 0x144, 0xff);
+    qtest_writel(qts, p->base + 0x154, 0);
+    qtest_writel(qts, p->base + 0x158, 0);
+    qtest_writel(qts, p->base + 0x404, 0);
+    qtest_writel(qts, p->base + 0x408, 0);
+    qtest_writel(qts, p->base + 0x150, 0);
+    filt_frame(qts, p, cur);
+    for (unsigned i = 0; i < W * H; i++) {
+        ref[i] = CLAMP((int)cur[i] + (int)((i % W * 7 + i / W * 13) % 7) - 3,
+                       0, 255);
+    }
+    qtest_memwrite(qts, REF_Y, ref, W * H);
+    for (unsigned by = 0; by < bh; by++) {
+        for (unsigned bx = 0; bx < bw; bx++) {
+            uint64_t v = ldq_le_p(sta + by * FP_STA_STRIDE + bx / 12 * 8);
+
+            v |= (uint64_t)((bx + 2 * by) & 1 ? 15 : 0) << (5 * (bx % 12));
+            stq_le_p(sta + by * FP_STA_STRIDE + bx / 12 * 8, v);
+        }
+    }
+    qtest_memwrite(qts, FP_STA, sta, FP_STA_STRIDE * (bh + 1));
+    qtest_writel(qts, p->base + 0x408, 0x80000000);     /* age 15 only */
+    qtest_writel(qts, p->base + 0x150, 0x8000ff00);
+    filt_frame(qts, p, got);
+    qtest_memread(qts, FP_STA, sta, FP_STA_STRIDE * (bh + 1));
+    for (unsigned y = 0; y < H; y++) {
+        for (unsigned x = 0; x < W; x++) {
+            unsigned bx = blk_of(x, g->gx, g->bsz, bw);
+            unsigned by = blk_of(y, g->gy, g->bsz, bh);
+            uint64_t v = ldq_le_p(sta + by * FP_STA_STRIDE + bx / 12 * 8);
+            bool w = extract64(v, 5 * (bx % 12), 5) == 15;
+            int c = cur[y * W + x], r = ref[y * W + x];
+            int want = w ? c + (((r - c) * 128 + 128) >> 8) : c;
+
+            still += w;
+            if (got[y * W + x] != want && !bad) {
+                g_test_message("pixel %u,%u: %u, expected %d", x, y,
+                               got[y * W + x], want);
+            }
+            bad += got[y * W + x] != want;
+        }
+    }
+    g_assert_cmpuint(bad, ==, 0);
+    g_assert_cmpuint(still, >, 0);
+    g_assert_cmpuint(still, <, W * H);
+    qtest_quit(qts);
+}
+
+/*
  * One frame of a T41 against the rule: the reference at age 7's weight
  * (0x80 by the table, held between 0x40 and 0xf0) and a gate (+0x13c bits
  * 15:0) that takes the weight to the least limit. The reference is off the
@@ -1749,6 +1836,13 @@ int main(int argc, char **argv)
                         test_filt_t41_cut);
     qtest_add_data_func("/ingenic-isp-mdns/t41/cut-below", (void *)15,
                         test_filt_t41_cut);
+    for (unsigned i = 0; i < ARRAY_SIZE(block_geoms); i++) {
+        g_autofree char *name =
+            g_strdup_printf("/ingenic-isp-mdns/t32/blocks/%u/%u",
+                            block_geoms[i].bsz, i);
+
+        qtest_add_data_func(name, &block_geoms[i], test_filt_blocks);
+    }
     qtest_add_data_func("/ingenic-isp-mdns/t32/exact", (void *)0xff,
                         test_filt_exact);
     qtest_add_data_func("/ingenic-isp-mdns/t32/exact-gate", (void *)1,

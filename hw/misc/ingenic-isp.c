@@ -5362,8 +5362,8 @@ typedef struct IspMdnsBlend {
     uint8_t *out, *wmap, *wrow;
     uint16_t *hs;
     bool *diff, *nearby;
-    uint32_t w, h, segs, bw;
-    unsigned step, bsh_x, bsh_y, pass;
+    uint32_t w, h, segs, bw, bh, bsz, gx, gy;
+    unsigned step, ysh, pass;
     const uint8_t *age, *wt;
     uint16_t lim;
     const uint16_t *glut;           /* the gate's falling off, NULL: a cut */
@@ -5375,6 +5375,18 @@ typedef struct IspMdnsBlend {
 
 /* The window the weight's cut sums cur - ref over, either side of a sample */
 #define MDNS_BOX_R          7
+
+/*
+ * The block a luma coordinate is in, the grid starting at @g with blocks of
+ * @bsz, @n of them to a row or a column: a sample off the grid (the margin
+ * before it, or past a block count the guest set short of the frame) takes
+ * the nearest edge block, as the sharpening does
+ */
+static uint32_t isp_mdns_blk(uint32_t g, uint32_t bsz, uint32_t n,
+                             uint32_t c)
+{
+    return c < g || !n ? 0 : MIN((c - g) / bsz, n - 1);
+}
 
 static void isp_mdns_blend_band(void *arg, unsigned i, unsigned n)
 {
@@ -5494,12 +5506,14 @@ static void isp_mdns_blend_band(void *arg, unsigned i, unsigned n)
             const uint8_t *c = b->cur + (size_t)y * w;
             uint8_t *o = b->out + (size_t)y * w;
 
-            if (y == y0 || (y >> b->bsh_y) != ((y - 1) >> b->bsh_y)) {
-                const uint8_t *ab = b->age + (y >> b->bsh_y) * b->bw;
-                unsigned sh = b->bsh_x + (b->step == 2);
+            uint32_t by = isp_mdns_blk(b->gy, b->bsz, b->bh, y << b->ysh);
+
+            if (y == y0 || by != isp_mdns_blk(b->gy, b->bsz, b->bh,
+                                              (y - 1) << b->ysh)) {
+                const uint8_t *ab = b->age + (size_t)by * b->bw;
 
                 for (uint32_t x = 0; x < w; x++) {
-                    wrow[x] = b->wt[ab[x >> sh]];
+                    wrow[x] = b->wt[ab[isp_mdns_blk(b->gx, b->bsz, b->bw, x)]];
                 }
             }
             for (uint32_t sg = 0; sg < segs; sg++) {
@@ -5582,8 +5596,9 @@ static const uint16_t *isp_mdns_uv_gate_lut(IngenicIspState *s,
 
 static void isp_mdns_blend(IngenicIspState *s, const uint8_t *cur,
                            const uint8_t *ref, uint8_t *out, uint32_t w,
-                           uint32_t h, unsigned step, unsigned bsh_x,
-                           unsigned bsh_y, const uint8_t *age, uint32_t bw,
+                           uint32_t h, unsigned step, unsigned ysh,
+                           const uint8_t *age, uint32_t bw, uint32_t bh,
+                           uint32_t bsz, uint32_t gx, uint32_t gy,
                            const uint8_t *wt, uint32_t lim, uint8_t wmin,
                            bool ramp, bool uvgate, uint32_t cut,
                            uint8_t *wmap)
@@ -5596,8 +5611,8 @@ static void isp_mdns_blend(IngenicIspState *s, const uint8_t *cur,
         .diff = isp_mdns_work(s, 1, (size_t)segs * h),
         .nearby = isp_mdns_work(s, 2, (size_t)segs * h),
         .wrow = isp_mdns_work(s, 3, (size_t)w * bands),
-        .w = w, .h = h, .segs = segs, .bw = bw, .step = step,
-        .bsh_x = bsh_x, .bsh_y = bsh_y, .age = age, .wt = wt,
+        .w = w, .h = h, .segs = segs, .bw = bw, .bh = bh, .bsz = bsz,
+        .gx = gx, .gy = gy, .step = step, .ysh = ysh, .age = age, .wt = wt,
         .lim = ramp ? 0 : MIN(lim, 0xffff), .wmin = wmin, .cut = cut,
     };
 
@@ -6238,7 +6253,7 @@ static void isp_mdns_frame(IngenicIspState *s, ImageSensorState *sensor,
         bw = MIN(extract32(MDNS(m->blocks), 0, 16), bw);
         bh = MIN(extract32(MDNS(m->blocks), 16, 16), bh);
     }
-    age = g_malloc0(bw * bh);
+    age = g_malloc0(MAX(bw * bh, 1));
     stride = MDNS(m->sta[0] + 4);
     if (m->rings) {
         isp_mdns_ring_ages(s, m, age, bw, bh);
@@ -6295,13 +6310,13 @@ static void isp_mdns_frame(IngenicIspState *s, ImageSensorState *sensor,
         uint8_t *uvmap = isp_mdns_work(s, 13, n / 2);
 
         if (fun & BIT(12)) {
-            isp_mdns_blend(s, cur, ref, s->mdns_pic, w, h, 1, 4, 4, age, bw,
-                           wt, lim_y, wmin, m->gate_ramp, false, m->box_cut,
-                           wmap);
+            isp_mdns_blend(s, cur, ref, s->mdns_pic, w, h, 1, 0, age, bw, bh,
+                           bsz, gx, gy, wt, lim_y, wmin, m->gate_ramp,
+                           false, m->box_cut, wmap);
         }
         if (fun & BIT(28)) {
             isp_mdns_blend(s, cur + n, ref_uv, s->mdns_pic + n, w, h / 2, 2,
-                           3, 3, age, bw, wt_uv,
+                           1, age, bw, bh, bsz, gx, gy, wt_uv,
                            m->uv_ramp ? lim_y
                                       : 9 * extract32(MDNS(m->gate_uv), 3, 9),
                            wmin_uv, m->uv_ramp, true, 0, uvmap);
