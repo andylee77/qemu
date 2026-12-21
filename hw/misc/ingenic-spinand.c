@@ -616,14 +616,19 @@ static int feat_index(uint32_t addr)
     return -1;
 }
 
-static bool block_worn(IngenicSpiNand *n, uint32_t block)
+static bool block_listed(GArray *list, uint32_t block)
 {
-    for (guint i = 0; i < n->worn->len; i++) {
-        if (g_array_index(n->worn, uint32_t, i) == block) {
+    for (guint i = 0; i < list->len; i++) {
+        if (g_array_index(list, uint32_t, i) == block) {
             return true;
         }
     }
     return false;
+}
+
+static bool block_worn(IngenicSpiNand *n, uint32_t block)
+{
+    return block_listed(n->worn, block);
 }
 
 static void writeback(IngenicSpiNand *n, uint32_t row, uint32_t count)
@@ -777,7 +782,8 @@ static void erase(IngenicSpiNand *n, uint32_t row)
     uint8_t *st = &n->feat[FEAT_STATUS];
     uint32_t first = row - row % n->part.ppb;
 
-    if (writable(n, "BLOCK ERASE", row)) {
+    if (writable(n, "BLOCK ERASE", row) &&
+        !block_listed(n->erase_fail, row / n->part.ppb)) {
         memset(&n->data[(size_t)first * page_size(n)], 0xff,
                (size_t)n->part.ppb * page_size(n));
         memset(&n->oob[(size_t)first * n->part.oob], 0xff,
@@ -1009,9 +1015,12 @@ static void set_faults(IngenicSpiNand *n, int kind, const char *value,
 }
 
 /* What a test set on the chip: a fault list, or worn blocks */
+#define FAULT_WORN          0
+#define FAULT_ERASE_FAIL    -1
+
 typedef struct {
     IngenicSpiNand *n;
-    int kind;               /* FAULT_*, or 0 for the worn blocks */
+    int kind;               /* FAULT_*, FAULT_WORN or FAULT_ERASE_FAIL */
 } FaultProp;
 
 static void fault_get(Object *obj, Visitor *v, const char *name,
@@ -1020,14 +1029,15 @@ static void fault_get(Object *obj, Visitor *v, const char *name,
     FaultProp *p = opaque;
     g_autofree char *s = NULL;
 
-    if (p->kind) {
+    if (p->kind > 0) {
         s = list_faults(p->n, p->kind);
     } else {
+        GArray *list = p->kind == FAULT_WORN ? p->n->worn : p->n->erase_fail;
         GString *g = g_string_new("");
 
-        for (guint i = 0; i < p->n->worn->len; i++) {
+        for (guint i = 0; i < list->len; i++) {
             g_string_append_printf(g, "%s%u", g->len ? "," : "",
-                                   g_array_index(p->n->worn, uint32_t, i));
+                                   g_array_index(list, uint32_t, i));
         }
         s = g_string_free(g, false);
     }
@@ -1044,8 +1054,13 @@ static void fault_set(Object *obj, Visitor *v, const char *name,
     if (!visit_type_str(v, name, &value, errp)) {
         return;
     }
-    if (p->kind) {
+    if (p->kind > 0) {
         set_faults(p->n, p->kind, value, errp);
+        return;
+    }
+    if (p->kind == FAULT_ERASE_FAIL) {
+        g_array_set_size(p->n->erase_fail, 0);
+        parse_list(value, p->n->erase_fail, errp);
         return;
     }
     blocks = g_array_new(false, false, sizeof(uint32_t));
@@ -1117,12 +1132,16 @@ void ingenic_spinand_add_properties(Object *owner, IngenicSpiNand *n)
 {
     n->ecc_faults = g_hash_table_new(NULL, NULL);
     n->worn = g_array_new(false, false, sizeof(uint32_t));
+    n->erase_fail = g_array_new(false, false, sizeof(uint32_t));
     /*
      * Blocks to mark bad (adds to those marked; a marked block also fails
-     * erases and programs), and the pages whose reads ECC corrects or
-     * cannot correct (each replaces its list; an erase clears a block's)
+     * erases and programs), blocks whose erase fails but which still take
+     * a program, as a worn block does on silicon (replaces its list), and
+     * the pages whose reads ECC corrects or cannot correct (each replaces
+     * its list; an erase clears a block's)
      */
-    add_fault_prop(owner, n, "nand-bad-blocks", 0);
+    add_fault_prop(owner, n, "nand-bad-blocks", FAULT_WORN);
+    add_fault_prop(owner, n, "nand-erase-fail-blocks", FAULT_ERASE_FAIL);
     add_fault_prop(owner, n, "nand-ecc-correctable", FAULT_CORRECTABLE);
     add_fault_prop(owner, n, "nand-ecc-uncorrectable", FAULT_UNCORRECTABLE);
 }
@@ -1301,6 +1320,10 @@ void ingenic_spinand_finalize(IngenicSpiNand *n)
     if (n->worn) {
         g_array_free(n->worn, true);
         n->worn = NULL;
+    }
+    if (n->erase_fail) {
+        g_array_free(n->erase_fail, true);
+        n->erase_fail = NULL;
     }
 }
 

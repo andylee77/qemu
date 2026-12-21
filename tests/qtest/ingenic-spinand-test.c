@@ -850,6 +850,49 @@ static void check_busy_and_bad(Nand *n)
     g_assert_cmphex(get_feature(n, 0xc0) & STS_E_FAIL, ==, STS_E_FAIL);
 }
 
+/*
+ * A block whose erase fails still takes a program, so the marker a driver
+ * writes to its first spare byte lands: "nand-erase-fail-blocks", set while
+ * the chip runs, and cleared again
+ */
+static void check_erase_fail(Nand *n)
+{
+    const Part *p = n->p;
+    uint32_t row = 7 * p->ppb;
+    g_autofree uint8_t *pg = g_malloc(raw(p));
+    g_autofree char *block = g_strdup_printf("%u",
+                                             7 + select_last_die(n) / p->ppb);
+    uint8_t got[2];
+
+    memset(pg, 0xff, raw(p));
+    pg[p->page] = 0;
+    set_feature(n, 0xa0, 0);
+    erase(n, row);
+    wait_idle(n, p->t_erase);
+    qom_set_str(n, "nand-erase-fail-blocks", block);
+    erase(n, row);
+    wait_idle(n, p->t_erase);
+    g_assert_cmphex(get_feature(n, 0xc0) & STS_E_FAIL, ==, STS_E_FAIL);
+
+    cmd(n, 0x06, 0, 0, false, NULL, 0);
+    cmd(n, 0x02, 2, plane_bit(p, row), true, pg, raw(p));
+    cmd(n, 0x10, 3, row, false, NULL, 0);
+    wait_idle(n, p->t_prog);
+    g_assert_cmphex(get_feature(n, 0xc0) & STS_P_FAIL, ==, 0);
+    page_read(n, row);
+    read_cache(n, row, p->page, got, 2);
+    g_assert_cmphex(got[0], ==, 0x00);
+    g_assert_cmphex(got[1], ==, 0xff);
+
+    qom_set_str(n, "nand-erase-fail-blocks", "");
+    erase(n, row);
+    wait_idle(n, p->t_erase);
+    g_assert_cmphex(get_feature(n, 0xc0) & STS_E_FAIL, ==, 0);
+    page_read(n, row);
+    read_cache(n, row, p->page, got, 2);
+    g_assert_cmphex(got[0], ==, 0xff);
+}
+
 static void test_part(const void *data)
 {
     const Part *p = data;
@@ -864,6 +907,7 @@ static void test_part(const void *data)
     }
     check_ecc(n, last);
     check_busy_and_bad(n);
+    check_erase_fail(n);
     stop(n);
 }
 

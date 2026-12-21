@@ -316,10 +316,14 @@ what the guest writes past its end is lost when QEMU exits.
 Reads, programs and erases keep the chip busy for the part's tRD, tPROG
 and tBERS (`nand-busy=off` ends them at once). `nand-bad-blocks=3,40`
 marks blocks bad (the factory marker; they also fail erases and
-programs), and `nand-ecc-correctable` and `nand-ecc-uncorrectable` take
-lists of pages whose reads report corrected or uncorrectable bit errors
-until their block is erased. All three can also be set while the guest
-runs, with `qom-set /machine/soc/sfc nand-bad-blocks 7` in the monitor.
+programs), `nand-erase-fail-blocks=7` fails the erase of the blocks it
+lists and nothing else, as a worn block does on silicon, so that the
+driver's own bad-block marker program still lands (it replaces its list;
+an empty one clears it), and `nand-ecc-correctable` and
+`nand-ecc-uncorrectable` take lists of pages whose reads report corrected
+or uncorrectable bit errors until their block is erased. All four can also
+be set while the guest runs, with
+`qom-set /machine/soc/sfc nand-bad-blocks 7` in the monitor.
 
 ```bash
 head -c $(( (128 << 20) - $(stat -c %s fw.bin) )) /dev/zero | tr '\0' '\377' >> fw.bin

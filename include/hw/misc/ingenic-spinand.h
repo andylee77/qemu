@@ -68,6 +68,7 @@ typedef struct IngenicSpiNand {
     int64_t busy_until;     /* QEMU_CLOCK_VIRTUAL ns; OIP until then */
     GHashTable *ecc_faults; /* page -> INGENIC_SPINAND_FAULT_* */
     GArray *worn;           /* blocks a test marked bad */
+    GArray *erase_fail;     /* blocks whose erase fails, program does not */
 } IngenicSpiNand;
 
 extern const VMStateDescription vmstate_ingenic_spinand;
