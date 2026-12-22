@@ -246,6 +246,9 @@ static void i6c_bdma_init(SigmaStarI6CMachineState *s)
         sysbus_realize(sbd, &error_fatal);
         i6c_riu_map(sbd, i6c_bdma[i].bank, 0);
         sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, i6c_bdma[i].line));
+        qdev_connect_gpio_out_named(DEVICE(&s->fsp), "drq", i,
+                                    qdev_get_gpio_in_named(DEVICE(sbd),
+                                                           "fsp-drq", 0));
     }
 }
 

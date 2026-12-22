@@ -21,6 +21,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SStarFspState, SSTAR_FSP)
 #define SSTAR_FSP_WINDOW_SIZE   0x02000000
 #define SSTAR_FSP_WBF_SIZE      15
 #define SSTAR_FSP_RBF_SIZE      10
+#define SSTAR_FSP_NUM_DRQ       2       /* one to each BDMA group */
 
 /* The SNI's magic */
 #define SSTAR_SNI_MAGIC         "MSTARSEMIUSFDCIS"
@@ -35,6 +36,7 @@ struct SStarFspState {
     MemoryRegion qspi_io;       /* MMIO 1: the QSPI bank */
     MemoryRegion window;        /* MMIO 2: the CPU read window */
     qemu_irq irq;
+    qemu_irq drq[SSTAR_FSP_NUM_DRQ];    /* a fire wants outside bytes */
 
     BlockBackend *blk;
     uint32_t jedec;             /* "flash-jedec": 0 takes the image's ID */
@@ -83,9 +85,14 @@ struct SStarFspState {
 void sstar_fsp_read(SStarFspState *s, uint32_t addr, uint8_t *buf,
                     uint32_t len);
 
-/* BDMA (destination FSP) feeds the outside write buffer */
-void sstar_fsp_outside_write(SStarFspState *s, const uint8_t *buf,
-                             uint32_t len);
+/*
+ * BDMA (destination FSP) feeds the outside write buffer. Returns the
+ * number of bytes taken: 0 if no fire waits for them, and no more than
+ * the fire still wants. A fire that comes to wait pulses the "drq"
+ * outputs.
+ */
+uint32_t sstar_fsp_outside_write(SStarFspState *s, const uint8_t *buf,
+                                 uint32_t len);
 
 /*
  * The array as the boot ROM reads it, from @offset: on SPI NAND, the

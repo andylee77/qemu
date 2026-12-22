@@ -11,7 +11,10 @@
  * destination when its trigger bit is written, and then sets its done
  * bit, and its interrupt bit if enabled. The group has one interrupt
  * line, high while any channel's interrupt bit is set. A transfer here
- * completes at once.
+ * completes at once, but for one to the FSP: that moves only the bytes a
+ * waiting fire asks for, and stays busy, with no done bit, until a fire
+ * has taken them all. So a driver may start the channel before or after
+ * it triggers the FSP.
  *
  * Endpoints: the MIU/IMI ports (DRAM, or the IMI SRAM as the port's
  * memory select says), a 32-bit pattern fill, the SPI flash read path
@@ -47,6 +50,7 @@
 #define REG_LINE_OFFSET     0x10
 
 #define CTRL_TRIG           BIT(0)
+#define CTRL_STOP           BIT(4)
 #define STATUS_BUSY         BIT(1)
 #define STATUS_INT          BIT(2)
 #define STATUS_DONE         BIT(3)
@@ -120,9 +124,12 @@ static bool bdma_src(SStarBdmaState *s, uint16_t *r, int sel, uint32_t addr,
     }
 }
 
+/* @taken is how many of the @len bytes the destination took */
 static bool bdma_dst(SStarBdmaState *s, uint16_t *r, int sel, uint32_t addr,
-                     uint32_t done, const uint8_t *buf, uint32_t len)
+                     uint32_t done, const uint8_t *buf, uint32_t len,
+                     uint32_t *taken)
 {
+    *taken = len;
     switch (sel) {
     case SEL_PORT0:
     case SEL_PORT1:
@@ -134,13 +141,14 @@ static bool bdma_dst(SStarBdmaState *s, uint16_t *r, int sel, uint32_t addr,
         if (!s->fsp) {
             return false;
         }
-        sstar_fsp_outside_write(s->fsp, buf, len);
+        *taken = sstar_fsp_outside_write(s->fsp, buf, len);
         return true;
     default:
         return false;
     }
 }
 
+/* Run a channel on from where it is */
 static void bdma_run(SStarBdmaState *s, int ch)
 {
     uint16_t *r = s->regs[ch];
@@ -151,6 +159,41 @@ static void bdma_run(SStarBdmaState *s, int ch)
     uint32_t size = r[REG_SIZE_L] | r[REG_SIZE_H] << 16;
     uint8_t buf[CHUNK];
 
+    s->held[ch] = false;
+    while (s->pos[ch] < size) {
+        uint32_t done = s->pos[ch];
+        uint32_t len = MIN(CHUNK, size - done);
+        uint32_t taken;
+
+        if (!bdma_src(s, r, src_sel, src, done, buf, len)) {
+            qemu_log_mask(LOG_UNIMP, "%s: channel %d: source %d\n",
+                          TYPE_SSTAR_BDMA, ch, src_sel);
+            break;
+        }
+        if (!bdma_dst(s, r, dst_sel, dst, done, buf, len, &taken)) {
+            qemu_log_mask(LOG_UNIMP, "%s: channel %d: destination %d\n",
+                          TYPE_SSTAR_BDMA, ch, dst_sel);
+            break;
+        }
+        s->pos[ch] += taken;
+        if (taken < len) {
+            s->held[ch] = true;
+            r[REG_STATUS] |= STATUS_BUSY;
+            return;
+        }
+    }
+
+    r[REG_STATUS] = (r[REG_STATUS] & ~STATUS_BUSY) | STATUS_DONE;
+    if (r[REG_MISC] & MISC_INT_EN) {
+        r[REG_STATUS] |= STATUS_INT;
+    }
+    bdma_update_irq(s);
+}
+
+static void bdma_start(SStarBdmaState *s, int ch)
+{
+    uint16_t *r = s->regs[ch];
+
     if (r[REG_MISC] & MISC_DEC) {
         qemu_log_mask(LOG_UNIMP, "%s: channel %d: address decrement\n",
                       TYPE_SSTAR_BDMA, ch);
@@ -159,27 +202,21 @@ static void bdma_run(SStarBdmaState *s, int ch)
         qemu_log_mask(LOG_UNIMP, "%s: channel %d: line-offset mode, "
                       "copied as one run\n", TYPE_SSTAR_BDMA, ch);
     }
-    for (uint32_t done = 0; done < size; done += CHUNK) {
-        uint32_t len = MIN(CHUNK, size - done);
-
-        if (!bdma_src(s, r, src_sel, src, done, buf, len)) {
-            qemu_log_mask(LOG_UNIMP, "%s: channel %d: source %d\n",
-                          TYPE_SSTAR_BDMA, ch, src_sel);
-            break;
-        }
-        if (!bdma_dst(s, r, dst_sel, dst, done, buf, len)) {
-            qemu_log_mask(LOG_UNIMP, "%s: channel %d: destination %d\n",
-                          TYPE_SSTAR_BDMA, ch, dst_sel);
-            break;
-        }
-    }
-
     r[REG_CTRL] &= ~CTRL_TRIG;
-    r[REG_STATUS] = (r[REG_STATUS] & ~STATUS_BUSY) | STATUS_DONE;
-    if (r[REG_MISC] & MISC_INT_EN) {
-        r[REG_STATUS] |= STATUS_INT;
+    s->pos[ch] = 0;
+    bdma_run(s, ch);
+}
+
+/* A fire of the FSP has come to wait for its outside bytes */
+static void bdma_fsp_drq(void *opaque, int n, int level)
+{
+    SStarBdmaState *s = opaque;
+
+    for (int ch = 0; level && ch < SSTAR_BDMA_CHANNELS; ch++) {
+        if (s->held[ch]) {
+            bdma_run(s, ch);
+        }
     }
-    bdma_update_irq(s);
 }
 
 static uint64_t sstar_bdma_read(void *opaque, hwaddr addr, unsigned size)
@@ -203,8 +240,12 @@ static void sstar_bdma_write(void *opaque, hwaddr addr, uint64_t value,
     switch (reg) {
     case REG_CTRL:
         r[reg] = v;
-        if (v & CTRL_TRIG) {
-            bdma_run(s, ch);
+        if (v & CTRL_STOP) {
+            /* not confirmed on silicon: no done bit after a stop */
+            s->held[ch] = false;
+            r[REG_STATUS] &= ~STATUS_BUSY;
+        } else if (v & CTRL_TRIG) {
+            bdma_start(s, ch);
         }
         break;
     case REG_STATUS:
@@ -231,6 +272,8 @@ static void sstar_bdma_reset_hold(Object *obj, ResetType type)
     SStarBdmaState *s = SSTAR_BDMA(obj);
 
     memset(s->regs, 0, sizeof(s->regs));
+    memset(s->pos, 0, sizeof(s->pos));
+    memset(s->held, 0, sizeof(s->held));
     bdma_update_irq(s);
 }
 
@@ -242,15 +285,18 @@ static void sstar_bdma_init(Object *obj)
                           TYPE_SSTAR_BDMA, SSTAR_BDMA_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    qdev_init_gpio_in_named(DEVICE(obj), bdma_fsp_drq, "fsp-drq", 1);
 }
 
 static const VMStateDescription vmstate_sstar_bdma = {
     .name = TYPE_SSTAR_BDMA,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_2DARRAY(regs, SStarBdmaState, SSTAR_BDMA_CHANNELS,
                                SSTAR_BDMA_CH_REGS),
+        VMSTATE_UINT32_ARRAY(pos, SStarBdmaState, SSTAR_BDMA_CHANNELS),
+        VMSTATE_BOOL_ARRAY(held, SStarBdmaState, SSTAR_BDMA_CHANNELS),
         VMSTATE_END_OF_LIST()
     }
 };

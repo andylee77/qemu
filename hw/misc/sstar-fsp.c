@@ -656,29 +656,27 @@ static void fsp_trigger(SStarFspState *s)
     fsp_update_irq(s);
     /* not confirmed on silicon: a fire runs whatever CTRL bit 0 holds */
     fsp_run(s, 0, 0);
+    /* A BDMA channel started before the fire has been held for this */
+    for (int i = 0; i < SSTAR_FSP_NUM_DRQ && s->outside_wait; i++) {
+        qemu_irq_pulse(s->drq[i]);
+    }
 }
 
-void sstar_fsp_outside_write(SStarFspState *s, const uint8_t *buf,
-                             uint32_t len)
+uint32_t sstar_fsp_outside_write(SStarFspState *s, const uint8_t *buf,
+                                 uint32_t len)
 {
     uint32_t i;
 
     if (!s->outside_wait) {
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "%s: %" PRIu32 " outside bytes with no fire waiting\n",
-                      TYPE_SSTAR_FSP, len);
-        return;
+        return 0;
     }
     for (i = 0; i < len && s->outside_left; i++, s->outside_left--) {
         flash_xfer(s, buf[i]);
     }
-    if (i < len) {
-        qemu_log_mask(LOG_GUEST_ERROR, "%s: %" PRIu32 " outside bytes "
-                      "beyond the size set\n", TYPE_SSTAR_FSP, len - i);
-    }
     if (!s->outside_left) {
         fsp_run(s, s->resume_cmd, s->resume_byte);
     }
+    return i;
 }
 
 void sstar_fsp_read(SStarFspState *s, uint32_t addr, uint8_t *buf,
@@ -948,6 +946,7 @@ static void sstar_fsp_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->qspi_io);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->window);
     sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
+    qdev_init_gpio_out_named(dev, s->drq, "drq", SSTAR_FSP_NUM_DRQ);
 }
 
 static void sstar_fsp_unrealize(DeviceState *dev)

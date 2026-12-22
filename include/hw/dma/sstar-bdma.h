@@ -33,6 +33,8 @@ struct SStarBdmaState {
     uint64_t imi_base;          /* CPU address of IMI offset 0 */
 
     uint16_t regs[SSTAR_BDMA_CHANNELS][SSTAR_BDMA_CH_REGS];
+    uint32_t pos[SSTAR_BDMA_CHANNELS];  /* bytes moved so far */
+    bool held[SSTAR_BDMA_CHANNELS];     /* started, waiting for the FSP */
 };
 
 #endif /* HW_DMA_SSTAR_BDMA_H */
