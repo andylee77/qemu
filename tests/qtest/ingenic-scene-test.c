@@ -417,14 +417,16 @@ static void test_dg(const void *data)
     qtest_writel(qts, dg, 0x08000800);
     qtest_writel(qts, dg + 4, 0x08000800);
     frame(qts, &f, false);
-    g_assert_cmpint(abs(f.y[at] - (16 + lround((y0 - 16) * 1.3695))), <=, 2);
+    g_assert_cmpint(abs(f.y[at] - (16 + (int)lround((y0 - 16) * 1.3695))),
+                    <=, 2);
     g_assert_cmpint(abs(f.uv[28 * W + 32] - u0), <=, 2);
 
     /* 0.5x and 16x */
     qtest_writel(qts, dg, 0x02000200);
     qtest_writel(qts, dg + 4, 0x02000200);
     frame(qts, &f, false);
-    g_assert_cmpint(abs(f.y[at] - (16 + lround((y0 - 16) * 0.7302))), <=, 2);
+    g_assert_cmpint(abs(f.y[at] - (16 + (int)lround((y0 - 16) * 0.7302))),
+                    <=, 2);
     qtest_writel(qts, dg, 0x40004000);
     qtest_writel(qts, dg + 4, 0x40004000);
     frame(qts, &f, false);
