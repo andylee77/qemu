@@ -30,6 +30,7 @@
 #include "accel/tcg/cpu-ldst-common.h"
 #include "accel/tcg/cpu-mmu-index.h"
 #include "exec/cputlb.h"
+#include "exec/icount.h"
 #include "exec/tb-flush.h"
 #include "system/ramblock.h"
 #include "exec/mmu-access-type.h"
@@ -1241,7 +1242,13 @@ io_prepare(hwaddr *out_offset, CPUState *cpu, CPUTLBEntryFull *full,
     section = full->section;
     mr_offset = full->xlat_offset + addr;
     cpu->mem_io_pc = retaddr;
-    if (!cpu->neg.can_do_io) {
+    /*
+     * A lockless region never changes the address space, so without icount
+     * its access need not end the TB. The microseconds a recompile takes
+     * would reorder two vCPUs' accesses against their RAM stores.
+     */
+    if (!cpu->neg.can_do_io &&
+        (icount_enabled() || !section->mr->lockless_io)) {
         cpu_io_recompile(cpu, retaddr);
     }
 
