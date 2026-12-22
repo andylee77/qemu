@@ -353,6 +353,51 @@ static void test_read_program_erase(void)
     unlink(path);
 }
 
+/*
+ * The extended address register picks the 16 MiB of a 32 MiB part that
+ * the 3-byte commands reach; the part's reset takes it and the write
+ * enable back, when the enable opcode comes straight before.
+ */
+static void test_nor_ear_reset(void)
+{
+    uint8_t wrear[] = { 0xc5, 0x01 }, rdsr = 0x05, sr;
+    uint8_t rsten = 0x66, rst = 0x99, low = 0x5a, high = 0xa5, got;
+    g_autofree char *path = NULL;
+    int fd = g_file_open_tmp("i6c-flash-XXXXXX", &path, NULL);
+    QTestState *qts;
+
+    g_assert(fd >= 0);
+    g_assert_cmpint(ftruncate(fd, 32 * 1024 * 1024), ==, 0);
+    g_assert_cmpint(pwrite(fd, &low, 1, 0x123456), ==, 1);
+    g_assert_cmpint(pwrite(fd, &high, 1, 0x1123456), ==, 1);
+    close(fd);
+    qts = start_flash(path, NULL);
+
+    nor_read(qts, 0x123456, &got, 1);
+    g_assert_cmphex(got, ==, low);
+    nor_wren(qts);
+    nor_cmd(qts, wrear, sizeof(wrear), NULL, 0);
+    nor_read(qts, 0x123456, &got, 1);
+    g_assert_cmphex(got, ==, high);
+
+    /* The reset opcode by itself does nothing */
+    nor_wren(qts);
+    nor_cmd(qts, &rst, 1, NULL, 0);
+    nor_cmd(qts, &rdsr, 1, &sr, 1);
+    g_assert_cmphex(sr & 3, ==, 2);
+    nor_read(qts, 0x123456, &got, 1);
+    g_assert_cmphex(got, ==, high);
+
+    nor_cmd(qts, &rsten, 1, NULL, 0);
+    nor_cmd(qts, &rst, 1, NULL, 0);
+    nor_cmd(qts, &rdsr, 1, &sr, 1);
+    g_assert_cmphex(sr & 3, ==, 0);
+    nor_read(qts, 0x123456, &got, 1);
+    g_assert_cmphex(got, ==, low);
+    qtest_quit(qts);
+    unlink(path);
+}
+
 static void bdma_start(QTestState *qts, int ch, uint16_t sel, uint16_t misc,
                        uint32_t src, uint32_t dst, uint32_t size)
 {
@@ -1183,6 +1228,7 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/nor/sfdp", test_sfdp);
     qtest_add_func("sigmastar-i6c/nor/read-program-erase",
                    test_read_program_erase);
+    qtest_add_func("sigmastar-i6c/nor/ear-reset", test_nor_ear_reset);
     qtest_add_func("sigmastar-i6c/bdma/flash", test_bdma_flash);
     qtest_add_func("sigmastar-i6c/bdma/fill-copy", test_bdma_fill_copy);
     qtest_add_func("sigmastar-i6c/bdma/long", test_bdma_long);

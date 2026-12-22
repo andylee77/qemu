@@ -209,12 +209,20 @@ static int nor_dummy_bytes(uint8_t cmd)
 
 static uint8_t nor_xfer(SStarFspState *s, uint8_t out)
 {
+    uint8_t last = s->cmd;
     uint32_t n;
 
     if (s->pos++ == 0) {
         s->cmd = out;
         s->addr = 0;
         switch (out) {
+        case NOR_RST:
+            /* Only straight after the enable; back to 3-byte addresses */
+            if (last == NOR_RSTEN) {
+                s->wel = false;
+                s->ear = 0;
+            }
+            break;
         case NOR_WREN:
             s->wel = true;
             break;
@@ -1031,6 +1039,7 @@ static void sstar_fsp_reset_hold(Object *obj, ResetType type)
     s->outside_left = 0;
     s->outside_wait = false;
     s->selected = false;
+    s->cmd = 0;
     s->pos = 0;
     s->wel = false;
     s->ear = 0;
