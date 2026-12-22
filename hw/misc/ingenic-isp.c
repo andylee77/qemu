@@ -3431,11 +3431,13 @@ static void isp_unlock(IngenicIspState *s)
 {
     isp_sensors_hold(s);
     s->unlocked = true;
+    s->out_us -= g_get_monotonic_time();
     bql_unlock();
 }
 
 static void isp_relock(IngenicIspState *s)
 {
+    s->out_us += g_get_monotonic_time();
     bql_lock();
     s->unlocked = false;
 }
@@ -11016,7 +11018,7 @@ static void isp_frame_run(IngenicIspVic *v)
     ImageSensorState *sensor = isp_vic_sensor(s, v->n);
     const char *held;
     bool waited = v->waiting;
-    int64_t next, began, now;
+    int64_t next, began, now, host;
 
     if (!(s->vic_running & BIT(v->n)) || s->gated) {
         return;
@@ -11026,6 +11028,8 @@ static void isp_frame_run(IngenicIspVic *v)
         return;
     }
     began = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    host = g_get_monotonic_time();
+    s->out_us = 0;
     next = began + isp_period(s, sensor);
     /*
      * A sensor in standby or without its clock sends nothing, nor does a
@@ -11153,10 +11157,14 @@ static void isp_frame_run(IngenicIspVic *v)
      * after such a frame the next comes no sooner than the work took
      */
     now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    trace_ingenic_isp_frame_time(v->n, began, v->next ? began - v->next : 0,
+                                 now - began, g_get_monotonic_time() - host,
+                                 s->out_us);
     isp_note_late(s, now >= next);
     if (now >= next) {
         next = now + (now - began);
     }
+    v->next = next;
     timer_mod(v->timer, next);
 }
 
@@ -11261,6 +11269,7 @@ static void isp_vic_start(IngenicIspState *s, int vic)
     s->vic_running |= BIT(vic);
     s->vic[vic].served = 0;
     s->vic[vic].polled = 0;
+    s->vic[vic].next = 0;
     if (isp_layout(s)->vic_turns && !vic) {
         /* the driver counts its sensors' frames from 0 as it starts */
         s->core_turn = 0;

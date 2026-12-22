@@ -34,6 +34,7 @@ typedef struct IngenicAvpuDue {
     unsigned core;
     bool armed;                 /* the job's time is to come */
     bool held;                  /* it came, and holds the guest's clock */
+    int64_t t_up;               /* the host time it came at */
 } IngenicAvpuDue;
 
 struct IngenicAvpuClass {

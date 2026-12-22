@@ -74,6 +74,7 @@ typedef struct IngenicIspVic {
     int64_t served;                     /* when the guest served its last */
                                         /* frame behind a MIPI switch */
     int64_t polled;                     /* when it last looked, holding */
+    int64_t next;                       /* when the next frame is due, traced */
     uint32_t sub;                       /* T32: which of its two inputs */
 } IngenicIspVic;
 
@@ -275,6 +276,7 @@ struct IngenicIspState {
     QemuCond idle;                      /* a frame has ended */
     unsigned txn;
     bool unlocked;                      /* a pass runs, the BQL released */
+    int64_t out_us;                     /* a frame's host time so, traced */
     bool flushing;
     GArray *held;                       /* IngenicIspHeld, in arrival order */
     QEMUBH *bh;                         /* runs the frames the timers came */

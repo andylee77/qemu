@@ -223,6 +223,7 @@ struct IngenicAvpuJob {
     int64_t vt_submit;          /* virtual time of the START write */
     int64_t vt_due;             /* silicon-time: when the guest sees it done */
     int64_t t_done;             /* host time the coding ended */
+    int64_t t_up;               /* host time its time was up, 0 before it */
     uint32_t host_delay_ms;     /* tests: the host is this slow */
     QEMUTimer *due;             /* silicon-time: the job's time is up */
     bool coded;                 /* the host has finished coding it */
@@ -502,14 +503,8 @@ static void avpu_block_qps(IngenicAvpuJob *j)
     j->pic.block_qp = j->qps;
 }
 
-static int avpu_work(void *opaque)
+static void avpu_code(IngenicAvpuJob *j)
 {
-    IngenicAvpuJob *j = opaque;
-
-    j->t_start = g_get_monotonic_time();
-    if (j->host_delay_ms) {
-        g_usleep(j->host_delay_ms * 1000);
-    }
     if (j->jpeg) {
         j->codes = ingenic_avpu_jpeg_encode(j->y, j->stride, j->uv,
                                             j->cstride, j->pic.width,
@@ -517,7 +512,7 @@ static int avpu_work(void *opaque)
                                             j->units, j->xdensity,
                                             j->ydensity, j->restart, j->data);
         j->ok = true;
-        return 0;
+        return;
     }
     avpu_block_qps(j);
     if (j->nsl > 1) {
@@ -544,16 +539,29 @@ static int avpu_work(void *opaque)
         for (int i = 0; i < j->nsl; i++) {
             j->sl[i].st = sl[i].st;
         }
-        return 0;
+        return;
     }
     if (j->pic.hevc) {
         j->ok = ingenic_avpu_hevc_encode(j->hevc, &j->pic, j->y, j->uv,
                                          j->stride, j->sl[0].data,
                                          &j->sl[0].st);
-        return 0;
+        return;
     }
     j->ok = ingenic_avpu_h264_encode(j->h264, &j->pic, j->y, j->uv,
                                      j->stride, j->sl[0].data, &j->sl[0].st);
+}
+
+/* On a worker thread, which stamps when the coding ended */
+static int avpu_work(void *opaque)
+{
+    IngenicAvpuJob *j = opaque;
+
+    j->t_start = g_get_monotonic_time();
+    if (j->host_delay_ms) {
+        g_usleep(j->host_delay_ms * 1000);
+    }
+    avpu_code(j);
+    j->t_done = g_get_monotonic_time();
     return 0;
 }
 
@@ -784,6 +792,12 @@ static void avpu_complete(IngenicAvpuJob *j)
 
     trace_ingenic_avpu_done(j->core, j->pic.width, j->pic.height, now,
         now - j->vt_submit, j->t_start - j->t_submit, j->t_done - j->t_start);
+    if (trace_event_get_state_backends(TRACE_INGENIC_AVPU_LATE) && j->t_done) {
+        int64_t host = g_get_monotonic_time();
+
+        trace_ingenic_avpu_late(j->core, j->vt_due ? now - j->vt_due : 0,
+            j->t_up ? host - j->t_up : 0, host - j->t_done);
+    }
     if (j->jpeg) {
         avpu_jpeg_done(s, j);
         return;
@@ -945,6 +959,7 @@ static void avpu_hold_bh(void *opaque)
 /* The job's time is up; held, the guest's clock already waits for it */
 static void avpu_time_up(IngenicAvpuJob *j, bool held)
 {
+    j->t_up = held ? j->s->due[j->core].t_up : g_get_monotonic_time();
     if (j->coded) {
         avpu_complete(j);
         if (held) {
@@ -985,6 +1000,7 @@ static void avpu_due_fire(void *opaque)
         d->armed = false;
         d->held = true;
         avpu_hold();
+        d->t_up = g_get_monotonic_time();
         qemu_bh_schedule(s->due_bh);
     }
     qemu_mutex_unlock(&s->due_lock);
@@ -1070,7 +1086,6 @@ static void avpu_done(void *opaque, int ret)
         avpu_job_free(j);
         return;
     }
-    j->t_done = g_get_monotonic_time();
     j->coded = true;
     if (j->vt_due && !j->late && runstate_is_running() &&
         qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < j->vt_due) {

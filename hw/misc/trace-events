@@ -480,6 +480,7 @@ ingenic_isp_vic_irq(unsigned vic, int level) "VIC %u interrupt %d"
 ingenic_isp_vic(unsigned vic, const char *what) "VIC %u %s"
 ingenic_isp_vic_wait(unsigned vic, const char *why) "VIC %u waits: %s"
 ingenic_isp_frame(unsigned vic, uint32_t frame, unsigned pipe, unsigned input) "VIC %u frame %u: pipeline %u, input %u"
+ingenic_isp_frame_time(unsigned vic, int64_t at_ns, int64_t late_ns, int64_t virt_ns, int64_t host_us, int64_t out_us) "VIC %u: frame at %" PRId64 " ns of virtual time, %" PRId64 " ns late, took %" PRId64 " ns, %" PRId64 " us of host time, %" PRId64 " us of it without the BQL"
 ingenic_isp_chan_push(unsigned pipe, unsigned ch, const char *plane, uint32_t addr, uint32_t queued) "pipeline %u channel %u: %s 0x%08x queued, %u in the FIFO"
 ingenic_isp_chan_done(unsigned pipe, unsigned ch, uint32_t frame, uint32_t y, uint32_t uv) "pipeline %u channel %u: frame %u into 0x%08x 0x%08x"
 ingenic_isp_stall(unsigned pipe, uint32_t frame, const char *why) "pipeline %u: frame %u stalls the MSCA, %s"
@@ -573,6 +574,7 @@ tt_atlantis_prcm_write(uint32_t domain, uint64_t offset, uint64_t data) "domain 
 
 # ingenic-enc-tap.c
 ingenic_avpu_done(unsigned core, unsigned w, unsigned h, int64_t at_ns, int64_t virt_ns, int64_t queued_us, int64_t work_us) "core %u %ux%u: done at %" PRId64 " ns of virtual time, %" PRId64 " ns after START, queued %" PRId64 " us, coded in %" PRId64 " us of host time"
+ingenic_avpu_late(unsigned core, int64_t virt_ns, int64_t up_us, int64_t coded_us) "core %u: interrupt %" PRId64 " ns of virtual time after the job's time, %" PRId64 " us of host time after it, %" PRId64 " us after the coding"
 ingenic_enc_tap_emit(const char *name, int stream, size_t header, size_t data, bool key, int64_t waited) "%s stream %d: %zu header bytes + %zu, key %d, waited %" PRId64 " ms"
 ingenic_enc_tap_drop(const char *name, int stream, size_t len, int why) "%s stream %d: a %zu byte picture dropped, reason %d"
 
