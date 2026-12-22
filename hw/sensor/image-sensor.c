@@ -3800,7 +3800,7 @@ static void image_sensor_draw(ImageSensorState *s, uint64_t frame, uint32_t w,
     }
     if (s->object) {
         /* across and back every 4 seconds, in the ramp's middle */
-        uint32_t side = MAX(h / 6, 4) & ~1;
+        uint32_t side = MIN(MAX(h / 6, 4), MIN(w, h - bars_h)) & ~1;
         uint64_t span = 2 * s->fps, at = t % (2 * span);
         uint32_t ox = (at < span ? at : 2 * span - at) * (w - side) / span;
         uint32_t oy = (bars_h + (h - bars_h - side) / 2) & ~1;
