@@ -301,7 +301,8 @@ static void scl_output(SStarSclState *s)
         }
         luma = g_malloc((size_t)yw * yl);
         uv = g_malloc((size_t)yw * yl / 2);
-        image_sensor_render_planes(sensor, s->frames, yw, yl, luma, uv);
+        /* the sensor's frame number, as the ISP's: a lower one is a restart */
+        image_sensor_render_planes(sensor, sensor->frame, yw, yl, luma, uv);
         trace_sstar_scl_output(port, yw, yl, ya);
         if (!scl_port_is_ring(s, port)) {
             scl_put(s, ya, yp, luma, yw, yl);

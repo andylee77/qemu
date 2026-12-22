@@ -20,7 +20,9 @@
  * raw response (R 144/256, B 105/256 of G: 31, 56, 23), every histogram
  * block is in bin 28. Twice the integration time, or twice the gain,
  * written to the sensor over I2C, doubles the values, until they clip at
- * 255. The histogram's bins sum to the blocks in its window.
+ * 255. The histogram's bins sum to the blocks in its window. A write to
+ * the sensor lands on the same frame with the scaler drawing the picture
+ * too as without it.
  */
 
 #include "qemu/osdep.h"
@@ -34,11 +36,13 @@
 #define ISP(r)              REG(0x1302, (r))
 #define ISP1(r)             REG(0x1303, (r))
 #define STA(r)              REG(0x131B, (r))
+#define PORT1(r)            REG(0x1254, (r))
 
 #define AE_MIU              0x00500000
 #define AWB_MIU             (AE_MIU + 0x1000)
 #define HIST_MIU            (AE_MIU + 0x9700)
 #define AE_MIU2             0x00600000
+#define SCL_MIU             0x00700000
 #define AWB_SIZE            (128 * 90 * 3)
 
 #define MIIC(r)             REG(0x1115, (r))
@@ -230,6 +234,45 @@ static void test_exposure(void)
     qtest_quit(qts);
 }
 
+/* The AE values of @n frames from a doubled gain on, the scaler on or off */
+static void latch_run(bool scl, uint8_t *ae, int n)
+{
+    QTestState *qts = stats_start(",grey=126,motion=off");
+
+    /* The scaler sees fewer frames than the sensor has sent */
+    qtest_clock_step(qts, 10 * FRAME);
+    if (scl) {
+        qtest_writew(qts, ISP(0x03), 1);
+        qtest_writew(qts, PORT1(0x02), 640 / 16);
+        qtest_writew(qts, PORT1(0x03), 352);
+        qtest_writew(qts, PORT1(0x05), 640);
+        qtest_writew(qts, PORT1(0x06), SCL_MIU >> 4 & 0xffff);
+        qtest_writew(qts, PORT1(0x07), SCL_MIU >> 20);
+        qtest_writew(qts, PORT1(0x00), 0x11);
+    }
+    expose(qts, 1100, 64);
+    sensor_write(qts, 0x02b8, 2);
+    for (int i = 0; i < n; i++) {
+        ae[i] = ae_flat(qts, AE_MIU);
+        qtest_clock_step(qts, FRAME);
+    }
+    if (scl) {
+        g_assert_cmpuint(qtest_readb(qts, DRAM + SCL_MIU), !=, 0);
+    }
+    qtest_quit(qts);
+}
+
+static void test_latch(void)
+{
+    uint8_t off[6], on[6];
+
+    latch_run(false, off, ARRAY_SIZE(off));
+    latch_run(true, on, ARRAY_SIZE(on));
+    g_assert_cmpuint(off[0], ==, 56);
+    g_assert_cmpuint(off[5], >, 100);
+    g_assert_cmpmem(on, sizeof(on), off, sizeof(off));
+}
+
 static void test_histogram(void)
 {
     QTestState *qts = stats_start("");
@@ -267,6 +310,7 @@ int main(int argc, char **argv)
 
     qtest_add_func("/sigmastar-i6c/stats/flat", test_flat);
     qtest_add_func("/sigmastar-i6c/stats/exposure", test_exposure);
+    qtest_add_func("/sigmastar-i6c/stats/latch", test_latch);
     qtest_add_func("/sigmastar-i6c/stats/histogram", test_histogram);
 
     return g_test_run();
