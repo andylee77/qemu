@@ -40,6 +40,11 @@
  * DATA_END sets. JOB_START then reads 0 again. The interrupt is high
  * while an event and its enable are both set.
  *
+ * BUSY_DET_ON watches DAT0 and sets BUSY_END once the card is not busy.
+ * It works with a job, or set on its own after one: a driver sends an
+ * R1b command, takes its CMD_END, and only then sets BUSY_DET_ON to wait
+ * for the card. The card here is never busy, so BUSY_END sets at once.
+ *
  * The CIFD path is not modelled. Card detect is the cdz output, low
  * while a card is in. Bus addresses are CPU addresses less 0x20000000.
  */
@@ -269,6 +274,7 @@ static void fcie_write(void *opaque, hwaddr addr, uint64_t value,
     SStarFcieState *s = SSTAR_FCIE(opaque);
     unsigned r = SSTAR_RIU_REG(addr);
     uint16_t v = sstar_riu_slot_write(s->regs[r], addr, size, value);
+    uint16_t set = v & ~s->regs[r];
 
     switch (r) {
     case R_MIE_EVENT:
@@ -281,6 +287,9 @@ static void fcie_write(void *opaque, hwaddr addr, uint64_t value,
         s->regs[r] = v;
         if (v & CTL_JOB_START) {
             fcie_job(s);
+        } else if (set & CTL_BUSY_DET_ON) {
+            /* The card is never busy: not confirmed on silicon */
+            s->regs[R_MIE_EVENT] |= EV_BUSY_END;
         }
         break;
     default:
