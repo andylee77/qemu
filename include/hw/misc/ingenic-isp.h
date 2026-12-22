@@ -300,6 +300,7 @@ struct IngenicIspState {
     uint32_t khz[2], khz_cdr[2];        /* the clocks as the frame began */
     bool khz_ok;
     bool hold_pass;                     /* this frame keeps the BQL */
+    bool from_loop;                     /* it is the main loop's own */
     uint32_t hold_left;                 /* frames that will, after late ones */
     uint16_t late_hist;                 /* the last frames', late or not */
     /* tests: x-poke, x-pass-delay-ms, x-act, and what they counted */

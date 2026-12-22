@@ -3237,6 +3237,15 @@ static bool isp_ldc_on(IngenicIspState *s, unsigned pipe, uint32_t *w,
  * took it meanwhile: the frame's own code holds the BQL whenever it runs.
  * Outside a frame (txn 0) a pass keeps the BQL, as on a layout without the
  * flag.
+ *
+ * So does the whole of a frame that a register access runs, the one a VIC's
+ * start or the ISP's clock coming back begins with. QEMU refuses any other
+ * access to a device while one is under way (mem_reentrancy_guard), which
+ * for a vCPU's is a bus error, and the BQL is all that keeps another vCPU
+ * from making one: to the ISP, or to the CPM for the clock. Only the frames
+ * that the main loop runs on its own release it (s->from_loop), and their
+ * bottom half is the iohandler context's, because the main one's also run in
+ * an access of a device that waits for its block backend (aio_poll()).
  */
 #define ISP_BANDS           4
 #define ISP_LATE_FRAMES     16      /* the frames whose lateness is kept */
@@ -3359,10 +3368,12 @@ static void isp_note_late(IngenicIspState *s, bool late)
 static void isp_txn_begin(IngenicIspState *s)
 {
     const IngenicIspLayout *l = isp_layout(s);
+    /* a qtest's accesses are the main loop's too: its frames may release it */
+    bool own = s->from_loop || (qtest_driver() && !current_cpu);
 
     if (!s->txn++ && isp_unlocks(s)) {
-        s->hold_pass = s->hold_left > 0;
-        if (s->hold_pass && !--s->hold_left) {
+        s->hold_pass = !own || s->hold_left > 0;
+        if (s->hold_left > 0 && !--s->hold_left) {
             s->late_hist = 0;
         }
         s->khz_cdr[0] = l->scdr ?: l->ispcdr;
@@ -11267,7 +11278,11 @@ static void isp_frame_timer(void *opaque)
 
 static void isp_run_due(IngenicIspState *s)
 {
-    while (s->due && !s->unlocked) {
+    if (s->unlocked) {
+        return;
+    }
+    s->from_loop = true;
+    while (s->due) {
         unsigned n = ctz32(s->due);
 
         s->due &= ~BIT(n);
@@ -11277,6 +11292,7 @@ static void isp_run_due(IngenicIspState *s)
             isp_core_kick(s);
         }
     }
+    s->from_loop = false;
 }
 
 static void isp_due_bh(void *opaque)
@@ -13004,7 +13020,7 @@ static void ingenic_isp_init(Object *obj)
     s->late_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_late_timer, s);
     s->start_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_start_timer, s);
     s->start_at = -1;
-    s->bh = qemu_bh_new(isp_due_bh, s);
+    s->bh = aio_bh_new(iohandler_get_aio_context(), isp_due_bh, s);
     qdev_init_gpio_out_named(DEVICE(obj), s->ivdc_frame, "ivdc-frame",
                              INGENIC_ISP_SENSORS);
     qdev_init_gpio_out_named(DEVICE(obj), &s->ldc_irq, "ldc-irq", 1);
