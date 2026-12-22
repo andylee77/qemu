@@ -288,6 +288,12 @@ static int32_t sext(uint32_t v, int bits)
     return (int32_t)(v << (32 - bits)) >> (32 - bits);
 }
 
+/* The low @bits bits of @v; @bits may be 0 */
+static uint32_t low_bits(uint32_t v, int bits)
+{
+    return v & ((1u << bits) - 1);
+}
+
 /* The settings of an encode, from an EL150 entry's command words */
 static void avpu_decode_el150(IngenicAvpuJob *j)
 {
@@ -307,7 +313,7 @@ static void avpu_decode_el150(IngenicAvpuJob *j)
     pic->chroma_qp_offset = sext(extract32(w[3], 0, 5), 5);
     pic->cr_qp_offset = sext(extract32(w[3], 8, 5), 5);
     pic->hdr_tail_bits = extract32(w[0x1e], 24, 5);
-    pic->hdr_tail = w[0x1f] & MAKE_64BIT_MASK(0, pic->hdr_tail_bits);
+    pic->hdr_tail = low_bits(w[0x1f], pic->hdr_tail_bits);
     pic->beta_div2 = sext(extract32(w[4], 0, 5), 5);
     pic->alpha_c0_div2 = sext(extract32(w[4], 8, 6), 6);
     pic->no_deblock = extract32(w[4], 18, 1);
@@ -386,7 +392,7 @@ static void avpu_decode_el200(IngenicAvpuJob *j)
     pic->chroma_qp_offset = sext(extract32(w[24], 0, 5), 5);
     pic->cr_qp_offset = sext(extract32(w[24], 8, 5), 5);
     pic->hdr_tail_bits = extract32(e[5], 24, 5);
-    pic->hdr_tail = e[5] & MAKE_64BIT_MASK(0, pic->hdr_tail_bits);
+    pic->hdr_tail = low_bits(e[5], pic->hdr_tail_bits);
     pic->beta_div2 = sext(extract32(w[25], 0, 5), 5);
     pic->alpha_c0_div2 = sext(extract32(w[25], 8, 6), 6);
     pic->auto_qp = extract32(w[152], 1, 1);
@@ -1323,7 +1329,7 @@ static void avpu_slice_el150(AvpuSlice *sl, const uint32_t *w)
     sl->room = w[0x33];
     sl->size = w[0x31];
     sl->hdr_tail_bits = extract32(w[0x1e], 24, 5);
-    sl->hdr_tail = w[0x1f] & MAKE_64BIT_MASK(0, sl->hdr_tail_bits);
+    sl->hdr_tail = low_bits(w[0x1f], sl->hdr_tail_bits);
 }
 
 /*
@@ -1344,7 +1350,7 @@ static void avpu_slice_el200(AvpuSlice *sl, const uint32_t *w)
     sl->offset = w[0x8c];
     sl->room = w[0x8d];
     sl->hdr_tail_bits = extract32(w[0x800 / 4 + 5], 24, 5);
-    sl->hdr_tail = w[0x800 / 4 + 5] & MAKE_64BIT_MASK(0, sl->hdr_tail_bits);
+    sl->hdr_tail = low_bits(w[0x800 / 4 + 5], sl->hdr_tail_bits);
 }
 
 /*
