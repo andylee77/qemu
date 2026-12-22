@@ -57,7 +57,9 @@
  * a width and lines is written, through the MIU MMU's view of memory, at
  * each frame's end; its chroma block too if that is enabled. The jobs
  * write a port's blocks and set their enables for the frame they wait
- * for, and clear the enables of a port that has no buffer for it. The
+ * for, and clear the enables of a port that has no buffer for it. A port
+ * wider or taller than 8192, what the encoders take, is left unwritten
+ * and logged: that limit is this model's, not the hardware's. The
  * frame ports (raptor's JPEG snapshot takes port 1) get each frame the
  * job gives them whole, in the buffer its blocks name.
  *
@@ -117,6 +119,9 @@
 #define P_RING_LEN_HI   0x19
 #define P_RING_LAST_LO  0x1c
 #define P_RING_LAST_HI  0x1d
+
+/* The largest picture drawn: the JPE's and the encoder's own limit */
+#define MAX_SIDE        8192
 
 static const uint8_t top_mask_reg[SSTAR_SCL_INSTANCES] = {
     0x20, 0x22, 0x28, 0x2a,
@@ -297,6 +302,12 @@ static void scl_output(SStarSclState *s)
         yw &= ~1u;
         yl &= ~1u;
         if (yw < 2 || yl < 2) {
+            continue;
+        }
+        if (yw > MAX_SIDE || yl > MAX_SIDE) {
+            qemu_log_mask(LOG_GUEST_ERROR, "sstar-scl: port %d: %ux%u is "
+                          "over %u a side, not written\n", port, yw, yl,
+                          MAX_SIDE);
             continue;
         }
         luma = g_malloc((size_t)yw * yl);

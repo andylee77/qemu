@@ -351,6 +351,48 @@ static void test_frame_port(void)
     qtest_quit(qts);
 }
 
+/* Port 1's luma block at @w x @h, no chroma */
+static void size_port(QTestState *qts, int w, int h)
+{
+    qtest_writew(qts, PORT(1, 0x02), DIV_ROUND_UP(w, 16));
+    qtest_writew(qts, PORT(1, 0x03), h);
+    qtest_writew(qts, PORT(1, 0x05), w);
+    qtest_writew(qts, PORT(1, 0x06), OUT_Y >> 4 & 0xffff);
+    qtest_writew(qts, PORT(1, 0x07), OUT_Y >> 20);
+    qtest_writew(qts, PORT(1, 0x00), PORT_EN);
+}
+
+/*
+ * A port at the largest size is written, one past it either way is not,
+ * and the frames go on
+ */
+static void test_size_limit(void)
+{
+    QTestState *qts = video_start();
+    static const struct {
+        int w, h;
+        bool written;
+    } t[] = {
+        { 8194, 16, false }, { 16, 8194, false }, { 65534, 65534, false },
+        { 8192, 16, true }, { 16, 8192, true },
+    };
+
+    qtest_clock_step(qts, 101 * MS);
+    for (int i = 0; i < ARRAY_SIZE(t); i++) {
+        size_port(qts, t[i].w, t[i].h);
+        qtest_memset(qts, DRAM + OUT_Y, 0xaa, 64);
+        clear_all(qts);
+        qtest_clock_step(qts, FRAME);
+        g_assert_cmphex(qtest_readw(qts, SCL_IRQ(SCL_STATUS)) & 4, ==, 4);
+        if (t[i].written) {
+            g_assert_cmphex(qtest_readb(qts, DRAM + OUT_Y), !=, 0xaa);
+        } else {
+            g_assert_cmphex(qtest_readb(qts, DRAM + OUT_Y), ==, 0xaa);
+        }
+    }
+    qtest_quit(qts);
+}
+
 /*
  * A ring shallower than the frame (port 0, bit 15): 8 lines of luma below
  * the chroma block, 4 of chroma below block 2. The frame's lines go round
@@ -495,6 +537,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/video/cmdq_trigger", test_cmdq_trigger);
     qtest_add_func("/sigmastar-i6c/video/output", test_output);
     qtest_add_func("/sigmastar-i6c/video/frame_port", test_frame_port);
+    qtest_add_func("/sigmastar-i6c/video/size_limit", test_size_limit);
     qtest_add_func("/sigmastar-i6c/video/ring", test_ring);
     qtest_add_func("/sigmastar-i6c/video/ring_flag", test_ring_flag);
     qtest_add_func("/sigmastar-i6c/video/statistics", test_statistics);
