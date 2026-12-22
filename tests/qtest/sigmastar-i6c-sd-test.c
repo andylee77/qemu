@@ -12,7 +12,9 @@
  * low on pad 22; a command goes out from the CFIFO with its response
  * back there and CMD_END, and the interrupt follows the enables; the
  * card is brought up and two blocks are read by DMA, then by an ADMA
- * table, then one is written and read back. With no card, the pad
+ * table, then one is written and read back. A write of several blocks
+ * ends as the vendor driver ends it: CMD12 by itself, then the busy
+ * detection turned on, which raises BUSY_END. With no card, the pad
  * reads high and a command ends with CMD_NORSP and ERR_STS.
  */
 
@@ -45,12 +47,14 @@
 #define EV_DATA_END         0x01
 #define EV_CMD_END          0x02
 #define EV_ERR_STS          0x04
+#define EV_BUSY_END         0x10
 #define CTL_RSP_EN          0x0002
 #define CTL_CMD_EN          0x0004
 #define CTL_DTRX_EN         0x0008
 #define CTL_JOB_DIR         0x0010
 #define CTL_ADMA_EN         0x0020
 #define CTL_JOB_START       0x0040
+#define CTL_BUSY_DET_ON     0x0100
 #define STS_CMD_NORSP       0x0008
 #define STS_DAT0            0x0100
 
@@ -218,6 +222,69 @@ static void test_card(void)
     qtest_quit(qts);
 }
 
+/*
+ * CMD25 of two blocks from a two-entry ADMA table, stopped with CMD12.
+ * The busy detection is set on its own once the command is done, with no
+ * job started.
+ */
+static void test_write_stop(void)
+{
+    QTestState *qts = sd_start(true);
+    uint8_t data[2 * BLK], got[2 * BLK];
+    uint16_t ctl, ev;
+
+    for (int i = 0; i < sizeof(data); i++) {
+        data[i] = 0x5a ^ (i * 3);
+    }
+    sd_card_up(qts);
+    qtest_memwrite(qts, DRAM + BUF, data, BLK);
+    qtest_memwrite(qts, DRAM + BUF + 0x2000, data + BLK, BLK);
+    for (int i = 0; i < 2; i++) {
+        qtest_writel(qts, DRAM + ADMA_TABLE + i * 16, 1 << 16 | i);
+        qtest_writel(qts, DRAM + ADMA_TABLE + i * 16 + 4, BUF + i * 0x2000);
+        qtest_writel(qts, DRAM + ADMA_TABLE + i * 16 + 8, BLK);
+        qtest_writel(qts, DRAM + ADMA_TABLE + i * 16 + 12, 0);
+    }
+    qtest_writew(qts, FCIE(DMA_ADDR_L), ADMA_TABLE & 0xffff);
+    qtest_writew(qts, FCIE(DMA_ADDR_H), ADMA_TABLE >> 16);
+    qtest_writew(qts, FCIE(DMA_LEN_L), 0x10);
+    qtest_writew(qts, FCIE(DMA_LEN_H), 0);
+    qtest_writew(qts, FCIE(JOB_BLK_CNT), 1);
+    qtest_writew(qts, FCIE(BLK_SIZE), BLK);
+    g_assert_cmphex(sd_job(qts, 25, 20 * BLK, 5, CTL_JOB_DIR | CTL_ADMA_EN),
+                    ==, EV_CMD_END);
+    qtest_writew(qts, FCIE(SD_CTL), CTL_DTRX_EN | CTL_JOB_DIR | CTL_ADMA_EN |
+                 CTL_JOB_START);
+    g_assert_cmphex(qtest_readw(qts, FCIE(MIE_EVENT)), ==, EV_DATA_END);
+    qtest_writew(qts, FCIE(MIE_EVENT), EV_DATA_END);
+
+    g_assert_cmphex(sd_job(qts, 12, 0, 5, 0), ==, EV_CMD_END);
+    g_assert_cmphex(qtest_readw(qts, FCIE(MIE_EVENT)), ==, 0);
+    qtest_writew(qts, FCIE(MIE_INT_EN), EV_BUSY_END);
+    g_assert_false(qtest_get_irq(qts, SPI_IRQ(FCIE_LINE)));
+    ctl = qtest_readw(qts, FCIE(SD_CTL));
+    qtest_writew(qts, FCIE(SD_CTL), ctl | CTL_BUSY_DET_ON);
+    g_assert_cmphex(qtest_readw(qts, FCIE(MIE_EVENT)), ==, EV_BUSY_END);
+    g_assert_true(qtest_get_irq(qts, SPI_IRQ(FCIE_LINE)));
+    /* A W1C clears it, and turning the detection off leaves it clear */
+    qtest_writew(qts, FCIE(MIE_EVENT), EV_BUSY_END);
+    qtest_writew(qts, FCIE(SD_CTL), ctl);
+    g_assert_cmphex(qtest_readw(qts, FCIE(MIE_EVENT)), ==, 0);
+    g_assert_false(qtest_get_irq(qts, SPI_IRQ(FCIE_LINE)));
+    qtest_writew(qts, FCIE(MIE_INT_EN), 0);
+
+    qtest_writew(qts, FCIE(DMA_ADDR_L), BUF & 0xffff);
+    qtest_writew(qts, FCIE(DMA_ADDR_H), BUF >> 16);
+    qtest_writew(qts, FCIE(DMA_LEN_L), 2 * BLK);
+    qtest_writew(qts, FCIE(JOB_BLK_CNT), 2);
+    ev = sd_job(qts, 18, 20 * BLK, 5, CTL_DTRX_EN);
+    g_assert_cmphex(ev, ==, EV_CMD_END | EV_DATA_END);
+    sd_job(qts, 12, 0, 5, 0);
+    qtest_memread(qts, DRAM + BUF, got, sizeof(got));
+    g_assert_cmpmem(got, sizeof(got), data, sizeof(data));
+    qtest_quit(qts);
+}
+
 static void test_no_card(void)
 {
     QTestState *qts = sd_start(false);
@@ -248,6 +315,7 @@ int main(int argc, char **argv)
 
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("sigmastar-i6c/sd/card", test_card);
+    qtest_add_func("sigmastar-i6c/sd/write-stop", test_write_stop);
     qtest_add_func("sigmastar-i6c/sd/no-card", test_no_card);
     ret = g_test_run();
 
