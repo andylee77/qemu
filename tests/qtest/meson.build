@@ -223,7 +223,7 @@ qtests_mipsel = qtests_mips + \
     'ingenic-aic-burst-test',
     'ingenic-hash-test', 'ingenic-rsa-test',
     'ingenic-dtrng-test', 'ingenic-gpio-i2c-test', 'ingenic-gpio-stepper-test', 'ingenic-i2c-periph-test', 'ingenic-motor-chips-test',
-    'ingenic-t40-nor-test', 'ingenic-t40-cpu1-test',
+    'ingenic-t40-nor-test', 'ingenic-t40-cpu1-test', 'ingenic-uart-smp-test',
     'ingenic-lzma-uimage-test', 'ingenic-lzma-irq-test', 'ingenic-lzma-t23-test', 'ingenic-sfc-nor-test',
     'tmag5273-test', 'ltr308als-test'] : [])
 qtests_mips64 = qtests_mips

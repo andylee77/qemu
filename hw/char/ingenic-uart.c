@@ -702,7 +702,7 @@ static void uart_write_fcr(IngenicUartState *s, uint8_t val)
 }
 
 static void uart_write(void *opaque, hwaddr addr, uint64_t val64,
-                       unsigned size)
+                       bool ier_stored)
 {
     IngenicUartState *s = opaque;
     uint32_t val = val64;
@@ -721,14 +721,16 @@ static void uart_write(void *opaque, hwaddr addr, uint64_t val64,
         }
         break;
     case UART_IER:
-        if (s->lcr & LCR_DLAB) {
+        if (!ier_stored && (s->lcr & LCR_DLAB)) {
             uart_r34_settle(s);
             s->divider = deposit32(s->divider, 8, 8, val);
             uart_update_params(s);
             uart_tx_kick(s);
             qemu_chr_fe_accept_input(&s->chr);
         } else {
-            /* the bus handler stored s->ier when the write arrived */
+            if (!ier_stored) {
+                qatomic_set(&s->ier, val & 0x1f);
+            }
             uart_update_irq(s);
         }
         break;
@@ -796,7 +798,11 @@ static void uart_write(void *opaque, hwaddr addr, uint64_t val64,
  * disagree (the transmit data request enable of the console goes off
  * while the shadow says on, and only a received byte moves the console
  * on). On silicon the writes reach the UART in the order the cores issue
- * them, so IER takes its value here, as the write arrives.
+ * them (a T41NQ console took a million one-byte writes from the other core
+ * without a stall), so IER takes its value here, as the write arrives. The
+ * region being lockless also keeps TCG from leaving the block between the
+ * shadow's store and this one. A vCPU thread the host stops right there
+ * can still land its write late.
  */
 static uint64_t uart_bus_read(void *opaque, hwaddr addr, unsigned size)
 {
@@ -819,15 +825,18 @@ static void uart_bus_write(void *opaque, hwaddr addr, uint64_t val,
 {
     IngenicUartState *s = opaque;
     bool locked = bql_locked();
+    /* The other vCPU may flip DLAB while this one waits for the BQL */
+    bool ier = addr == UART_IER && !qatomic_read(&s->gated) &&
+               !(qatomic_read(&s->lcr) & LCR_DLAB);
 
-    if (addr == UART_IER && !s->gated && !(s->lcr & LCR_DLAB)) {
+    if (ier) {
         qatomic_set(&s->ier, val & 0x1f);
     }
     if (!locked) {
         bql_lock();
     }
     if (!s->gated) {
-        uart_write(opaque, addr, val, size);
+        uart_write(opaque, addr, val, ier);
     }
     if (!locked) {
         bql_unlock();
@@ -856,7 +865,7 @@ static void uart_boot_state(IngenicUartState *s)
     };
 
     for (int i = 0; i < ARRAY_SIZE(seq); i++) {
-        uart_write(s, seq[i].off, seq[i].val, 4);
+        uart_write(s, seq[i].off, seq[i].val, false);
     }
 }
 
