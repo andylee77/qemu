@@ -310,7 +310,9 @@ static void command(Host *h, uint32_t cmd, const uint32_t *a, unsigned n,
             /* zt_rx_cmd_check */
             g_assert_cmpuint(len, ==, 16 + (lduw_le_p(u + 4) & 0x3fff));
             g_assert_cmpuint(len, ==, 16 + 8 + 4 * rn);
-            memcpy(r, u + 24, 4 * rn);
+            if (rn) {
+                memcpy(r, u + 24, 4 * rn);
+            }
             return;
         }
     }
