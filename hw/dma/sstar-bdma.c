@@ -10,13 +10,21 @@
  * Each channel, 0x80 bytes apart, moves a byte count from a source to a
  * destination when its trigger bit is written, and then sets its done
  * bit, and its interrupt bit if enabled. The group has one interrupt
- * line, high while any channel's interrupt bit is set. A transfer here
- * completes at once, but for one to the FSP: that moves only the bytes a
- * waiting fire asks for, and stays busy, with no done bit, until a fire
- * has taken them all. So a driver may start the channel before or after
- * it triggers the FSP. A held transfer ends with no done bit on the
- * channel's stop bit, on a 1 to its busy bit, when a channel of either
- * group starts a new one to the FSP, and on the FSP's reset bit.
+ * line, high while any channel's interrupt bit is set.
+ *
+ * The byte count is a 32-bit register, and nothing known limits it below
+ * that. So the first SLICE bytes move in the write that starts the
+ * transfer, and the rest a slice at a time from a timer, the channel busy
+ * until the last: a short one is over at once, and a long one never holds
+ * the machine. A transfer to the FSP moves only the bytes a waiting fire
+ * asks for, and stays busy, with no done bit, until a fire has taken them
+ * all. So a driver may start the channel before or after it triggers the
+ * FSP.
+ *
+ * Either ends with no done bit on the channel's stop bit and on a 1 to its
+ * busy bit, and starts over on a new trigger. One held for the FSP ends as
+ * well when a channel of either group starts a new one to the FSP, and on
+ * the FSP's reset bit.
  *
  * Endpoints: the MIU/IMI ports (DRAM, or the IMI SRAM as the port's
  * memory select says), a 32-bit pattern fill, the SPI flash read path
@@ -28,6 +36,7 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/units.h"
 #include "qapi/error.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
@@ -71,6 +80,9 @@
 #define PORT_IMI            2
 
 #define CHUNK               4096
+/* A slice takes a few milliseconds at most; the pause lets the CPU in */
+#define SLICE               (64 * KiB)
+#define PAUSE_NS            (50 * SCALE_US)
 
 static void bdma_update_irq(SStarBdmaState *s)
 {
@@ -98,12 +110,13 @@ static hwaddr bdma_port_addr(SStarBdmaState *s, uint16_t *r, int sel,
 }
 
 /*
- * Give up a transfer held for the FSP: idle, and no done bit (not
- * confirmed on silicon)
+ * Give up a transfer that waits, for the FSP or for its next slice: idle,
+ * and no done bit (not confirmed on silicon)
  */
 static void bdma_drop(SStarBdmaState *s, int ch)
 {
     s->held[ch] = false;
+    timer_del(&s->ch[ch].timer);
     s->regs[ch][REG_STATUS] &= ~STATUS_BUSY;
 }
 
@@ -160,7 +173,7 @@ static bool bdma_dst(SStarBdmaState *s, uint16_t *r, int sel, uint32_t addr,
     }
 }
 
-/* Run a channel on from where it is */
+/* Run a channel on from where it is, for a slice */
 static void bdma_run(SStarBdmaState *s, int ch)
 {
     uint16_t *r = s->regs[ch];
@@ -170,14 +183,22 @@ static void bdma_run(SStarBdmaState *s, int ch)
     uint32_t dst = r[REG_DST_L] | r[REG_DST_H] << 16;
     uint32_t size = r[REG_SIZE_L] | r[REG_SIZE_H] << 16;
     uint8_t buf[CHUNK];
-    bool fresh = !s->pos[ch];
+    uint32_t start = s->pos[ch];
+    bool fresh = !start;
 
     s->held[ch] = false;
+    timer_del(&s->ch[ch].timer);
     while (s->pos[ch] < size) {
         uint32_t done = s->pos[ch];
         uint32_t len = MIN(CHUNK, size - done);
         uint32_t taken;
 
+        if (done - start >= SLICE) {
+            r[REG_STATUS] |= STATUS_BUSY;
+            timer_mod(&s->ch[ch].timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + PAUSE_NS);
+            return;
+        }
         if (!bdma_src(s, r, src_sel, src, done, buf, len)) {
             qemu_log_mask(LOG_UNIMP, "%s: channel %d: source %d\n",
                           TYPE_SSTAR_BDMA, ch, src_sel);
@@ -209,6 +230,13 @@ static void bdma_run(SStarBdmaState *s, int ch)
     bdma_update_irq(s);
 }
 
+static void bdma_timer(void *opaque)
+{
+    SStarBdmaChannel *c = opaque;
+
+    bdma_run(c->group, c - c->group->ch);
+}
+
 static void bdma_start(SStarBdmaState *s, int ch)
 {
     uint16_t *r = s->regs[ch];
@@ -223,8 +251,8 @@ static void bdma_start(SStarBdmaState *s, int ch)
     }
     /* not confirmed on silicon: a start clears the last transfer's done bit */
     r[REG_STATUS] &= ~STATUS_DONE;
+    bdma_drop(s, ch);
     s->pos[ch] = 0;
-    s->held[ch] = false;
     if (s->fsp && extract32(r[REG_SEL], 8, 4) == SEL_FSP) {
         /* One channel feeds the FSP at a time (not confirmed on silicon) */
         sstar_fsp_outside_claim(s->fsp);
@@ -320,7 +348,9 @@ static void sstar_bdma_reset_hold(Object *obj, ResetType type)
 
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->pos, 0, sizeof(s->pos));
-    memset(s->held, 0, sizeof(s->held));
+    for (int ch = 0; ch < SSTAR_BDMA_CHANNELS; ch++) {
+        bdma_drop(s, ch);
+    }
     bdma_update_irq(s);
 }
 
@@ -334,17 +364,43 @@ static void sstar_bdma_init(Object *obj)
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     qdev_init_gpio_in_named(DEVICE(obj), bdma_fsp_drq, "fsp-drq", 1);
     qdev_init_gpio_in_named(DEVICE(obj), bdma_fsp_drop, "fsp-drop", 1);
+    for (int ch = 0; ch < SSTAR_BDMA_CHANNELS; ch++) {
+        s->ch[ch].group = s;
+        timer_init_ns(&s->ch[ch].timer, QEMU_CLOCK_VIRTUAL, bdma_timer,
+                      &s->ch[ch]);
+    }
 }
+
+static void sstar_bdma_finalize(Object *obj)
+{
+    SStarBdmaState *s = SSTAR_BDMA(obj);
+
+    for (int ch = 0; ch < SSTAR_BDMA_CHANNELS; ch++) {
+        timer_del(&s->ch[ch].timer);
+    }
+}
+
+static const VMStateDescription vmstate_sstar_bdma_channel = {
+    .name = "sstar-bdma-channel",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER(timer, SStarBdmaChannel),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static const VMStateDescription vmstate_sstar_bdma = {
     .name = TYPE_SSTAR_BDMA,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_2DARRAY(regs, SStarBdmaState, SSTAR_BDMA_CHANNELS,
                                SSTAR_BDMA_CH_REGS),
         VMSTATE_UINT32_ARRAY(pos, SStarBdmaState, SSTAR_BDMA_CHANNELS),
         VMSTATE_BOOL_ARRAY(held, SStarBdmaState, SSTAR_BDMA_CHANNELS),
+        VMSTATE_STRUCT_ARRAY(ch, SStarBdmaState, SSTAR_BDMA_CHANNELS, 1,
+                             vmstate_sstar_bdma_channel, SStarBdmaChannel),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -371,6 +427,7 @@ static const TypeInfo sstar_bdma_type_info = {
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(SStarBdmaState),
     .instance_init = sstar_bdma_init,
+    .instance_finalize = sstar_bdma_finalize,
     .class_init = sstar_bdma_class_init,
 };
 

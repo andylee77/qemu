@@ -11,6 +11,7 @@
 
 #include "hw/core/sysbus.h"
 #include "hw/misc/sstar-fsp.h"
+#include "qemu/timer.h"
 #include "qom/object.h"
 
 #define TYPE_SSTAR_BDMA "sstar-bdma"
@@ -20,6 +21,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(SStarBdmaState, SSTAR_BDMA)
 #define SSTAR_BDMA_CH_STRIDE    0x80
 #define SSTAR_BDMA_CH_REGS      (SSTAR_BDMA_CH_STRIDE / 4)
 #define SSTAR_BDMA_SIZE         (SSTAR_BDMA_CHANNELS * SSTAR_BDMA_CH_STRIDE)
+
+typedef struct SStarBdmaChannel {
+    SStarBdmaState *group;
+    QEMUTimer timer;            /* a long transfer's next slice */
+} SStarBdmaChannel;
 
 struct SStarBdmaState {
     /*< private >*/
@@ -35,6 +41,7 @@ struct SStarBdmaState {
     uint16_t regs[SSTAR_BDMA_CHANNELS][SSTAR_BDMA_CH_REGS];
     uint32_t pos[SSTAR_BDMA_CHANNELS];  /* bytes moved so far */
     bool held[SSTAR_BDMA_CHANNELS];     /* started, waiting for the FSP */
+    SStarBdmaChannel ch[SSTAR_BDMA_CHANNELS];
 };
 
 #endif /* HW_DMA_SSTAR_BDMA_H */

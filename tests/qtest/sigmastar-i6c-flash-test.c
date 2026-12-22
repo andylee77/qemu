@@ -21,6 +21,7 @@
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
 #include "libqtest.h"
+#include "sigmastar-i6c-migrate.h"
 
 #define RIU                 0x1F000000
 #define REG(bank, r)        (RIU + (bank) * 0x200 + (r) * 4)
@@ -439,6 +440,86 @@ static void test_bdma_fill_copy(void)
     g_assert_cmphex(qtest_readw(qts, REG(0x100b, 0x01)) & BDMA_DONE, ==,
                     BDMA_DONE);
     g_assert_cmphex(qtest_readl(qts, DRAM + 0x00400000), ==, 0xdeadbeef);
+    qtest_quit(qts);
+}
+
+/*
+ * A copy of 1 MiB goes on after the write that starts it: busy, with no
+ * done or interrupt bit, until its last byte
+ */
+#define LONG_SRC            0x00800000
+#define LONG_DST            0x00a00000
+#define LONG_LEN            (1024 * 1024)
+
+static void long_copy_start(QTestState *qts, const uint8_t *data)
+{
+    qtest_memwrite(qts, DRAM + LONG_SRC, data, LONG_LEN);
+    qtest_memset(qts, DRAM + LONG_DST, 0, LONG_LEN + 1);
+    bdma_start(qts, 0, 0x4140, 0x0002, LONG_SRC, LONG_DST, LONG_LEN);
+    g_assert_cmphex(qtest_readw(qts, BDMA(0, BDMA_STATUS)), ==, BDMA_BUSY);
+    g_assert_cmphex(qtest_readb(qts, DRAM + LONG_DST + LONG_LEN / 4), ==, 0);
+}
+
+static void long_copy_check(QTestState *qts, const uint8_t *data)
+{
+    g_autofree uint8_t *got = g_malloc(LONG_LEN);
+
+    qtest_clock_step(qts, 100 * 1000 * 1000);
+    g_assert_cmphex(qtest_readw(qts, BDMA(0, BDMA_STATUS)), ==,
+                    BDMA_DONE | BDMA_INT);
+    qtest_memread(qts, DRAM + LONG_DST, got, LONG_LEN);
+    g_assert_cmpmem(got, LONG_LEN, data, LONG_LEN);
+    g_assert_cmphex(qtest_readb(qts, DRAM + LONG_DST + LONG_LEN), ==, 0);
+    qtest_writew(qts, BDMA(0, BDMA_STATUS), BDMA_DONE | BDMA_INT);
+}
+
+static void long_copy_dropped(QTestState *qts)
+{
+    qtest_clock_step(qts, 100 * 1000 * 1000);
+    g_assert_cmphex(qtest_readw(qts, BDMA(0, BDMA_STATUS)), ==, 0);
+    g_assert_cmphex(qtest_readb(qts, DRAM + LONG_DST + LONG_LEN - 1), ==, 0);
+}
+
+static void test_bdma_long(void)
+{
+    QTestState *qts = qtest_init("-machine ssc377d");
+    g_autofree uint8_t *data = g_malloc(LONG_LEN);
+
+    for (int i = 0; i < LONG_LEN; i++) {
+        data[i] = (i * 5 + (i >> 12)) | 1;
+    }
+    long_copy_start(qts, data);
+    long_copy_check(qts, data);
+
+    /* The stop bit, a 1 to the busy bit and a reset give it up */
+    long_copy_start(qts, data);
+    qtest_writew(qts, BDMA(0, BDMA_CTRL), 0x10);
+    long_copy_dropped(qts);
+    long_copy_start(qts, data);
+    qtest_writew(qts, BDMA(0, BDMA_STATUS), BDMA_BUSY);
+    long_copy_dropped(qts);
+    long_copy_start(qts, data);
+    qtest_system_reset(qts);
+    long_copy_dropped(qts);
+
+    /* A new trigger starts over; another channel's does not disturb it */
+    long_copy_start(qts, data);
+    bdma_start(qts, 0, 0x4140, 0x0002, LONG_SRC, LONG_DST + 0x200000, 0x40);
+    g_assert_cmphex(qtest_readw(qts, BDMA(0, BDMA_STATUS)), ==,
+                    BDMA_DONE | BDMA_INT);
+    qtest_writew(qts, BDMA(0, BDMA_STATUS), BDMA_DONE | BDMA_INT);
+    long_copy_dropped(qts);
+    long_copy_start(qts, data);
+    bdma_start(qts, 1, 0x4140, 0, LONG_SRC, LONG_DST + 0x200000, 0x40);
+    bdma_wait(qts, 1);
+    long_copy_check(qts, data);
+
+    /* Saved in the middle, it goes on in the machine that loads it */
+    long_copy_start(qts, data);
+    qts = i6c_migrate(qts, "-machine ssc377d");
+    g_assert_cmphex(qtest_readw(qts, BDMA(0, BDMA_STATUS)), ==, BDMA_BUSY);
+    qtest_clock_step(qts, 1000 * 1000 * 1000);
+    long_copy_check(qts, data);
     qtest_quit(qts);
 }
 
@@ -975,6 +1056,7 @@ int main(int argc, char **argv)
                    test_read_program_erase);
     qtest_add_func("sigmastar-i6c/bdma/flash", test_bdma_flash);
     qtest_add_func("sigmastar-i6c/bdma/fill-copy", test_bdma_fill_copy);
+    qtest_add_func("sigmastar-i6c/bdma/long", test_bdma_long);
     qtest_add_func("sigmastar-i6c/bdma/program", test_bdma_program);
     qtest_add_func("sigmastar-i6c/bdma/program-early",
                    test_bdma_program_early);
