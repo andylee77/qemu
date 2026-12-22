@@ -1391,11 +1391,11 @@ OTG port, with `port=1` so no hub comes between:
 | `aic8800d80-sdio` | SDIO | aic8800 with the AIC8800D80 SDIO model (cameras named aic8800d40) |
 | `aic8800d40l-sdio` | SDIO | the same chip answering as a plain U02 (revision byte 3), for a 2024 vendor BSP that knows no H variant: the eufy T8416's `aic8800_bsp` reads the H variant's 0xc3 as an unsupported revision and asks for `fw_patch_table.bin` instead of the `_8800d80_u02` tables (the reboot loop of its app) |
 | `aic8800dc`, `aic8800dw` | USB | aic8800 with the AIC8800DC USB model (cameras named aic8800dc; a DW is a DC without Bluetooth) |
-| `atbm6031` | SDIO | atbm6031, atbm6031x |
+| `atbm6031` | SDIO | atbm6031, and atbm6031x built without Bluetooth (the Wi-Fi-only firmware) |
+| `atbm6031x` | SDIO | atbm6031x built with `BR2_PACKAGE_THINGINO_BLUETOOTH` (the Eufy T8410C BLE profile): the 6031X die the driver tells by its efuse, with a BLE controller (below) |
 | `atbm6041` | SDIO | wifi-atbm6041 (its 60xx driver downloads firmware); the eufy T86P2's atbm6041_wifi_sdio (IoT firmware, nothing downloaded) |
 | `atbm6441` | SDIO | wifi-atbm6441 (the Jooan S7-U's IoT driver), with the MCU below |
 | `atbm6062s`, `atbm6162s` | SDIO | atbm6062s, atbm6162s (Wi-Fi 6 driver); the 6162S answers as a Pan v4 unit does: chip version 0x30, extended capabilities 2, efuse trims 5, 0x38, 5, 6, 6, 0x25, 0, 0 and then `mac=` (the MAC is the property, 52:54:00 by default) |
-| `atbm6062s`, `atbm6162s` | SDIO | atbm6062s, atbm6162s (Wi-Fi 6 driver) |
 | `atbm6012b`, `atbm6012bx`, `atbm6032`, `atbm6132u` | USB | same names |
 | `atbm6062u`, `atbm6062cu`, `atbm6132cu`, `atbm6132cu-6162` | USB | same names (Wi-Fi 6 driver) |
 | `mt7601u` | USB | mt7601u, mt7601sta (MediaTek's STA driver; cameras named mt7601, mt7601u, mt7601sta) |
@@ -1415,6 +1415,24 @@ OTG port, with `port=1` so no hub comes between:
 | `txw901u` | USB | txw901u (its boot ROM runs the firmware with a reset, back on the bus) |
 | `wq9001` | USB | wq9001 (its own access point is wlan1) |
 | `ws73v100` | USB | ws73v100 (its boot ROM leaves the bus on QUIT, back with five endpoints) |
+
+The Bluetooth LE controller of the `atbm6031x`, `atbm6062s` and `atbm6162s`
+answers the HCI packets the driver's BLE host (NimBLE in user space, over
+`/dev/atbm_ioctl`) sends in WSM request 0x900, with command complete and
+status events in 0x904 and events and ACL data in 0x903, each led by the HCI
+packet type. It takes the host's start-up commands (reset, event masks,
+local version and features, buffer sizes, LE features, BD_ADDR, the last the
+chip's MAC reversed), legacy advertising (random address, parameters, data,
+scan response, enable) and a disconnect, and it sends a credit back for
+every ACL packet. Its version (5.0), features, buffer sizes (251 bytes, 8
+packets) and connection parameters (30 ms, 2 s timeout) are assumed, not
+measured. With `ble-phone-ssid=` (and `ble-phone-psk=`, `ble-phone-mac=`,
+else the chip's MAC plus one) a phone connects 500 ms after the host starts
+advertising the Improv Wi-Fi service's UUID, finds the service by ATT
+discovery, subscribes to its state, error and result, writes the Wi-Fi
+settings command, and disconnects once the state turns to provisioned. What
+a phone's own stack would add (pairing, fragmented ATT PDUs, scanning,
+several connections, connection updates) is not modelled.
 
 `atbm6132cu-6162` is the ATBM6132CU part paired with Bluetooth, which
 takes USB id 0x6162 in place of 0x6055 (the atbm6132cu package with its
