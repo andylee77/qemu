@@ -202,7 +202,8 @@ static void bdma_start(SStarBdmaState *s, int ch)
         qemu_log_mask(LOG_UNIMP, "%s: channel %d: line-offset mode, "
                       "copied as one run\n", TYPE_SSTAR_BDMA, ch);
     }
-    r[REG_CTRL] &= ~CTRL_TRIG;
+    /* not confirmed on silicon: a start clears the last transfer's done bit */
+    r[REG_STATUS] &= ~STATUS_DONE;
     s->pos[ch] = 0;
     bdma_run(s, ch);
 }
@@ -239,7 +240,8 @@ static void sstar_bdma_write(void *opaque, hwaddr addr, uint64_t value,
 
     switch (reg) {
     case REG_CTRL:
-        r[reg] = v;
+        /* not confirmed on silicon: the stop bit clears itself, as trig does */
+        r[reg] = v & ~(CTRL_TRIG | CTRL_STOP);
         if (v & CTRL_STOP) {
             /* not confirmed on silicon: no done bit after a stop */
             s->held[ch] = false;
