@@ -95,6 +95,16 @@ static hwaddr bdma_port_addr(SStarBdmaState *s, uint16_t *r, int sel,
     return s->dram_base + addr;
 }
 
+/*
+ * Give up a transfer held for the FSP: idle, and no done bit (not
+ * confirmed on silicon)
+ */
+static void bdma_drop(SStarBdmaState *s, int ch)
+{
+    s->held[ch] = false;
+    s->regs[ch][REG_STATUS] &= ~STATUS_BUSY;
+}
+
 static bool bdma_src(SStarBdmaState *s, uint16_t *r, int sel, uint32_t addr,
                      uint32_t done, uint8_t *buf, uint32_t len)
 {
@@ -158,6 +168,7 @@ static void bdma_run(SStarBdmaState *s, int ch)
     uint32_t dst = r[REG_DST_L] | r[REG_DST_H] << 16;
     uint32_t size = r[REG_SIZE_L] | r[REG_SIZE_H] << 16;
     uint8_t buf[CHUNK];
+    bool fresh = !s->pos[ch];
 
     s->held[ch] = false;
     while (s->pos[ch] < size) {
@@ -179,6 +190,12 @@ static void bdma_run(SStarBdmaState *s, int ch)
         if (taken < len) {
             s->held[ch] = true;
             r[REG_STATUS] |= STATUS_BUSY;
+            if (fresh && s->pos[ch]) {
+                /* The transfer's first fire has finished without it all */
+                qemu_log_mask(LOG_GUEST_ERROR, "%s: channel %d: %u of %u "
+                              "bytes left after the FSP's fire\n",
+                              TYPE_SSTAR_BDMA, ch, size - s->pos[ch], size);
+            }
             return;
         }
     }
@@ -243,9 +260,7 @@ static void sstar_bdma_write(void *opaque, hwaddr addr, uint64_t value,
         /* not confirmed on silicon: the stop bit clears itself, as trig does */
         r[reg] = v & ~(CTRL_TRIG | CTRL_STOP);
         if (v & CTRL_STOP) {
-            /* not confirmed on silicon: no done bit after a stop */
-            s->held[ch] = false;
-            r[REG_STATUS] &= ~STATUS_BUSY;
+            bdma_drop(s, ch);
         } else if (v & CTRL_TRIG) {
             bdma_start(s, ch);
         }
@@ -253,6 +268,14 @@ static void sstar_bdma_write(void *opaque, hwaddr addr, uint64_t value,
     case REG_STATUS:
         /* busy, interrupt and done clear on a 1 */
         r[reg] &= ~(v & STATUS_W1C);
+        if (v & STATUS_BUSY) {
+            /*
+             * The vendor's drivers clear busy before they set a channel
+             * up, and as they give one up after a timeout; never while a
+             * transfer runs. Not confirmed on silicon: that ends it.
+             */
+            bdma_drop(s, ch);
+        }
         bdma_update_irq(s);
         break;
     default:
