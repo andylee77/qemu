@@ -308,7 +308,9 @@ static void rtos(QTestState *qts, Msg *m, uint32_t id, const void *payload,
 
     stl_le_p(req, RTOS_MAGIC);
     stl_le_p(req + 4, id);
-    memcpy(req + 16, payload, len);
+    if (len) {
+        memcpy(req + 16, payload, len);
+    }
     /* the zlib CRC, without its last inversion */
     for (size_t i = 0; i < len; i++) {
         crc ^= req[16 + i];
