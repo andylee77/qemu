@@ -7,7 +7,7 @@
  */
 
 /*
- * The DRAM sizes the machine takes and refuses.
+ * The DRAM sizes and the CPU models the machine takes and refuses.
  */
 
 #include "qemu/osdep.h"
@@ -50,11 +50,22 @@ static void test_dram_size(void)
     }
 }
 
+/* The parts have a Cortex-A35: no other is taken and passed over */
+static void test_cpu_type(void)
+{
+    QTestState *qts = qtest_init("-machine ssc377d -cpu cortex-a35");
+
+    qtest_quit(qts);
+    i6c_refused("-machine ssc377d -cpu cortex-a72",
+                "Invalid CPU model: cortex-a72");
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
 
     qtest_add_func("sigmastar-i6c/boot/dram-size", test_dram_size);
+    qtest_add_func("sigmastar-i6c/boot/cpu-type", test_cpu_type);
 
     return g_test_run();
 }

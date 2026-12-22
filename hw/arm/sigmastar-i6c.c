@@ -956,7 +956,7 @@ static void i6c_init(MachineState *machine)
     }
 
     object_initialize_child(OBJECT(machine), "cpu", &s->cpu,
-                            ARM_CPU_TYPE_NAME("cortex-a35"));
+                            machine->cpu_type);
     i6c_cpu_init(s);
     i6c_gic_init(s);
     i6c_intc_init(s);
@@ -1047,6 +1047,10 @@ static void i6c_machine_instance_init(Object *obj)
 
 static void i6c_machine_class_init(ObjectClass *oc, const void *data)
 {
+    static const char * const valid_cpu_types[] = {
+        ARM_CPU_TYPE_NAME("cortex-a35"),
+        NULL
+    };
     MachineClass *mc = MACHINE_CLASS(oc);
 
     mc->init = i6c_init;
@@ -1054,6 +1058,8 @@ static void i6c_machine_class_init(ObjectClass *oc, const void *data)
     mc->max_cpus = 1;
     mc->default_cpus = 1;
     mc->min_cpus = 1;
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a35");
+    mc->valid_cpu_types = valid_cpu_types;
     mc->default_ram_id = "sigmastar.dram";
     mc->ignore_memory_transaction_failures = false;
     machine_add_audiodev_property(mc);
