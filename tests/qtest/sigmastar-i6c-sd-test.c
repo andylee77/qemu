@@ -558,6 +558,21 @@ static void test_job_max(void)
     unlink(path);
 }
 
+/* The busy detection of a job with data and no command */
+static void test_busy_data(void)
+{
+    QTestState *qts = sd_start(true);
+
+    sd_card_up(qts);
+    sd_dma(qts, BUF, BLK, 1);
+    g_assert_cmphex(sd_job(qts, 24, 30 * BLK, 5, CTL_JOB_DIR), ==,
+                    EV_CMD_END);
+    qtest_writew(qts, FCIE(SD_CTL), CTL_DTRX_EN | CTL_JOB_DIR |
+                 CTL_BUSY_DET_ON | CTL_JOB_START);
+    g_assert_cmphex(sd_job_wait(qts), ==, EV_DATA_END | EV_BUSY_END);
+    qtest_quit(qts);
+}
+
 static void test_no_card(void)
 {
     QTestState *qts = sd_start(false);
@@ -594,6 +609,7 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/sd/card-end", test_card_end);
     qtest_add_func("sigmastar-i6c/sd/lengths", test_lengths);
     qtest_add_func("sigmastar-i6c/sd/job-max", test_job_max);
+    qtest_add_func("sigmastar-i6c/sd/busy-data", test_busy_data);
     qtest_add_func("sigmastar-i6c/sd/no-card", test_no_card);
     ret = g_test_run();
 

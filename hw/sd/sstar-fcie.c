@@ -59,9 +59,9 @@
  * confirmed on silicon). A write that leaves JOB_START set lets it run.
  *
  * BUSY_DET_ON watches DAT0 and sets BUSY_END once the card is not busy.
- * It works with a job, or set on its own after one: a driver sends
- * an R1b command, takes its CMD_END, and only then sets BUSY_DET_ON to wait
- * for the card. The card here is never busy, so
+ * It works with a job, with or without a command, or set on its own after
+ * one: a driver sends an R1b command, takes its CMD_END, and only then sets
+ * BUSY_DET_ON to wait for the card. The card here is never busy, so
  * BUSY_END sets as the job ends, or at once with none running. A command
  * with no response does not set it.
  *
@@ -226,8 +226,7 @@ static void fcie_job_end(SStarFcieState *s, uint16_t ev)
 {
     s->running = false;
     timer_del(&s->timer);
-    if ((s->regs[R_SD_CTL] & CTL_CMD_EN) &&
-        (s->regs[R_SD_CTL] & CTL_BUSY_DET_ON)) {
+    if (s->regs[R_SD_CTL] & CTL_BUSY_DET_ON) {
         /* The card is never busy: not confirmed on silicon */
         ev |= EV_BUSY_END;
     }
