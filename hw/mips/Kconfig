@@ -110,6 +110,7 @@ config INGENIC_T31
     select SSV_WIFI
     select TXW901U_WIFI
     select WQ9001_WIFI
+    select ZT9101_WIFI
     select WS73_WIFI
     select SWT6621S_WIFI
     select UNIMP
@@ -249,6 +250,7 @@ config INGENIC_T40
     select SSV_WIFI
     select TXW901U_WIFI
     select WQ9001_WIFI
+    select ZT9101_WIFI
     select WS73_WIFI
     select SWT6621S_WIFI
     select SDHCI

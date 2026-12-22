@@ -1,5 +1,5 @@
 /*
- * What the USB Wi-Fi chip models of the Ralink lineage have in common
+ * What USB Wi-Fi chip models have in common
  *
  * Bulk OUT transfers gather until a short packet (or the length the chip
  * says), bulk IN endpoints hand out one queued unit a transfer, and an

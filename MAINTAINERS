@@ -1590,7 +1590,7 @@ F: contrib/ingenic/
 F: tests/qtest/ingenic-*.c
 F: chardev/char-wasm.c
 
-AICSemi AIC8800, AltoBeam ATBM60xx, Broadcom BCM4343x, HiSilicon Hi3881 and WS73V100, Huge-IC TXW901U, iComm-semi SSV6006C, MediaTek MT7601U, Ralink RT5370, Realtek RTL8188/RTL8189/RTL8192F/RTL8733B, Seekwave SWT6621S and WuQi WQ9001 Wi-Fi, and the access point and client
+AICSemi AIC8800, AltoBeam ATBM60xx, Broadcom BCM4343x, HiSilicon Hi3881 and WS73V100, Huge-IC TXW901U, iComm-semi SSV6006C, MediaTek MT7601U, Ralink RT5370, Realtek RTL8188/RTL8189/RTL8192F/RTL8733B, Seekwave SWT6621S, WuQi WQ9001 and ZTop ZT9101 Wi-Fi, and the access point and client
 M: Alfonso Gamboa <gtxent@gmail.com>
 S: Maintained
 F: hw/net/aic-*
@@ -1606,6 +1606,7 @@ F: hw/net/txw901u.c
 F: hw/net/wifi-*
 F: hw/net/wq9001.c
 F: hw/net/ws73.c
+F: hw/net/zt9101.c
 F: include/hw/net/atbm-*.h
 F: include/hw/net/wifi-*.h
 F: tests/qtest/ingenic-rtl-efuse-test.c

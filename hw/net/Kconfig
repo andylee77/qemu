@@ -200,6 +200,11 @@ config RT5370_WIFI
     select WIFI_USB
     select WIFI_CCMP
 
+config ZT9101_WIFI
+    bool
+    select WIFI_USB
+    select WIFI_CCMP
+
 config TXW901U_WIFI
     bool
     select WIFI_AP

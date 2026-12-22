@@ -1351,8 +1351,8 @@ AICSemi's AIC8800, AIC8800D80, AIC8800D40L, AIC8800DC and AIC8800DW,
 AltoBeam's ATBM60xx, Broadcom's BCM43438 and BCM43436, HiSilicon's Hi3881
 and WS73V100, Huge-IC's TXW901U, iComm-semi's SSV6155P, SSV6158 and SSV6355,
 MediaTek's MT7601U, Ralink's RT5370, Realtek's RTL8189FS, RTL8189ES, RTL8192FS,
-RTL8188FU, RTL8188EUS and RTL8733BU, Seekwave's SWT6621S, and WuQi's
-WQ9001 chips are emulated as their Linux drivers see them, with a WPA2
+RTL8188FU, RTL8188EUS and RTL8733BU, Seekwave's SWT6621S, WuQi's
+WQ9001 and ZTop's ZT9101 chips are emulated as their Linux drivers see them, with a WPA2
 access point on the air for the camera to join.
 The firmware a driver uploads is accepted and ignored; the model
 answers in its place. SDIO parts go on
@@ -1377,6 +1377,7 @@ OTG port, with `port=1` so no hub comes between:
 | `atbm6062u`, `atbm6062cu`, `atbm6132cu`, `atbm6132cu-6162` | USB | same names (Wi-Fi 6 driver) |
 | `mt7601u` | USB | mt7601u, mt7601sta (MediaTek's STA driver; cameras named mt7601, mt7601u, mt7601sta) |
 | `rt5370` | USB | rt2800usb (the in-tree rt2x00 driver, thingino's wifi-rt5370; cameras named rt5370), station mode with the chip's hardware CCMP keys; the 3.10 driver's "TX status timeout" lines under load are its 100 ms limit on a busy CPU, no frame is lost |
+| `zt9101` | USB | zt9101_ztopmac_usb (thingino's wifi-zt9101; cameras named zt9101uv20), as station and access point with the chip's CCMP keys; a ZT9101UV20, or with `version=30` a ZT9101UV30, which loads the driver's other firmware. As an access point that hears no frame (18 s with no station, 90 s with a silent one) the driver restarts the chip, and a joined client joins again |
 | `rtl8189fs`, `rtl8189es`, `rtl8192fs` | SDIO | rtl8189fs, rtl8189es, rtl8192fs (cameras named rtl8189ftv, rtl8189etv) |
 | `rtl8188fu` | USB | rtl8188fu (cameras named rtl8188ftv) |
 | `rtl8188eu` | USB | rtl8188eus (cameras named rtl8188eu, rtl8188eus) |
@@ -1574,8 +1575,9 @@ and channels; `wq9001_*` the WQ9001's firmware, IPC
 messages, events, registers and frames; `hi3881_*` the Hi3881's
 download, HCC packets, scans and frames; `txw901u_*` the TXW901U's boot
 ROM, commands and frames; `ws73_*` the WS73V100's boot, HCC traffic,
-messages and frames; and `swt_*` the SWT6621S's boot ROM, commands,
-events and frames.
+messages and frames; `swt_*` the SWT6621S's boot ROM, commands,
+events and frames; and `zt9101_*` the ZT9101's registers, firmware
+download, MCU commands, keys, frames and channels.
 
 `-d guest_errors` names a transfer whose buffer a driver got wrong: the
 MSC's descriptor DMA and the SDHCI's SDMA and ADMA log the address and

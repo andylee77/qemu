@@ -128,7 +128,7 @@ Supported peripherals:
    on USB, Huge-IC TXW901U on USB, iComm-semi SSV6155P and SSV6355 on
    USB and SSV6158 on SDIO, MediaTek MT7601U and Ralink RT5370 on USB, Realtek RTL8189FS,
    RTL8189ES and RTL8192FS on SDIO and RTL8188FU, RTL8188EUS and
-   RTL8733BU on USB, Seekwave SWT6621S on USB and WuQi WQ9001 on USB,
+   RTL8733BU on USB, Seekwave SWT6621S, WuQi WQ9001 and ZTop ZT9101 on USB,
    with a WPA2 access point to join
    (``-device atbm6031,bus=msc1,netdev=...``) and a client for the
    chip's own access point (``client-netdev=...``)

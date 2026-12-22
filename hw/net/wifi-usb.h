@@ -1,7 +1,7 @@
 /*
- * What the USB Wi-Fi chip models of the Ralink lineage (MT7601U, RT5370)
- * have in common: the bulk pipes, the access point on the air and the
- * chip's own BSS, none of which depends on a register map
+ * What USB Wi-Fi chip models (MT7601U, RT5370, ZT9101) have in common: the
+ * bulk pipes, the access point on the air and the chip's own BSS, none of
+ * which depends on a register map
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *

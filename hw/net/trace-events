@@ -750,3 +750,15 @@ atbm_hera_link_sdio_tx(uint32_t type, uint32_t a, uint32_t b, uint32_t c) "to th
 atbm_hera_link_sdio_rx(uint32_t type, uint32_t a, uint32_t b, uint32_t c) "from the chip: type %u a 0x%x b 0x%x c 0x%x"
 atbm_hera_link_sdio_chip_reset(uint32_t reason, int mode) "the chip reset, reason %u, mode %d"
 atbm_hera_link_sdio_host_power(int on) "the chip switches the SoC %d"
+
+# zt9101.c
+zt9101_read(uint16_t addr, int len, uint32_t val) "0x%04x/%d: 0x%08x"
+zt9101_write(uint16_t addr, int len, uint32_t val) "0x%04x/%d: 0x%08x"
+zt9101_fw(unsigned which, uint16_t sum, unsigned err) "image %u checksum 0x%04x error %u"
+zt9101_cmd(uint32_t cmd, unsigned args, unsigned answer, uint32_t a0, uint32_t a1) "0x%02x, %u words in, %u out: 0x%x 0x%x"
+zt9101_key(unsigned cam, unsigned alg, unsigned keyid, unsigned group, unsigned clean) "cam %u alg %u keyid %u group %u clean %u"
+zt9101_nokey(const char *dir, uint16_t fc, bool other) "%s fc 0x%04x, a key that is not the receiver's: %d"
+zt9101_rx(uint16_t fc, size_t len, bool protected) "fc 0x%04x len %zu protected %d"
+zt9101_tx(uint16_t fc, size_t len) "fc 0x%04x len %zu"
+zt9101_tx_drop(size_t len, uint32_t d3) "len %zu dw3 0x%08x"
+zt9101_channel(unsigned from, unsigned to, unsigned bw) "%u -> %u, width %u"
