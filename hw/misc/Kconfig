@@ -241,6 +241,7 @@ config SSTAR_ISP
 
 config SSTAR_SCL
     bool
+    depends on IMAGE_SENSOR
 
 config SSTAR_VPU
     bool
