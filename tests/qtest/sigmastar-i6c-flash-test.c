@@ -12,9 +12,10 @@
  * and from the image's size), its SFDP, reads, programs and erases
  * through FSP fires; BDMA from the flash to DRAM and to the IMI, from
  * DRAM to the FSP's outside write buffer (started after the fire, and
- * before it), a pattern fill and a copy; the CPU read window. A SPI
- * NAND image (SNI at offset 0): its ID, page reads through the cache,
- * programs and erases. The boot ROM's copy of the IPL into the IMI.
+ * before it; channels and fires given up), a pattern fill and a copy;
+ * the CPU read window. A SPI NAND image (SNI at offset 0): its ID, page
+ * reads through the cache, programs and erases. The boot ROM's copy of
+ * the IPL into the IMI.
  */
 
 #include "qemu/osdep.h"
@@ -42,7 +43,9 @@
 #define CS_SW_EN            0x01
 #define CS_SW_HIGH          0x02
 
-#define BDMA(ch, r)         (REG(0x1002, 0) + (ch) * 0x80 + (r) * 4)
+/* Channels 0 to 3 are group 0, 4 to 7 group 1 */
+#define BDMA(ch, r)         (REG((ch) < 4 ? 0x1002 : 0x100b, 0) + \
+                             ((ch) & 3) * 0x80 + (r) * 4)
 #define BDMA_CTRL           0x00
 #define BDMA_STATUS         0x01
 #define BDMA_SEL            0x02
@@ -494,19 +497,13 @@ static void test_bdma_program_early(void)
     uint8_t data[68], buf[68];
 
     qtest_irq_intercept_in(qts, "/machine/gic");
-    qtest_writew(qts, REG(0x1009, 0x54 + 40 / 16), 0xffff & ~(1 << (40 % 16)));
+    qtest_writew(qts, INTC_IRQ_MASK(40), 0xffff & ~(1 << (40 % 16)));
     for (int i = 0; i < sizeof(data); i++) {
         data[i] = 0x35 ^ i;
     }
     qtest_memwrite(qts, DRAM + 0x00500000, data, sizeof(data));
     nor_wren(qts);
     nor_cmd(qts, se, sizeof(se), NULL, 0);
-
-    /* A stopped channel gives its bytes to no fire */
-    bdma_start(qts, 0, 0x2b41, 0x0000, 0x00600000, 0, sizeof(data));
-    g_assert_cmphex(qtest_readw(qts, BDMA(0, BDMA_STATUS)), ==, BDMA_BUSY);
-    qtest_writew(qts, BDMA(0, BDMA_CTRL), 0x10);
-    g_assert_cmphex(qtest_readw(qts, BDMA(0, BDMA_STATUS)), ==, 0);
 
     nor_wren(qts);
     sw_cs(qts, true);
@@ -539,6 +536,295 @@ static void test_bdma_program_early(void)
     for (int i = 0; i < 0x20; i++) {
         g_assert_cmphex(buf[i], ==, 0xff);
     }
+    qtest_quit(qts);
+    unlink(path);
+}
+
+/*
+ * Transfers and fires given up. Each case programs one page at PROG_ADDR
+ * with the 64 bytes at NEW_DATA; the bytes at OLD_DATA belong to a
+ * channel given up and must not reach the flash.
+ */
+#define PROG_ADDR           0x040000
+#define PROG_LEN            64
+#define OLD_DATA            0x00500000
+#define NEW_DATA            0x00600000
+
+static QTestState *start_program(const char *path, const char *log)
+{
+    g_autofree char *opts = log ? g_strdup_printf(" -d guest_errors -D %s", log)
+                                : g_strdup("");
+    QTestState *qts = qtest_initf("-machine ssc377d "
+                                  "-drive if=mtd,format=raw,file=%s%s",
+                                  path, opts);
+
+    for (int i = 0; i < 3 * PROG_LEN; i++) {
+        qtest_writeb(qts, DRAM + OLD_DATA + i, 0x0f);
+        qtest_writeb(qts, DRAM + NEW_DATA + i, 0x35 ^ i);
+    }
+    return qts;
+}
+
+/* Erase, enable the write and leave the chip select to the FSP */
+static void program_prepare(QTestState *qts)
+{
+    uint8_t se[] = { 0x20, PROG_ADDR >> 16, 0x00, 0x00 };
+
+    nor_wren(qts);
+    nor_cmd(qts, se, sizeof(se), NULL, 0);
+    nor_wren(qts);
+    qtest_writeb(qts, QSPI(QSPI_CS), CS_SW_HIGH);
+}
+
+static void bdma_start_fsp(QTestState *qts, int ch, uint32_t src, uint32_t len)
+{
+    bdma_start(qts, ch, 0x2b41, 0x0000, src, 0, len);
+}
+
+static void check_bdma_status(QTestState *qts, int ch, uint16_t want)
+{
+    g_assert_cmphex(qtest_readw(qts, BDMA(ch, BDMA_STATUS)), ==, want);
+}
+
+static bool fsp_done(QTestState *qts)
+{
+    return qtest_readw(qts, FSP(FSP_DONE)) & 1;
+}
+
+/* The program command and address, then PROG_LEN outside bytes */
+static void program_fire(QTestState *qts)
+{
+    uint8_t pp[] = { 0x02, PROG_ADDR >> 16, 0x00, 0x00 };
+
+    for (int k = 0; k < sizeof(pp); k++) {
+        qtest_writeb(qts, FSP(FSP_WBF0 + k / 2) + (k & 1), pp[k]);
+    }
+    qtest_writew(qts, FSP(FSP_OUTSIDE_CTRL), 0x1000 | sizeof(pp));
+    qtest_writew(qts, FSP(FSP_OUTSIDE_SIZE), PROG_LEN + 1);
+    qtest_writew(qts, FSP(FSP_WSIZE), sizeof(pp));
+    qtest_writew(qts, FSP(FSP_RSIZE), 0);
+    qtest_writew(qts, FSP(FSP_TRIGGER), 1);
+}
+
+static void program_end(QTestState *qts)
+{
+    qtest_writew(qts, FSP(FSP_CLEAR_DONE), 1);
+    qtest_writew(qts, FSP(FSP_OUTSIDE_CTRL), 0);
+    qtest_writew(qts, FSP(FSP_OUTSIDE_SIZE), 0);
+}
+
+/* The fire has finished, and the page holds NEW_DATA */
+static void program_check(QTestState *qts)
+{
+    uint8_t want[PROG_LEN], buf[PROG_LEN];
+
+    g_assert_true(fsp_done(qts));
+    program_end(qts);
+    qtest_memread(qts, DRAM + NEW_DATA, want, sizeof(want));
+    nor_read(qts, PROG_ADDR, buf, sizeof(buf));
+    g_assert_cmpmem(buf, sizeof(buf), want, sizeof(want));
+}
+
+/* A stopped channel feeds no fire, and can be started again */
+static void test_bdma_stop(void)
+{
+    g_autofree char *path = make_nor_image(NULL, 0);
+    QTestState *qts = start_program(path, NULL);
+    uint16_t ctrl;
+
+    program_prepare(qts);
+    bdma_start_fsp(qts, 0, OLD_DATA, PROG_LEN);
+    check_bdma_status(qts, 0, BDMA_BUSY);
+    qtest_writew(qts, BDMA(0, BDMA_CTRL), 0x10);
+    check_bdma_status(qts, 0, 0);
+    program_fire(qts);
+    g_assert_false(fsp_done(qts));
+    bdma_start_fsp(qts, 1, NEW_DATA, PROG_LEN);
+    check_bdma_status(qts, 1, BDMA_DONE);
+    check_bdma_status(qts, 0, 0);
+    program_check(qts);
+
+    /* The trigger as a read-modify-write, as the vendor's bitfields do */
+    program_prepare(qts);
+    qtest_writew(qts, BDMA(0, BDMA_SRC_H), NEW_DATA >> 16);
+    ctrl = qtest_readw(qts, BDMA(0, BDMA_CTRL));
+    qtest_writew(qts, BDMA(0, BDMA_CTRL), ctrl | 1);
+    check_bdma_status(qts, 0, BDMA_BUSY);
+    program_fire(qts);
+    check_bdma_status(qts, 0, BDMA_DONE);
+    program_check(qts);
+
+    /* That done bit goes with the next start, not with its end */
+    program_prepare(qts);
+    qtest_writew(qts, BDMA(0, BDMA_CTRL), 1);
+    check_bdma_status(qts, 0, BDMA_BUSY);
+    program_fire(qts);
+    check_bdma_status(qts, 0, BDMA_DONE);
+    program_check(qts);
+    qtest_quit(qts);
+    unlink(path);
+}
+
+/* A start clears the done bit of the transfer before it */
+static void test_bdma_stale_done(void)
+{
+    g_autofree char *path = make_nor_image(NULL, 0);
+    QTestState *qts = start_program(path, NULL);
+
+    bdma_start(qts, 0, 0x4140, 0x0000, OLD_DATA, 0x00700000, 0x10);
+    check_bdma_status(qts, 0, BDMA_DONE);
+    program_prepare(qts);
+    qtest_writew(qts, BDMA(0, BDMA_SEL), 0x2b41);
+    qtest_writew(qts, BDMA(0, BDMA_SRC_H), NEW_DATA >> 16);
+    qtest_writew(qts, BDMA(0, BDMA_SIZE_L), PROG_LEN);
+    qtest_writew(qts, BDMA(0, BDMA_CTRL), 1);
+    check_bdma_status(qts, 0, BDMA_BUSY);
+    program_fire(qts);
+    check_bdma_status(qts, 0, BDMA_DONE);
+    program_check(qts);
+    qtest_quit(qts);
+    unlink(path);
+}
+
+/* Clearing a held channel's busy bit gives its transfer up */
+static void test_bdma_busy_clear(void)
+{
+    g_autofree char *path = make_nor_image(NULL, 0);
+    QTestState *qts = start_program(path, NULL);
+
+    program_prepare(qts);
+    bdma_start_fsp(qts, 0, OLD_DATA, PROG_LEN);
+    qtest_writew(qts, BDMA(0, BDMA_STATUS), BDMA_BUSY);
+    check_bdma_status(qts, 0, 0);
+    program_fire(qts);
+    g_assert_false(fsp_done(qts));
+    bdma_start_fsp(qts, 1, NEW_DATA, PROG_LEN);
+    check_bdma_status(qts, 0, 0);
+    program_check(qts);
+    qtest_quit(qts);
+    unlink(path);
+}
+
+/* A held channel gives way to a new start on another, in either group */
+static void test_bdma_new_start(void)
+{
+    static const int chans[][2] = { { 0, 1 }, { 0, 4 }, { 6, 2 }, { 5, 7 } };
+    g_autofree char *path = make_nor_image(NULL, 0);
+    QTestState *qts = start_program(path, NULL);
+
+    for (int i = 0; i < ARRAY_SIZE(chans); i++) {
+        int old = chans[i][0], new = chans[i][1];
+
+        program_prepare(qts);
+        bdma_start_fsp(qts, old, OLD_DATA, PROG_LEN);
+        check_bdma_status(qts, old, BDMA_BUSY);
+        bdma_start_fsp(qts, new, NEW_DATA, PROG_LEN);
+        check_bdma_status(qts, old, 0);
+        check_bdma_status(qts, new, BDMA_BUSY);
+        program_fire(qts);
+        check_bdma_status(qts, new, BDMA_DONE);
+        program_check(qts);
+    }
+    qtest_quit(qts);
+    unlink(path);
+}
+
+/* And to the FSP's reset bit, for a fire that comes before the start */
+static void test_bdma_fsp_reset(void)
+{
+    g_autofree char *path = make_nor_image(NULL, 0);
+    QTestState *qts = start_program(path, NULL);
+
+    for (int old = 0; old < 8; old += 4) {
+        program_prepare(qts);
+        bdma_start_fsp(qts, old, OLD_DATA, PROG_LEN);
+        qtest_writew(qts, FSP(FSP_CTRL), 0x0007);
+        check_bdma_status(qts, old, 0);
+        program_fire(qts);
+        g_assert_false(fsp_done(qts));
+        bdma_start_fsp(qts, 1, NEW_DATA, PROG_LEN);
+        program_check(qts);
+    }
+    qtest_quit(qts);
+    unlink(path);
+}
+
+/* A channel longer than the fire: held for the next, and logged once */
+static void test_bdma_leftover(void)
+{
+    g_autofree char *path = make_nor_image(NULL, 0);
+    g_autofree char *log = g_strconcat(path, ".log", NULL);
+    g_autofree char *text = NULL;
+    QTestState *qts = start_program(path, log);
+    const char *msg;
+
+    program_prepare(qts);
+    bdma_start_fsp(qts, 0, NEW_DATA, 3 * PROG_LEN);
+    g_assert_true(!g_file_get_contents(log, &text, NULL, NULL) ||
+                  !strstr(text, "bytes left"));
+    for (int i = 0; i < 3; i++) {
+        check_bdma_status(qts, 0, BDMA_BUSY);
+        program_fire(qts);
+        g_assert_true(fsp_done(qts));
+        program_end(qts);
+    }
+    check_bdma_status(qts, 0, BDMA_DONE);
+    qtest_quit(qts);
+
+    g_free(text);
+    g_assert_true(g_file_get_contents(log, &text, NULL, NULL));
+    msg = strstr(text, "bytes left");
+    g_assert_nonnull(msg);
+    g_assert_nonnull(strstr(text, "channel 0: 128 of 192 bytes left"));
+    g_assert_null(strstr(msg + 1, "bytes left"));
+    unlink(log);
+    unlink(path);
+}
+
+/* A fire given up while it waits takes no byte of the next program */
+static void test_fire_given_up(void)
+{
+    g_autofree char *path = make_nor_image(NULL, 0);
+    QTestState *qts = start_program(path, NULL);
+
+    /* By the FSP's reset bit */
+    program_prepare(qts);
+    program_fire(qts);
+    g_assert_false(fsp_done(qts));
+    qtest_writew(qts, FSP(FSP_CTRL), 0x0007);
+    g_assert_false(fsp_done(qts));
+    bdma_start_fsp(qts, 0, NEW_DATA, PROG_LEN);
+    check_bdma_status(qts, 0, BDMA_BUSY);
+    program_end(qts);
+    program_prepare(qts);
+    bdma_start_fsp(qts, 0, NEW_DATA, PROG_LEN);
+    program_fire(qts);
+    check_bdma_status(qts, 0, BDMA_DONE);
+    program_check(qts);
+
+    /* By turning the outside data off, with no reset after it */
+    program_prepare(qts);
+    program_fire(qts);
+    qtest_writew(qts, FSP(FSP_OUTSIDE_CTRL), 0);
+    qtest_writew(qts, FSP(FSP_OUTSIDE_SIZE), 0);
+    bdma_start_fsp(qts, 0, NEW_DATA, PROG_LEN);
+    check_bdma_status(qts, 0, BDMA_BUSY);
+    qtest_writew(qts, BDMA(0, BDMA_CTRL), 0x10);
+
+    /*
+     * By a new trigger: an RDID is a new command, not more of the old
+     * one. The outside data stays on, for a command the fire has not.
+     */
+    program_prepare(qts);
+    program_fire(qts);
+    qtest_writew(qts, FSP(FSP_OUTSIDE_CTRL), 0x1100);
+    qtest_writeb(qts, FSP(FSP_WBF0), 0x9f);
+    qtest_writew(qts, FSP(FSP_WSIZE), 1);
+    qtest_writew(qts, FSP(FSP_RSIZE), 3);
+    qtest_writew(qts, FSP(FSP_TRIGGER), 1);
+    g_assert_true(fsp_done(qts));
+    g_assert_cmphex(qtest_readl(qts, FSP(FSP_RBF0)), ==, 0x40ef);
+    g_assert_cmphex(qtest_readb(qts, FSP(FSP_RBF0 + 1)), ==, 0x18);
     qtest_quit(qts);
     unlink(path);
 }
@@ -692,6 +978,13 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/bdma/program", test_bdma_program);
     qtest_add_func("sigmastar-i6c/bdma/program-early",
                    test_bdma_program_early);
+    qtest_add_func("sigmastar-i6c/bdma/stop", test_bdma_stop);
+    qtest_add_func("sigmastar-i6c/bdma/stale-done", test_bdma_stale_done);
+    qtest_add_func("sigmastar-i6c/bdma/busy-clear", test_bdma_busy_clear);
+    qtest_add_func("sigmastar-i6c/bdma/new-start", test_bdma_new_start);
+    qtest_add_func("sigmastar-i6c/bdma/fsp-reset", test_bdma_fsp_reset);
+    qtest_add_func("sigmastar-i6c/bdma/leftover", test_bdma_leftover);
+    qtest_add_func("sigmastar-i6c/bdma/fire-given-up", test_fire_given_up);
     qtest_add_func("sigmastar-i6c/nand/read", test_nand_read);
     qtest_add_func("sigmastar-i6c/nand/program-erase",
                    test_nand_program_erase);
