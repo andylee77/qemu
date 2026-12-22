@@ -354,7 +354,8 @@ qtests_aarch64 = \
      'sigmastar-i6c-video-test', 'sigmastar-i6c-vpu-test',
      'sigmastar-i6c-jpe-test', 'sigmastar-i6c-stats-test',
      'sigmastar-i6c-audio-test', 'sigmastar-i6c-sensor-test',
-     'sigmastar-i6c-gap-test', 'sigmastar-i6c-ipu-test'] : []) + \
+     'sigmastar-i6c-gap-test', 'sigmastar-i6c-ipu-test',
+     'sigmastar-i6c-boot-test'] : []) + \
   qtests_cxl +                                                                                  \
   ['arm-cpu-features',
    'numa-test',

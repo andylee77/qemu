@@ -941,10 +941,17 @@ static void i6c_init(MachineState *machine)
     SigmaStarI6CMachineClass *sc = SIGMASTAR_I6C_MACHINE_GET_CLASS(machine);
     MemoryRegion *sysmem = get_system_memory();
 
-    if (machine->ram_size > I6C_DRAM_WINDOW ||
+    /*
+     * The RIU gives the size as a power of two of 1 MiB. The repeat ends
+     * 768 MiB up, so 512 MiB would leave the last 256 with nothing behind.
+     */
+    if (machine->ram_size < I6C_DRAM_MIN ||
+        machine->ram_size > I6C_DRAM_MAX ||
         !is_power_of_2(machine->ram_size)) {
-        error_report("%s: DRAM is a power of two of at most 2 GiB",
-                     sc->part);
+        error_report("%s: the DRAM must be a power of two from %" PRIu64
+                     " to %" PRIu64 " MiB", sc->part,
+                     (uint64_t)(I6C_DRAM_MIN / MiB),
+                     (uint64_t)(I6C_DRAM_MAX / MiB));
         exit(1);
     }
 
