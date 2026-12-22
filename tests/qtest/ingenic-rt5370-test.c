@@ -393,7 +393,7 @@ static void test_probe(const void *data)
     g_assert_cmphex(lduw_le_p(ee + 2 * 0x1a), ==, 0x0011);
     g_assert_cmphex(lduw_le_p(ee + 2 * 0x1b) & 0x0100, ==, 0x0100);
     g_assert_cmpint(ctrl(h, 1, USB_DIR_IN | USB_TYPE_VENDOR, USB_EEPROM_READ,
-                         0, 0, 512, d), ==, 512);
+                         0, 0, sizeof(ee), ee), ==, sizeof(ee));
     qtest_quit(h->qts);
     g_free(h);
 }
