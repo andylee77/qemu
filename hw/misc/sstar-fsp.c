@@ -142,6 +142,9 @@
 #define NSNI_CRC            0x1dc
 #define NSNI_SIZE           0x200
 
+/* This model's limit, as it holds the array in memory: 8 Gbit */
+#define NAND_MAX_SIZE       (1 * GiB)
+
 /* NOR SNI fields */
 #define SNI_ID_CNT          0x10
 #define SNI_ID              0x11
@@ -891,6 +894,7 @@ static bool nor_find_sni(SStarFspState *s)
 static bool nand_probe_sni(SStarFspState *s, Error **errp)
 {
     uint8_t sni[NSNI_SIZE];
+    uint64_t size;
     uint8_t cnt;
 
     if (s->blk_len < NSNI_SIZE ||
@@ -909,8 +913,15 @@ static bool nand_probe_sni(SStarFspState *s, Error **errp)
         error_setg(errp, "the SPI NAND image's SNI has a bad geometry");
         return false;
     }
-    s->size = s->page_size * s->pages_per_block *
-              lduw_le_p(sni + NSNI_BLOCKS);
+    size = (uint64_t)s->page_size * s->pages_per_block *
+           lduw_le_p(sni + NSNI_BLOCKS);
+    if (size > NAND_MAX_SIZE) {
+        error_setg(errp, "the SPI NAND image's SNI gives a part of %" PRIu64
+                   " MiB; the most is %" PRIu64 " MiB", size / MiB,
+                   NAND_MAX_SIZE / MiB);
+        return false;
+    }
+    s->size = size;
     memcpy(s->id, sni + SNI_ID, cnt);
     s->id_len = cnt;
     s->nand = true;
@@ -968,6 +979,7 @@ static void sstar_fsp_realize(DeviceState *dev, Error **errp)
     if (s->blk && s->blk_len &&
         blk_pread(s->blk, 0, MIN(s->blk_len, s->size), s->data, 0) < 0) {
         error_setg(errp, "failed to read the flash image");
+        g_clear_pointer(&s->data, g_free);
         return;
     }
     s->blk_len = MIN(s->blk_len, s->size);

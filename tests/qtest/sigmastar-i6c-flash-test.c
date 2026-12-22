@@ -22,6 +22,7 @@
 #include "qemu/bswap.h"
 #include "libqtest.h"
 #include "sigmastar-i6c-migrate.h"
+#include "sigmastar-i6c-refused.h"
 
 #define RIU                 0x1F000000
 #define REG(bank, r)        (RIU + (bank) * 0x200 + (r) * 4)
@@ -133,7 +134,8 @@ static uint8_t nand_byte(uint32_t off)
     return off * 3 + (off >> 11);
 }
 
-static char *make_nand_image(void)
+/* Its SNI says it has @blocks */
+static char *make_nand_image_sni(uint16_t blocks)
 {
     static const uint8_t id[] = { 0xc8, 0xd1 };
     g_autofree uint8_t *img = g_malloc(NAND_SIZE);
@@ -151,11 +153,16 @@ static char *make_nand_image(void)
     stw_le_p(img + 0x20, NAND_SPARE);
     stw_le_p(img + 0x22, NAND_PAGE);
     stw_le_p(img + 0x24, NAND_PPB);
-    stw_le_p(img + 0x26, NAND_BLOCKS);
+    stw_le_p(img + 0x26, blocks);
     stl_le_p(img + 0x1dc, crc32_le(img, 0x1dc));
     g_assert(write(fd, img, NAND_SIZE) == NAND_SIZE);
     close(fd);
     return path;
+}
+
+static char *make_nand_image(void)
+{
+    return make_nand_image_sni(NAND_BLOCKS);
 }
 
 static QTestState *start_flash(const char *path, const char *machine_opts)
@@ -1135,6 +1142,24 @@ static void test_nand_program_erase(void)
     unlink(path);
 }
 
+/*
+ * A part of over 1 GiB is refused. 32769 blocks of 128 KiB are 4 GiB and
+ * one block, which 32 bits cut to a part the size of a block.
+ */
+static void test_nand_size(void)
+{
+    static const uint16_t blocks[] = { 8193, 32769, 65535 };
+
+    for (int i = 0; i < ARRAY_SIZE(blocks); i++) {
+        g_autofree char *path = make_nand_image_sni(blocks[i]);
+        g_autofree char *args = g_strdup_printf(
+            "-machine ssc377d -drive if=mtd,format=raw,file=%s", path);
+
+        i6c_refused(args, "the most is 1024 MiB");
+        unlink(path);
+    }
+}
+
 /* With a flash image and no firmware, reset copies the IPL to the IMI */
 static void test_rom_ipl(void)
 {
@@ -1176,6 +1201,7 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/nand/read", test_nand_read);
     qtest_add_func("sigmastar-i6c/nand/program-erase",
                    test_nand_program_erase);
+    qtest_add_func("sigmastar-i6c/nand/size", test_nand_size);
     qtest_add_func("sigmastar-i6c/rom/ipl", test_rom_ipl);
 
     return g_test_run();
