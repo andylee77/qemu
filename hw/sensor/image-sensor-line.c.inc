@@ -40,14 +40,29 @@ static const ImageSensorLineTime image_sensor_gc4653_line = {
     .n = ARRAY_SIZE(image_sensor_gc4653_line_modes),
 };
 
+/*
+ * The T41 driver's tables differ in the PLL registers 0x061d and 0x061e.
+ * The rate is the sclk over the line length (2400 in the driver's doubled
+ * units, 1200 here). Measured on a T41NQ, thingino's 30 fps patch's table
+ * (0x22, 0x78: VTS 1500, 1800 and 3000 gave 44960 to 45020 lines/s). The
+ * driver's numbers, not measured: the table it replaces (0x21, 0x50: VTS
+ * 1875 at 20 fps, the rate this row held before), mode 1 (0x21, 0x6c: VTS
+ * 2025 at 25 fps), and the 20, 15 and 120 fps modes' 108 MHz (0x21, 0x60,
+ * the last by its own line length). Before a table is written, or for one
+ * not listed, the unpatched mode 0's rate stands.
+ */
 static const ImageSensorLineMode image_sensor_gc4023_line_modes[] = {
-    { IMAGE_SENSOR_PART_T41, 1200, 37500, { 0 } },
-    { IMAGE_SENSOR_PART_NONE, 1200, 45000, { 0 } },
+    { IMAGE_SENSOR_PART_T41, 1200, 45000, { 0x22, 0x78 } },
+    { IMAGE_SENSOR_PART_T41, 1200, 37500, { 0x21, 0x50 } },
+    { IMAGE_SENSOR_PART_T41, 1200, 50625, { 0x21, 0x6c } },
+    { IMAGE_SENSOR_PART_T41, 1200, 45000, { 0x21, 0x60 } },
+    { IMAGE_SENSOR_PART_T41, 1200, 37500, .any_sig = true },
+    { IMAGE_SENSOR_PART_NONE, 1200, 45000, .any_sig = true },
 };
 
 static const ImageSensorLineTime image_sensor_gc4023_line = {
     .hts = { 0x342, 0x343 }, .vts = { 0x340, 0x341 },
-    .sig = { 0 }, .nsig = 0,
+    .sig = { 0x61d, 0x61e }, .nsig = 2,
     .modes = image_sensor_gc4023_line_modes,
     .n = ARRAY_SIZE(image_sensor_gc4023_line_modes),
 };

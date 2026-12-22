@@ -1119,6 +1119,8 @@ typedef struct ImageSensorLineMode {
     uint32_t hts;
     uint32_t rate;              /* lines a second at that line length */
     uint8_t sig[IMAGE_SENSOR_LINE_SIG];
+    /* whatever the signature registers read: the row for the rest */
+    bool any_sig;
     /*
      * The lines a second the frame length's registers count, where the
      * rate above (a load's, the driver's lines x fps) is not it; 0: it
@@ -1952,10 +1954,11 @@ static uint32_t image_sensor_line_time_rate(ImageSensorState *s,
         if (m->part && m->part != part) {
             continue;
         }
-        while (k < lt->nsig && s->regs[lt->sig[k]] == m->sig[k]) {
+        while (!m->any_sig && k < lt->nsig &&
+               s->regs[lt->sig[k]] == m->sig[k]) {
             k++;
         }
-        if (k < lt->nsig) {
+        if (!m->any_sig && k < lt->nsig) {
             continue;
         }
         if (frame_rate) {

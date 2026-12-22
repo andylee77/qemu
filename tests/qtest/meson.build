@@ -210,7 +210,7 @@ qtests_mipsel = qtests_mips + \
     'ingenic-ivdc-pace-test', 'ingenic-ivdc-match-test', 'ingenic-ivdc-dual-test',
     'ingenic-isp-turns-test', 'ingenic-isp-mdns-test', 'ingenic-t20-temper-test',
     'ingenic-t20-raw-test', 'ingenic-sensor-noise-test',
-    'ingenic-sensor-exposure-test', 'ingenic-sensor-flicker-test', 'ingenic-sensor-sweep-test', 'ingenic-sensor-fault-test', 'ingenic-sensor-reset-test',
+    'ingenic-sensor-exposure-test', 'ingenic-sensor-flicker-test', 'ingenic-sensor-line-test', 'ingenic-sensor-sweep-test', 'ingenic-sensor-fault-test', 'ingenic-sensor-reset-test',
     'ingenic-sensor-scene-test', 'ingenic-sensor-id-test', 'ingenic-sensor-cw080-test', 'ingenic-sensor-mclk-test', 'ingenic-uboot-clocks-test', 'ingenic-atbm-test', 'ingenic-bcm-test', 'atbm-hera-link-test', 'ingenic-aic8800-test', 'ingenic-aic-usb-test',
     'ingenic-isp-groups-test', 'ingenic-isp-poke-test', 'ingenic-isp-bus-test', 'ingenic-isp-clock-test',
     'ingenic-sysost-test', 'ingenic-dpu-test', 'ingenic-gpio-test',
