@@ -145,21 +145,38 @@ static int clip8(int v)
     return v < 0 ? 0 : v > 255 ? 255 : v;
 }
 
-/* @fg over @bg at alpha @a: the ends exact, the rest a shift */
-static int blend(int bg, int fg, int a)
+/*
+ * A row of @fg over @bg at alphas @a: (f * a + b * (255 - a) + 128) >> 8, the
+ * ends exact, or @premultiplied with f added to that of black. A frame takes
+ * several jobs on the vCPU's thread, in the guest's time: -O2 alone does not
+ * vectorise these.
+ */
+#ifndef __clang__
+__attribute__((optimize("O3")))
+#endif
+static void mix_row(uint8_t *restrict out, const uint8_t *restrict bg,
+                    const uint8_t *restrict fg, const uint8_t *restrict a,
+                    uint32_t n, bool premultiplied)
 {
-    if (a == 0) {
-        return bg;
-    }
-    if (a == 255) {
-        return fg;
-    }
-    return (fg * a + bg * (255 - a) + 128) >> 8;
-}
+    if (premultiplied) {
+        for (uint32_t i = 0; i < n; i++) {
+            uint16_t b = bg[i], q = 255 - a[i];
+            uint16_t v = (uint16_t)(b * q + 128) >> 8;
 
-static int mix(int bg, int fg, int a, bool premultiplied)
-{
-    return premultiplied ? clip8(fg + blend(bg, 0, a)) : blend(bg, fg, a);
+            v = a[i] == 0 ? b : v;
+            v = a[i] == 255 ? 0 : v;
+            v += fg[i];
+            out[i] = v > 255 ? 255 : v;
+        }
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        uint16_t b = bg[i], f = fg[i], q = a[i];
+        uint16_t v = (uint16_t)(f * q + b * (255 - q) + 128) >> 8;
+
+        v = q == 0 ? b : v;
+        out[i] = q == 255 ? f : v;
+    }
 }
 
 /* A channel's coefficients C0..C4, two to a register, then the offsets */
@@ -192,59 +209,61 @@ static void ipu_osd_blend(IngenicIpuState *s, uint32_t para, uint32_t ox,
     uint32_t outs = R(IPU_OUT_STRIDE) ? R(IPU_OUT_STRIDE) : w;
     uint32_t nvs = R(IPU_NV_OUT_STRIDE) ? R(IPU_NV_OUT_STRIDE) : w;
     bool prem = para & PARA_PREMULTIPLIED;
-    g_autofree uint8_t *line = NULL;
-    uint32_t x0, x1;
+    /* the 2x2 blocks the picture touches, from x0 */
+    uint32_t x0 = ox & ~1u, cw = ((ox + ow + 1) & ~1u) - x0;
+    g_autofree uint8_t *work = g_malloc0((size_t)cw * 7);
+    uint8_t *line = work, *out = line + cw, *bg = out + cw;
+    uint8_t *fg = bg + cw, *fa = fg + cw, *mixed = fa + cw;
 
-    for (int idx = 0; idx < ow * oh; idx++) {
-        if (para & PARA_GLOBAL_ALPHA) {
-            pa[idx] = galpha;
-        } else if (para & PARA_ALPHA_X_GLOBAL) {
-            pa[idx] = pa[idx] * galpha >> 8;
+    if (para & PARA_GLOBAL_ALPHA) {
+        memset(pa, galpha, (size_t)ow * oh);
+    } else if (para & PARA_ALPHA_X_GLOBAL) {
+        for (size_t i = 0; i < (size_t)ow * oh; i++) {
+            pa[i] = pa[i] * galpha >> 8;
         }
     }
 
-    line = g_malloc(ow + 2);
     for (uint32_t j = 0; j < oh; j++) {
         hwaddr a = R(IPU_OUT_ADDR) + (hwaddr)(oy + j) * outs + ox;
 
         dma_read(a, line, ow);
-        for (uint32_t i = 0; i < ow; i++) {
-            line[i] = mix(line[i], py[j * ow + i], pa[j * ow + i], prem);
-        }
-        dma_write(a, line, ow);
+        mix_row(out, line, py + (size_t)j * ow, pa + (size_t)j * ow, ow, prem);
+        dma_write(a, out, ow);
     }
 
     /*
      * Chroma by 2x2 blocks: each pixel's own U and V blended, the four then
      * averaged; a pixel of the block outside the picture keeps the frame's
+     * (@fg and @fa are 0 there)
      */
-    x0 = ox & ~1u;
-    x1 = (ox + ow + 1) & ~1u;
     for (uint32_t cy = oy / 2; cy < (oy + oh + 1) / 2; cy++) {
         hwaddr a = R(IPU_NV_OUT_ADDR) + (hwaddr)cy * nvs + x0;
 
-        dma_read(a, line, x1 - x0);
-        for (uint32_t x = x0; x < x1; x += 2) {
-            for (int c = 0; c < 2; c++) {
-                const uint8_t *pc = c ? pv : pu;
-                int bg = line[x - x0 + c], sum = 0;
+        dma_read(a, line, cw);
+        for (int c = 0; c < 2; c++) {
+            const uint8_t *pc = c ? pv : pu;
 
-                for (uint32_t yy = cy * 2; yy < cy * 2 + 2; yy++) {
-                    for (uint32_t xx = x; xx < x + 2; xx++) {
-                        if (yy >= oy && yy < oy + oh &&
-                            xx >= ox && xx < ox + ow) {
-                            int idx = (yy - oy) * ow + (xx - ox);
+            for (uint32_t x = 0; x < cw; x += 2) {
+                bg[x] = bg[x + 1] = line[x + c];
+            }
+            for (uint32_t r = 0; r < 2; r++) {
+                uint32_t yy = cy * 2 + r;
+                size_t at = (size_t)(yy - oy) * ow;
 
-                            sum += mix(bg, pc[idx], pa[idx], prem);
-                        } else {
-                            sum += bg;
-                        }
-                    }
+                if (yy < oy || yy >= oy + oh) {
+                    memcpy(mixed + r * cw, bg, cw);
+                    continue;
                 }
-                line[x - x0 + c] = (sum + 2) >> 2;
+                memcpy(fg + (ox - x0), pc + at, ow);
+                memcpy(fa + (ox - x0), pa + at, ow);
+                mix_row(mixed + r * cw, bg, fg, fa, cw, prem);
+            }
+            for (uint32_t x = 0; x < cw; x += 2) {
+                line[x + c] = (mixed[x] + mixed[x + 1] + mixed[cw + x] +
+                               mixed[cw + x + 1] + 2) >> 2;
             }
         }
-        dma_write(a, line, x1 - x0);
+        dma_write(a, line, cw);
     }
 }
 
@@ -260,6 +279,7 @@ static void ipu_osd(IngenicIpuState *s, int n, uint32_t w, uint32_t h)
     g_autofree uint8_t *pic = NULL, *picuv = NULL;
     g_autofree uint8_t *py = NULL, *pu = NULL, *pv = NULL, *pa = NULL;
     int bpp = 1, at[4];
+    uint32_t raw, last = 0;
     IpuCsc k;
 
     if (type == PIC_RGB || type > PIC_1555 || (para & PARA_HIDDEN)) {
@@ -320,6 +340,16 @@ static void ipu_osd(IngenicIpuState *s, int n, uint32_t w, uint32_t h)
                 uint8_t px[4];
                 int r, g, b, idx = j * ow + i;
 
+                raw = bpp == 4 ? (uint32_t)ldl_le_p(q) : lduw_le_p(q);
+                if (idx && raw == last) {
+                    /* text on a plain ground: mostly runs of one colour */
+                    py[idx] = py[idx - 1];
+                    pu[idx] = pu[idx - 1];
+                    pv[idx] = pv[idx - 1];
+                    pa[idx] = pa[idx - 1];
+                    continue;
+                }
+                last = raw;
                 if (type == PIC_1555) {
                     /* the 5-bit fields, low first, fill the colour bytes */
                     uint16_t v = lduw_le_p(q);
