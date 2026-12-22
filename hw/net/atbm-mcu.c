@@ -55,7 +55,9 @@ static void atbm_mcu_send(AtbmCore *c, uint8_t type, const uint8_t *payload,
     f[0] = FRAME_START;
     f[1] = FRAME_MIN + len;
     f[2] = type;
-    memcpy(f + 3, payload, len);
+    if (len) {
+        memcpy(f + 3, payload, len);
+    }
     f[3 + len] = atbm_mcu_sum(f, 3 + len);
     trace_atbm_mcu_tx(type, len);
     qemu_chr_fe_write_all(&c->uart, f, FRAME_MIN + len);
