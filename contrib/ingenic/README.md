@@ -486,6 +486,27 @@ ramp, crossed by a white stripe every two seconds. Its options:
   what AE sets, in linear light, and AE answers `light`; it can change
   while the guest runs (given `id=cam`,
   `qom-set /machine/peripheral/cam light 5` for dusk)
+- `mains-hz`: the mains the light runs on, 50 or 60, off (0) by default.
+  The light then pulses at twice that (100 or 120 Hz) as
+  `1 - d cos(2 pi 2f t)`, a mean of 1 whatever the depth `d`: a rectified
+  sine (sin squared) at 100%. That shape is a choice, lamps differ. Each
+  line takes in the mean of it over its own integration time, which starts
+  at the frame's start (frame number times the frame period) plus the line
+  number times the line time, so the picture, the ISP's statistics and the
+  raw frames carry horizontal bands where the integration time is not a
+  whole number of the pulse's periods, none where it is, and the bands
+  drift from frame to frame by what the frame period leaves over. The
+  integration time is the one the exposure registers have latched (two
+  frames after the write, as on silicon), so it follows what AE or
+  anti-flicker picks; it applies to the models `light` lists, once the
+  guest has written an integration time. The picture's rows are taken as
+  the frame's lines in order, blanking counted, and the line time is the
+  model's. In WDR the long exposure's bands show in the fused picture and
+  each exposure's alone in its own; the IR LEDs do not flicker. With it
+  off every frame is as before
+- `flicker-depth`: how far the light swings, percent of its mean, 100 by
+  default, used with `mains-hz`. Both can change while the guest runs
+  (`qom-set /machine/peripheral/cam mains-hz 50`)
 - `scene`: a YUV4MPEG2 file or FIFO to see instead of the bars (below)
 
 A board's only sensor feeds whichever VIC its driver starts. The T40

@@ -130,6 +130,9 @@ struct ImageSensorState {
     uint32_t grey;              /* a flat grey of this luma, 0: the scene */
     uint32_t ambient_ir;        /* its IR, percent of its visible light */
     uint32_t ir;                /* the IR LEDs' at full power, percent */
+    uint32_t mains_hz;          /* the light's mains: 50 or 60, 0: steady */
+    uint32_t flicker_depth;     /* its swing, percent of the mean light */
+    ImageSensorRawPart part;    /* the SoC part last asking its timing */
     bool object;                /* a square crossing the ramp */
     bool motion;                /* the stripe and the square move */
     bool stamp;                 /* the frame number in cells, top left */

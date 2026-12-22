@@ -56,6 +56,23 @@
  * in and on the second takes it out, latching. "irled" names the LEDs'
  * GPIOs, or pwmN for a PWM channel, its duty the LED's power.
  *
+ * "mains-hz" (50 or 60; 0, the default, a steady light) makes the light
+ * flicker as a lamp on that mains does, "flicker-depth" (percent of the
+ * mean light, 100 by default) its swing, both settable at run time. The
+ * light pulses at twice the mains frequency as 1 - d cos(W t), the shape
+ * a choice (the mean stays 1, a rectified sine at 100), and each line takes
+ * in its mean over the line's integration time, which starts at the
+ * frame's start (frame number times the frame period) plus the line's
+ * number times the line time: horizontal bands, gone where the integration
+ * time is a whole number of the pulse's periods, drifting from frame to
+ * frame by the frame period's remainder. It follows the integration time
+ * as the exposure registers have latched it, on the parts that model them
+ * and once the guest has written one; the picture's rows are taken as the
+ * frame's lines in order, blanking counted. In WDR the long exposure's
+ * bands show in the fused picture, each exposure's alone in its own; the
+ * IR LEDs do not flicker. The picture, the statistics and the raw frames
+ * all come out banded.
+ *
  * The raw samples come in the sensor's own Bayer order, whatever order
  * the guest tells its ISP: the model's is the one the vendor drivers give
  * for the part's readout unmirrored and unflipped (their mbus_code, the
@@ -1951,35 +1968,49 @@ static uint32_t image_sensor_line_time_rate(ImageSensorState *s,
     return 0;
 }
 
+/* The lines (and their frame rate) the driver of @part starts in */
+static uint32_t image_sensor_mode_lines(const ImageSensorModel *m,
+                                        ImageSensorRawPart part,
+                                        uint32_t *fps)
+{
+    uint32_t lines = m ? m->lines : 0;
+
+    *fps = m ? m->lines_fps : 0;
+    if (m && part == IMAGE_SENSOR_PART_T21 && m->t21.lines) {
+        lines = m->t21.lines;
+        *fps = m->t21.fps;
+    } else if (m && part == IMAGE_SENSOR_PART_T23 && m->t23.lines) {
+        lines = m->t23.lines;
+        *fps = m->t23.fps;
+    } else if (m && part == IMAGE_SENSOR_PART_T31 && m->t31.lines) {
+        lines = m->t31.lines;
+        *fps = m->t31.fps;
+    } else if (m && part == IMAGE_SENSOR_PART_APICAL && m->apical.lines) {
+        lines = m->apical.lines;
+        *fps = m->apical.fps;
+    } else if (m && part == IMAGE_SENSOR_PART_T40 && m->t40.lines) {
+        lines = m->t40.lines;
+        *fps = m->t40.fps;
+    } else if (m && part == IMAGE_SENSOR_PART_T41 && m->t41.lines) {
+        lines = m->t41.lines;
+        *fps = m->t41.fps;
+    }
+    return lines;
+}
+
 uint32_t image_sensor_line_rate(ImageSensorState *s, ImageSensorRawPart part)
 {
     const ImageSensorModel *m = s->model;
-    uint32_t lines = m ? m->lines : 0, fps = m ? m->lines_fps : 0, rate;
+    uint32_t fps, lines = image_sensor_mode_lines(m, part, &fps), rate;
 
+    if (part != IMAGE_SENSOR_PART_NONE) {
+        s->part = part;
+    }
     if (m && m->line_time) {
         rate = image_sensor_line_time_rate(s, part, NULL);
         if (rate) {
             return rate;
         }
-    }
-    if (m && part == IMAGE_SENSOR_PART_T21 && m->t21.lines) {
-        lines = m->t21.lines;
-        fps = m->t21.fps;
-    } else if (m && part == IMAGE_SENSOR_PART_T23 && m->t23.lines) {
-        lines = m->t23.lines;
-        fps = m->t23.fps;
-    } else if (m && part == IMAGE_SENSOR_PART_T31 && m->t31.lines) {
-        lines = m->t31.lines;
-        fps = m->t31.fps;
-    } else if (m && part == IMAGE_SENSOR_PART_APICAL && m->apical.lines) {
-        lines = m->apical.lines;
-        fps = m->apical.fps;
-    } else if (m && part == IMAGE_SENSOR_PART_T40 && m->t40.lines) {
-        lines = m->t40.lines;
-        fps = m->t40.fps;
-    } else if (m && part == IMAGE_SENSOR_PART_T41 && m->t41.lines) {
-        lines = m->t41.lines;
-        fps = m->t41.fps;
     }
     return lines * fps;
 }
@@ -1991,6 +2022,9 @@ int64_t image_sensor_frame_ns(ImageSensorState *s, ImageSensorRawPart part)
     uint64_t vts = 0;
     uint32_t rate = 0;
 
+    if (part != IMAGE_SENSOR_PART_NONE) {
+        s->part = part;
+    }
     if (!lt || !lt->vts[0]) {
         return ns;
     }
@@ -2154,8 +2188,11 @@ bool image_sensor_frame_start(ImageSensorState *s, uint64_t frame)
     return true;
 }
 
-/* The exposure against the reference, 1.0 showing the scene as rendered */
-static double image_sensor_exposure(ImageSensorState *s)
+/*
+ * The exposure against the reference, 1.0 showing the scene as rendered; in
+ * @lines_out the integration time in lines, 0 until the guest has written one
+ */
+static double image_sensor_exposure(ImageSensorState *s, double *lines_out)
 {
     const ImageSensorExposure *e = s->model->exposure;
     uint64_t it = 0;
@@ -2164,6 +2201,7 @@ static double image_sensor_exposure(ImageSensorState *s)
     ImageSensorView view;
     uint64_t vts = 0;
 
+    *lines_out = 0;
     if (!e) {
         return 1.0;
     }
@@ -2186,6 +2224,7 @@ static double image_sensor_exposure(ImageSensorState *s)
         vts = vts ? vts : e->vts_fixed;
         it = vts > it ? vts - it : 1;
     }
+    *lines_out = (double)it / (1 << e->frac_bits);
     lines = it * 16 >> e->frac_bits;
     if (lines != s->traced_lines || gain != s->traced_gain) {
         s->traced_lines = lines;
@@ -2274,12 +2313,15 @@ static void image_sensor_sample_pins(ImageSensorState *s)
 
 /*
  * The visible light and the IR the sensor takes in at frame @frame, as
- * fractions of the reference room's light through the exposure
+ * fractions of the reference room's light through the exposure; @amb is the
+ * IR that comes with the room's light (the part of @ir that flickers with
+ * it, the LEDs' being steady) and @it the integration time in lines
  */
 static void image_sensor_light(ImageSensorState *s, uint64_t frame,
-                               double *vis, double *ir)
+                               double *vis, double *ir, double *amb,
+                               double *it)
 {
-    double e = image_sensor_exposure(s);
+    double e = image_sensor_exposure(s, it);
     double light = image_sensor_light_at(s, frame) / 100.0;
     double leds;
 
@@ -2298,6 +2340,7 @@ static void image_sensor_light(ImageSensorState *s, uint64_t frame,
                               s->traced_light);
     }
     *vis = e * light;
+    *amb = s->filter_in ? 0 : e * light * s->ambient_ir / 100.0;
     *ir = s->filter_in ? 0 : e * (light * s->ambient_ir / 100.0 +
                                   leds * s->ir / 100.0);
 }
@@ -2307,21 +2350,14 @@ static void image_sensor_light(ImageSensorState *s, uint64_t frame,
  * it, and the chroma with the luma, up to the colours as rendered, the
  * share IR has of it taking the colour out; as tables for luma and chroma
  */
-static void image_sensor_expose(ImageSensorState *s, double vis, double ir,
-                                double fuse, uint8_t *lut, uint8_t *clut)
+static void image_sensor_tables(double vis, double ir, double fuse,
+                                uint8_t *lut, uint8_t *clut)
 {
     double f = vis + ir;
     double c = f > 0 ? MIN(pow(f, 1 / 2.2), 1.0) * vis / f : 0;
     /* the brightest the fused exposures hold, put out at full scale */
     double k = MAX(MIN(f, fuse), 1.0);
-    const double key[3] = { vis, ir, fuse };
 
-    /* a frame's renders mostly ask for the tables of the last */
-    if (s->expose_valid && !memcmp(s->expose_key, key, sizeof(key))) {
-        memcpy(lut, s->expose_lut, 256);
-        memcpy(clut, s->expose_clut, 256);
-        return;
-    }
     for (int y = 0; y < 256; y++) {
         double n = MIN(MAX((y - 16) / 219.0, 0.0), 1.0);
         double l = MIN(pow(n, 2.2) * f, fuse ? fuse : 1.0);
@@ -2330,6 +2366,20 @@ static void image_sensor_expose(ImageSensorState *s, double vis, double ir,
         lut[y] = y < 16 ? y : 16 + lround(pow(l, 1 / 2.2) * 219);
         clut[y] = 128 + lround((y - 128) * c);
     }
+}
+
+static void image_sensor_expose(ImageSensorState *s, double vis, double ir,
+                                double fuse, uint8_t *lut, uint8_t *clut)
+{
+    const double key[3] = { vis, ir, fuse };
+
+    /* a frame's renders mostly ask for the tables of the last */
+    if (s->expose_valid && !memcmp(s->expose_key, key, sizeof(key))) {
+        memcpy(lut, s->expose_lut, 256);
+        memcpy(clut, s->expose_clut, 256);
+        return;
+    }
+    image_sensor_tables(vis, ir, fuse, lut, clut);
     memcpy(s->expose_key, key, sizeof(key));
     memcpy(s->expose_lut, lut, 256);
     memcpy(s->expose_clut, clut, 256);
@@ -3416,6 +3466,91 @@ static void image_sensor_scene_tint(uint32_t w, uint32_t h, uint8_t *luma,
     }
 }
 
+/*
+ * Mains flicker: the lamp's light pulses at twice the mains frequency as
+ * 1 - d cos(W t), W = 2 pi 2 f, the mean light 1 whatever the depth d (a
+ * rectified sine at d = 1: sin^2, the shape is a choice, lamps differ). A
+ * line takes in the mean of it over its integration time T, which starts
+ * at the frame's start plus the line's number times the line time, and
+ * that has a closed form:
+ *
+ *   1 - d cos(W (t + T / 2)) sin(W T / 2) / (W T / 2)
+ *
+ * The factor is 1 where T is a whole number of the pulse's periods, and
+ * bands everywhere else, which move from frame to frame as the frame
+ * period is not a whole number of them. The tables for it are made for
+ * the factor in steps of 1 / 256, as many as a frame's rows ask for.
+ */
+#define IMAGE_SENSOR_FLICKER_STEP 256
+
+/*
+ * The factor on the light of each of @h rows of the picture, whose
+ * integration time is @it lines. The rows span the lines of the frame the
+ * mode has, blanking included, and the line time is the model's; a model
+ * that has neither spreads the frame period over the rows.
+ */
+static void image_sensor_flicker_rows(ImageSensorState *s, uint64_t frame,
+                                      uint32_t h, double it, double *f)
+{
+    ImageSensorRawPart part = s->part;
+    uint32_t rate = image_sensor_line_rate(s, part), fps;
+    uint32_t nominal = image_sensor_mode_lines(s->model, part, &fps);
+    double frame_s = (double)image_sensor_frame_ns(s, part) /
+                     NANOSECONDS_PER_SECOND;
+    double line_s = rate ? 1.0 / rate : frame_s / h;
+    double lines = rate ? frame_s * rate : h;
+    double w = 2 * M_PI * 2 * s->mains_hz;
+    double half = w * it * line_s / 2;
+    double amp = MIN(s->flicker_depth, 100) / 100.0 *
+                 sin(half) / half;
+    double t0 = frame * frame_s + it * line_s / 2;
+
+    if (rate && nominal) {
+        lines = MIN(lines, nominal);
+    }
+    for (uint32_t y = 0; y < h; y++) {
+        f[y] = 1 - amp * cos(w * (t0 + y * lines / h * line_s));
+    }
+}
+
+static unsigned image_sensor_flicker_step(double f)
+{
+    return MIN(lround(f * IMAGE_SENSOR_FLICKER_STEP),
+               2 * IMAGE_SENSOR_FLICKER_STEP);
+}
+
+/*
+ * The exposure tables through each row of the picture, by the factor
+ * @f gives it on the light: @vis, @ir (of which @amb comes with the room's
+ * light, the LEDs' IR is steady) and @fuse are the light of a steady one
+ */
+static void image_sensor_flicker_apply(uint32_t w, uint32_t h, uint8_t *luma,
+                                       uint8_t *uv, const double *f,
+                                       double vis, double ir, double amb,
+                                       double fuse)
+{
+    enum { N = 2 * IMAGE_SENSOR_FLICKER_STEP + 1 };
+    g_autofree uint8_t *tab = g_malloc((size_t)N * 512);
+    bool built[N] = { false };
+
+    for (uint32_t y = 0; y < h; y++) {
+        unsigned q = image_sensor_flicker_step(f[y]);
+        uint8_t *lut = tab + q * 512;
+
+        if (!built[q]) {
+            double k = (double)q / IMAGE_SENSOR_FLICKER_STEP;
+
+            image_sensor_tables(vis * k, ir - amb + amb * k, fuse, lut,
+                                lut + 256);
+            built[q] = true;
+        }
+        image_sensor_map(luma + (size_t)y * w, w, lut);
+        if (!(y & 1) && y / 2 < h / 2) {
+            image_sensor_map(uv + (size_t)(y / 2) * w, w, lut + 256);
+        }
+    }
+}
+
 /* @sensor_noise: the sensor's noise on the luma, if the property is set */
 static void image_sensor_draw(ImageSensorState *s, uint64_t frame, uint32_t w,
                               uint32_t h, uint8_t *luma, uint8_t *uv,
@@ -3428,31 +3563,40 @@ static void image_sensor_draw(ImageSensorState *s, uint64_t frame, uint32_t w,
     uint32_t x0 = t * w / (2 * s->fps) % w;
     uint32_t bars_h = h * 2 / 3;
     uint8_t lut[256], clut[256];
-    double vis, ir, fuse = 0;
+    double vis, ir, amb, it, fuse = 0;
+    g_autofree double *rows = NULL;
     bool mirror = s->input & 1, flip = s->input & 2;
-    bool expose;
+    bool expose, band;
 
     s->frame = frame;
     image_sensor_latch(s, frame);
-    image_sensor_light(s, frame, &vis, &ir);
+    image_sensor_light(s, frame, &vis, &ir, &amb, &it);
     if (image_sensor_wdr(s)) {
         double r = image_sensor_wdr_ratio(s);
 
         if (s->exposure == IMAGE_SENSOR_SHORT) {
             vis /= r;
             ir /= r;
+            amb /= r;
+            it /= r;
         } else if (s->exposure == IMAGE_SENSOR_FUSED) {
             fuse = r;
         }
     }
     expose = s->model->exposure || vis != 1 || ir || fuse;
+    /* the fused picture takes the long exposure's bands */
+    band = s->mains_hz && s->flicker_depth && it > 0;
     if (expose) {
         image_sensor_expose(s, vis, ir, fuse, lut, clut);
+    }
+    if (band) {
+        rows = g_new(double, h);
+        image_sensor_flicker_rows(s, frame, h, it, rows);
     }
     if (!s->grey && image_sensor_scene_pick(s, frame)) {
         bool tint = image_sensor_tinted(s) && !s->untinted;
         /* the tables go in the copy of a picture that takes no tint */
-        bool in_copy = expose && !s->noise && !tint;
+        bool in_copy = expose && !s->noise && !band && !tint;
 
         image_sensor_scene_draw(s, w, h, luma, uv, mirror, flip,
                                 in_copy && !image_sensor_identity(lut) ?
@@ -3465,7 +3609,7 @@ static void image_sensor_draw(ImageSensorState *s, uint64_t frame, uint32_t w,
             image_sensor_tint(s->kelvin, g);
             image_sensor_scene_tint(w, h, luma, uv, g);
         }
-        if (expose && !s->noise && !in_copy) {
+        if (expose && !s->noise && !band && !in_copy) {
             image_sensor_map(luma, (size_t)w * h, lut);
             image_sensor_map(uv, (size_t)w * (h / 2), clut);
         }
@@ -3494,7 +3638,7 @@ static void image_sensor_draw(ImageSensorState *s, uint64_t frame, uint32_t w,
         image_sensor_tint_row(ramp, w, g);
     }
     /* without noise every row is one of these: expose them alone */
-    if (expose && !s->noise) {
+    if (expose && !s->noise && !band) {
         image_sensor_map(bar, w, lut);
         image_sensor_map(ramp, w, lut);
         image_sensor_map(bar + w, w, clut);
@@ -3516,7 +3660,7 @@ static void image_sensor_draw(ImageSensorState *s, uint64_t frame, uint32_t w,
         uint64_t span = 2 * s->fps, at = t % (2 * span);
         uint32_t ox = (at < span ? at : 2 * span - at) * (w - side) / span;
         uint32_t oy = (bars_h + (h - bars_h - side) / 2) & ~1;
-        bool mapped = expose && !s->noise;
+        bool mapped = expose && !s->noise && !band;
 
         ox = mirror ? w - side - ox : ox;
         oy = flip ? h - side - oy : oy;
@@ -3537,10 +3681,13 @@ overlays:
             r ^= r >> 13;
             luma[i] = MIN(MAX(luma[i] + (int)(r & 63) - 32, 0), 255);
         }
-        if (expose) {
+        if (expose && !band) {
             image_sensor_map(luma, (size_t)w * h, lut);
             image_sensor_map(uv, (size_t)w * (h / 2), clut);
         }
+    }
+    if (band) {
+        image_sensor_flicker_apply(w, h, luma, uv, rows, vis, ir, amb, fuse);
     }
     if (sensor_noise && s->sensor_noise) {
         image_sensor_noise_luma(s, frame, w, h, luma);
@@ -3889,6 +4036,33 @@ static void image_sensor_set_light(Object *obj, Visitor *v, const char *name,
     s->ramping = true;
 }
 
+/* "mains-hz": 0 (steady), 50 or 60; "flicker-depth": 0 to 100 */
+static void image_sensor_set_flicker(Object *obj, Visitor *v,
+                                     const char *name, void *opaque,
+                                     Error **errp)
+{
+    uint32_t *p = opaque, val;
+
+    if (!visit_type_uint32(v, name, &val, errp)) {
+        return;
+    }
+    if (p == &IMAGE_SENSOR(obj)->mains_hz ? val && val != 50 && val != 60 :
+        val > 100) {
+        error_setg(errp, "%s: %s", name,
+                   p == &IMAGE_SENSOR(obj)->mains_hz ?
+                   "0, 50 or 60 expected" : "0 to 100 expected");
+        return;
+    }
+    *p = val;
+}
+
+static void image_sensor_get_flicker(Object *obj, Visitor *v,
+                                     const char *name, void *opaque,
+                                     Error **errp)
+{
+    visit_type_uint32(v, name, opaque, errp);
+}
+
 static void image_sensor_get_flag(Object *obj, Visitor *v, const char *name,
                                   void *opaque, Error **errp)
 {
@@ -3959,6 +4133,7 @@ static void image_sensor_init(Object *obj)
     s->light_secs = 10;
     s->ambient_ir = 50;
     s->ir = 100;
+    s->flicker_depth = 100;
     s->motion = true;
     s->scene_fd = -1;
     s->latch = true;
@@ -4001,6 +4176,12 @@ static void image_sensor_init(Object *obj)
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint32_ptr(obj, "ir", &s->ir,
                                    OBJ_PROP_FLAG_READWRITE);
+    object_property_add(obj, "mains-hz", "uint32", &uint32_type_info,
+                        image_sensor_get_flicker, image_sensor_set_flicker,
+                        NULL, &s->mains_hz);
+    object_property_add(obj, "flicker-depth", "uint32", &uint32_type_info,
+                        image_sensor_get_flicker, image_sensor_set_flicker,
+                        NULL, &s->flicker_depth);
     object_property_add(obj, "object", "bool",
                         &bool_type_info, image_sensor_get_flag,
                         image_sensor_set_flag, NULL, &s->object);
@@ -4047,6 +4228,25 @@ static const VMStateDescription vmstate_image_sensor_reset_busy = {
     .needed = image_sensor_reset_busy_needed,
     .fields = (const VMStateField[]) {
         VMSTATE_INT64(reset_busy_until, ImageSensorState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool image_sensor_flicker_needed(void *opaque)
+{
+    ImageSensorState *s = opaque;
+
+    return s->mains_hz != 0;
+}
+
+static const VMStateDescription vmstate_image_sensor_flicker = {
+    .name = "image-sensor/flicker",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = image_sensor_flicker_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(mains_hz, ImageSensorState),
+        VMSTATE_UINT32(flicker_depth, ImageSensorState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -4107,6 +4307,7 @@ static const VMStateDescription vmstate_image_sensor = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_image_sensor_reset_busy,
+        &vmstate_image_sensor_flicker,
         NULL
     }
 };
