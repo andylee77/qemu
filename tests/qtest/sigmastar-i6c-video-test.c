@@ -401,6 +401,7 @@ static void test_size_limit(void)
 #define RING_Y              0x00700000
 #define RING_C              (RING_Y + 8 * OUT_PITCH)
 #define RING_SIDE           (RING_C + 4 * OUT_PITCH)
+#define NARROW              0x00780000
 
 /* Port 1, a frame port of the ring's frame size, for the lines to compare */
 static void ring_frame_port(QTestState *qts)
@@ -459,6 +460,50 @@ static void test_ring(void)
     qtest_writew(qts, PORT(0, 0x20), 0x8000 | PORT_EN);
     ring_frame_port(qts);
     ring_check(qts);
+    qtest_quit(qts);
+}
+
+/*
+ * Chroma blocks half as wide as the luma, on a frame port and on the ring:
+ * each line is the left half of the frame's own chroma line
+ */
+static void test_narrow_chroma(void)
+{
+    QTestState *qts = video_start();
+    uint8_t row[OUT_W], want[OUT_W];
+
+    /* Port 0 the ring, whole; port 1 the frame; port 2 as port 1, narrow */
+    port_block(qts, 0, RING_Y, OUT_H);
+    port_block(qts, 1, RING_Y + OUT_H * OUT_PITCH, OUT_H / 2);
+    qtest_writew(qts, PORT(0, 0x25), OUT_W / 2);
+    qtest_writew(qts, PORT(0, 0x00), 0x8000 | PORT_EN);
+    qtest_writew(qts, PORT(0, 0x20), 0x8000 | PORT_EN);
+    ring_frame_port(qts);
+    for (int k = 0; k < 2; k++) {
+        uint32_t addr = NARROW + k * OUT_H * OUT_PITCH;
+        int r = k * 0x20;
+
+        qtest_writew(qts, PORT(2, r + 0x02), OUT_PITCH / 16);
+        qtest_writew(qts, PORT(2, r + 0x03), k ? OUT_H / 2 : OUT_H);
+        qtest_writew(qts, PORT(2, r + 0x05), k ? OUT_W / 2 : OUT_W);
+        qtest_writew(qts, PORT(2, r + 0x06), addr >> 4 & 0xffff);
+        qtest_writew(qts, PORT(2, r + 0x07), addr >> 20);
+        qtest_writew(qts, PORT(2, r + 0x00), PORT_EN);
+    }
+    qtest_memset(qts, DRAM + RING_Y, 0xaa, 2 * OUT_H * OUT_PITCH);
+    qtest_memset(qts, DRAM + NARROW, 0xaa, 2 * OUT_H * OUT_PITCH);
+    qtest_clock_step(qts, 101 * MS + FRAME);
+
+    for (int y = 0; y < OUT_H / 2; y++) {
+        qtest_memread(qts, DRAM + OUT_C + y * OUT_PITCH, want, OUT_W);
+        memset(want + OUT_W / 2, 0xaa, OUT_W / 2);
+        qtest_memread(qts, DRAM + RING_Y + (OUT_H + y) * OUT_PITCH, row,
+                      OUT_W);
+        g_assert_cmpmem(row, OUT_W, want, OUT_W);
+        qtest_memread(qts, DRAM + NARROW + (OUT_H + y) * OUT_PITCH, row,
+                      OUT_W);
+        g_assert_cmpmem(row, OUT_W, want, OUT_W);
+    }
     qtest_quit(qts);
 }
 
@@ -539,6 +584,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/video/frame_port", test_frame_port);
     qtest_add_func("/sigmastar-i6c/video/size_limit", test_size_limit);
     qtest_add_func("/sigmastar-i6c/video/ring", test_ring);
+    qtest_add_func("/sigmastar-i6c/video/narrow_chroma", test_narrow_chroma);
     qtest_add_func("/sigmastar-i6c/video/ring_flag", test_ring_flag);
     qtest_add_func("/sigmastar-i6c/video/statistics", test_statistics);
 

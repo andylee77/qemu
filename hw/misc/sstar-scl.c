@@ -217,17 +217,19 @@ static bool scl_block(SStarSclState *s, int port, int k, uint64_t *addr,
     return *addr && *width && *lines;
 }
 
+/* @lines of @width bytes at @p, @stride apart, to @addr, @pitch apart */
 static void scl_put(SStarSclState *s, uint64_t addr, uint32_t pitch,
-                    const uint8_t *p, uint32_t width, uint32_t lines)
+                    const uint8_t *p, uint32_t stride, uint32_t width,
+                    uint32_t lines)
 {
-    if (pitch == width) {
+    if (pitch == width && stride == width) {
         address_space_write(&s->miu_as, addr, MEMTXATTRS_UNSPECIFIED, p,
                             (hwaddr)width * lines);
         return;
     }
     for (uint32_t y = 0; y < lines; y++) {
         address_space_write(&s->miu_as, addr + (hwaddr)y * pitch,
-                            MEMTXATTRS_UNSPECIFIED, p + (size_t)y * width,
+                            MEMTXATTRS_UNSPECIFIED, p + (size_t)y * stride,
                             width);
     }
 }
@@ -237,18 +239,18 @@ static void scl_put(SStarSclState *s, uint64_t addr, uint32_t pitch,
  * whole plane), line y at ring line y modulo its depth
  */
 static void scl_put_ring(SStarSclState *s, uint64_t addr, uint64_t end,
-                         uint32_t pitch, const uint8_t *p, uint32_t width,
-                         uint32_t lines)
+                         uint32_t pitch, const uint8_t *p, uint32_t stride,
+                         uint32_t width, uint32_t lines)
 {
-    uint32_t depth = end > addr ? (end - addr) / pitch : lines;
+    uint64_t depth = end > addr ? (end - addr) / pitch : lines;
 
     if (depth >= lines) {
-        scl_put(s, addr, pitch, p, width, lines);
+        scl_put(s, addr, pitch, p, stride, width, lines);
         return;
     }
     for (uint32_t y = 0; y < lines && depth; y++) {
         address_space_write(&s->miu_as, addr + (hwaddr)(y % depth) * pitch,
-                            MEMTXATTRS_UNSPECIFIED, p + (size_t)y * width,
+                            MEMTXATTRS_UNSPECIFIED, p + (size_t)y * stride,
                             width);
     }
 }
@@ -316,23 +318,23 @@ static void scl_output(SStarSclState *s)
         image_sensor_render_planes(sensor, sensor->frame, yw, yl, luma, uv);
         trace_sstar_scl_output(port, yw, yl, ya);
         if (!scl_port_is_ring(s, port)) {
-            scl_put(s, ya, yp, luma, yw, yl);
+            scl_put(s, ya, yp, luma, yw, yw, yl);
             if (scl_block(s, port, 1, &ca, &cp, &cw, &cl)) {
-                scl_put(s, ca, cp, uv, MIN(cw, yw), MIN(cl, yl / 2));
+                scl_put(s, ca, cp, uv, yw, MIN(cw, yw), MIN(cl, yl / 2));
             }
             continue;
         }
         scl_keep_ring(s, ya, luma, uv, yw, yl);
         if (scl_block(s, port, 1, &ca, &cp, &cw, &cl)) {
             scl_put_ring(s, ya, scl_ring_end(s, port, 0, ya, ca), yp, luma,
-                         yw, yl);
+                         yw, yw, yl);
             scl_put_ring(s, ca,
                          scl_ring_end(s, port, 1, ca,
                                       scl_block_addr(s, port, 2)),
-                         cp, uv, MIN(cw, yw), MIN(cl, yl / 2));
+                         cp, uv, yw, MIN(cw, yw), MIN(cl, yl / 2));
         } else {
             scl_put_ring(s, ya, scl_ring_end(s, port, 0, ya, 0), yp, luma,
-                         yw, yl);
+                         yw, yw, yl);
         }
     }
 }
