@@ -9828,7 +9828,9 @@ static ImageSensorState *isp_vic_sensor(IngenicIspState *s, unsigned n)
  * it queues the channel's buffer) and each enabled channel has its
  * buffers, or ten frame times after the serving (a channel the driver
  * skips stays empty; a loaded host has stalled a guest for most of a
- * second there, and a frame let go early jams the driver's lists).
+ * second there, and a frame let go early jams the driver's lists). The
+ * time counted is the time VIC 0 looked, every ms: a host that stops QEMU
+ * runs the virtual clock on, and its timers before the guest's CPU after.
  *
  * Over IVDC the encoder has to start on a frame within some 500 lines of
  * it, the next sensor's frame following on the ring, which silicon's
@@ -9860,6 +9862,22 @@ static bool isp_ivdc_unserved(IngenicIspState *s)
     return s->isp_level;
 }
 
+/* VIC @v looks again, late: the holds start later by what it missed */
+static void isp_hold_shift(IngenicIspState *s, IngenicIspVic *v, int64_t now)
+{
+    int64_t missed = v->polled ? now - v->polled - SCALE_MS : 0;
+
+    v->polled = now;
+    if (missed <= 0) {
+        return;
+    }
+    v->served += v->served ? missed : 0;
+    if (!v->n) {
+        s->ivdc_held += s->ivdc_held ? missed : 0;
+        s->ivdc_unserved += s->ivdc_unserved ? missed : 0;
+    }
+}
+
 static const char *isp_frame_held(IngenicIspState *s, IngenicIspVic *v,
                                   int64_t period)
 {
@@ -9868,6 +9886,7 @@ static const char *isp_frame_held(IngenicIspState *s, IngenicIspVic *v,
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     bool late;
 
+    isp_hold_shift(s, v, now);
     if (!v->n && !isp_turns(s)) {
         bool busy = s->ivdc_coding || s->ivdc_waiting;
 
@@ -11055,6 +11074,7 @@ static void isp_frame_run(IngenicIspVic *v)
         timer_mod(v->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
         return;
     }
+    v->polled = 0;
     isp_vic_wait(v, NULL);
     v->frame++;
     if (!image_sensor_frame_start(sensor, v->frame)) {
@@ -11240,6 +11260,7 @@ static void isp_vic_start(IngenicIspState *s, int vic)
     trace_ingenic_isp_vic(vic, "start");
     s->vic_running |= BIT(vic);
     s->vic[vic].served = 0;
+    s->vic[vic].polled = 0;
     if (isp_layout(s)->vic_turns && !vic) {
         /* the driver counts its sensors' frames from 0 as it starts */
         s->core_turn = 0;
@@ -12698,6 +12719,7 @@ static void ingenic_isp_reset_hold(Object *obj, ResetType type)
         timer_del(s->vic[v].timer);
         s->vic[v].frame = 0;
         s->vic[v].served = 0;
+        s->vic[v].polled = 0;
         s->vic[v].sub = 0;
     }
     memset(s->regs, 0, sizeof(s->regs));
@@ -13486,6 +13508,9 @@ static int ingenic_isp_pre_load(void *opaque)
 
     isp_quiesce(s);
     s->due = 0;
+    for (unsigned v = 0; v < INGENIC_ISP_VICS; v++) {
+        s->vic[v].polled = 0;           /* on the clock before the load */
+    }
     return 0;
 }
 

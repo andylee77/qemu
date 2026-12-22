@@ -15,7 +15,10 @@
  * channel for the next sensor, writing its Y push FIFO clear, after it
  * queues its buffer: VIC 0 holds the next frame until all three are set
  * up, or ten frame times after the last was served, and the frame goes out
- * on the channels enabled as it goes.
+ * on the channels enabled as it goes. A host that stops QEMU for longer than
+ * that (its virtual clock running on) does not use the hold up: the frame let
+ * go then, before the guest ran, had a 7.4 T23 kernel's tx-isp clear the
+ * buffer it queued next, run out of list nodes and oops.
  *
  * Status bit 28 is raised by each line the ISP sends: cleared, it comes
  * back with the next line, and stays clear through the vertical blank.
@@ -239,6 +242,46 @@ static void switch_hold(QTestState *qts)
     g_assert_true(took(qts));
 }
 
+/* The host stops QEMU for @ns: the clock jumps, no timer runs meanwhile */
+static void host_stall(QTestState *qts, int64_t ns)
+{
+    qtest_qmp_assert_success(qts, "{ 'execute': 'stop' }");
+    qtest_clock_step(qts, ns);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+}
+
+static void test_switch_stall(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-t23 "
+                                 "-device image-sensor,model=jxq03,bus=i2c0,"
+                                 "fps=25 -device image-sensor,model=jxq03,"
+                                 "bus=i2c0,address=0x32,input=1,fps=25");
+
+    qtest_writel(qts, CPM_CLKGR0, 0);
+    qtest_writel(qts, CPM_CLKGR1, 0);
+    qtest_writel(qts, ISP_CH_EN, 1);
+    qtest_writel(qts, ISP_VIC_SWITCH, 0x80010001);
+    serve(qts, true);
+    qtest_writel(qts, ISP_VIC, 1);
+    qtest_clock_step(qts, FRAME_NS + MS);
+    g_assert_true(took(qts));
+
+    /* served, the next frame waiting for the channels as the host stalls */
+    serve(qts, false);
+    qtest_clock_step(qts, FRAME_NS + 10 * MS);
+    host_stall(qts, 20 * (int64_t)FRAME_NS);
+    qtest_clock_step(qts, 10 * MS);
+    g_assert_false(took(qts));
+
+    /* the guest goes on and sets them up: the frame goes at once */
+    for (int n = 0; n < 3; n++) {
+        qtest_writel(qts, ISP_CH0 + n * 0x100 + 0x44, 0);
+    }
+    qtest_clock_step(qts, 2 * MS);
+    g_assert_true(took(qts));
+    qtest_quit(qts);
+}
+
 static void test_switch(void)
 {
     QTestState *qts = qtest_init("-machine ingenic-t23 "
@@ -401,6 +444,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ingenic-ivdc-pace/t23/switch", test_switch);
     qtest_add_func("/ingenic-ivdc-pace/t23/switch-auto", test_switch_auto);
     qtest_add_func("/ingenic-ivdc-pace/t23/switch-turns", test_switch_turns);
+    qtest_add_func("/ingenic-ivdc-pace/t23/switch-stall", test_switch_stall);
     qtest_add_func("/ingenic-ivdc-pace/t32/serve", test_t32_serve);
     qtest_add_func("/ingenic-ivdc-pace/t32/scaled", test_t32_scaled);
     return g_test_run();

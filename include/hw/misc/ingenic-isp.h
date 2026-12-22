@@ -73,6 +73,7 @@ typedef struct IngenicIspVic {
     const char *waiting;                /* why it last waited, traced */
     int64_t served;                     /* when the guest served its last */
                                         /* frame behind a MIPI switch */
+    int64_t polled;                     /* when it last looked, holding */
     uint32_t sub;                       /* T32: which of its two inputs */
 } IngenicIspVic;
 
