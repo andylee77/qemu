@@ -1235,7 +1235,9 @@ static void ingenic_t31_sfc_realize(DeviceState *dev, Error **errp)
             blk_getlength(blk_by_legacy_dinfo(di)));
     }
     s->flash_data = g_malloc0(s->flash_size);
-    memset(s->flash_data, 0xFF, s->flash_size);
+    if (s->flash_size) {
+        memset(s->flash_data, 0xFF, s->flash_size);
+    }
 
     if (di) {
         BlockBackend *blk = blk_by_legacy_dinfo(di);
