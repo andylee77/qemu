@@ -45,8 +45,10 @@ static inline JK_AI JkB8 jk_pick(JkB16 b, int c)
 #endif
     return r;
 }
+#endif
 
-static inline JK_AI JkV8 jk_load(const int32_t *p)
+/* per variant: clang refuses a 256-bit argument across differing targets */
+static inline JK_AI JK_ATTR JkV8 JK(load)(const int32_t *p)
 {
     JkV8 v;
 
@@ -54,11 +56,10 @@ static inline JK_AI JkV8 jk_load(const int32_t *p)
     return v;
 }
 
-static inline JK_AI void jk_store(int32_t *p, JkV8 v)
+static inline JK_AI JK_ATTR void JK(store)(int32_t *p, JkV8 v)
 {
     memcpy(p, &v, sizeof(v));
 }
-#endif
 
 /* a vector of one value */
 static inline JK_AI JK_ATTR JkV8 JK(bcast)(int32_t x)
@@ -84,12 +85,12 @@ static inline JK_AI JK_ATTR void JK(gather_y)(int32_t px[64],
 #ifdef JK_AVX2
         __m128i b = _mm_loadl_epi64((const __m128i *)(src + j * stride));
 
-        jk_store(px + 8 * j, (JkV8)_mm256_cvtepu8_epi32(b) - 128);
+        JK(store)(px + 8 * j, (JkV8)_mm256_cvtepu8_epi32(b) - 128);
 #else
         JkB8 b;
 
         memcpy(&b, src + j * stride, sizeof(b));
-        jk_store(px + 8 * j, __builtin_convertvector(b, JkV8) - 128);
+        JK(store)(px + 8 * j, __builtin_convertvector(b, JkV8) - 128);
 #endif
     }
 }
@@ -109,12 +110,12 @@ static inline JK_AI JK_ATTR void JK(gather_c)(int32_t px[64],
             m = _mm_add_epi8(m, _mm_set_epi64x(0, 0x0101010101010101));
         }
         b = _mm_shuffle_epi8(b, m);
-        jk_store(px + 8 * j, (JkV8)_mm256_cvtepu8_epi32(b) - 128);
+        JK(store)(px + 8 * j, (JkV8)_mm256_cvtepu8_epi32(b) - 128);
 #else
         JkB16 b;
 
         memcpy(&b, src + j * stride, sizeof(b));
-        jk_store(px + 8 * j, __builtin_convertvector(jk_pick(b, c), JkV8) -
+        JK(store)(px + 8 * j, __builtin_convertvector(jk_pick(b, c), JkV8) -
                              128);
 #endif
     }
@@ -187,7 +188,7 @@ static inline JK_AI JK_ATTR void JK(dct_el200)(int32_t px[64])
 
     JK_UNROLL
     for (int i = 0; i < 8; i++) {
-        v[i] = jk_load(px + 8 * i);
+        v[i] = JK(load)(px + 8 * i);
     }
     JK(transpose)(v);
     JK(dct8v)(v);
@@ -195,7 +196,7 @@ static inline JK_AI JK_ATTR void JK(dct_el200)(int32_t px[64])
     JK(dct8v)(v);
     JK_UNROLL
     for (int i = 0; i < 8; i++) {
-        jk_store(px + 8 * i, v[i]);
+        JK(store)(px + 8 * i, v[i]);
     }
 }
 
@@ -213,9 +214,9 @@ static inline JK_AI JK_ATTR void JK(dct_t32)(int32_t px[64])
 
         JK_UNROLL
         for (int i = 0; i < 8; i++) {
-            JkV8 p = (JK(bcast)(px[r * 8 + i]) * jk_load(jpeg_t32_abs[i]) +
+            JkV8 p = (JK(bcast)(px[r * 8 + i]) * JK(load)(jpeg_t32_abs[i]) +
                       128) >> 8;
-            JkV8 m = jk_load(jpeg_t32_neg[i]);
+            JkV8 m = JK(load)(jpeg_t32_neg[i]);
 
             acc += (p ^ m) - m;
         }
@@ -237,7 +238,7 @@ static inline JK_AI JK_ATTR void JK(dct_t32)(int32_t px[64])
         acc = (acc & ~m) | (1023 & m);
         m = acc < -1023;
         acc = (acc & ~m) | (-1023 & m);
-        jk_store(px + 8 * k, acc);
+        JK(store)(px + 8 * k, acc);
     }
 }
 
@@ -277,8 +278,8 @@ static inline JK_AI JK_ATTR uint64_t JK(block)(int32_t px[64], bool t32,
     JK_UNROLL
     for (int i = 0; i < 8; i++) {
         typedef int16_t JkS8 __attribute__((vector_size(16)));
-        JkV8 n = (jk_load(px + 8 * i) * jk_load(mul + 8 * i) +
-                  jk_load(half + 8 * i)) >> jk_load(shift + 8 * i);
+        JkV8 n = (JK(load)(px + 8 * i) * JK(load)(mul + 8 * i) +
+                  JK(load)(half + 8 * i)) >> JK(load)(shift + 8 * i);
         JkS8 w = __builtin_convertvector(n, JkS8);
 
         memcpy(q + 8 * i, &w, sizeof(w));
