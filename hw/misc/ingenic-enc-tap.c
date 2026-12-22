@@ -505,7 +505,9 @@ static void tap_emit(IngenicEncTap *t, TapAu *a, const uint8_t *hdr,
 
     memcpy(buf, hdr, hlen);
     memcpy(buf + hlen, data, dlen);
-    memcpy(buf + hlen + dlen, tail, tlen);
+    if (tlen) {
+        memcpy(buf + hlen + dlen, tail, tlen);
+    }
     trace_ingenic_enc_tap_emit(a->name, s->idx, hlen, dlen + tlen, key,
                                (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - a->t0) /
                                SCALE_MS);
