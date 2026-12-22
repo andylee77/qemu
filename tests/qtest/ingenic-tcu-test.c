@@ -131,6 +131,7 @@ static void test_case(const void *data)
     g_assert_cmphex(qtest_readl(qts, TCU + TCU_TSR) & 0xff, ==, 0);
 
     qtest_writel(qts, TCU + TCU_TFCR, 0xffffffff);
+    qtest_writel(qts, TCU + TCU_TSCR, 1u << 16);
     qtest_writel(qts, TCU + 0x0c, 0x1a | 1 << 10);     /* WDT TCSR */
     g_assert_cmphex(qtest_readl(qts, TCU + TCU_TFR), ==, c->tmr & 1u << 24);
     qtest_quit(qts);
@@ -721,6 +722,7 @@ static void test_tcsr_gate(void)
 static QTestState *wdt_expire(const char *extra)
 {
     QTestState *qts = qtest_initf("-machine ingenic-t31 %s", extra);
+    qtest_writel(qts, TCU + TCU_TSCR, 1u << 16);   /* WDTS: clock on */
 
     qtest_writel(qts, TCU + 0x0c, 1 << 2);         /* WDT TCSR: EXCLK */
     qtest_writel(qts, TCU + 0x00, 24000);          /* WDT TDR */
@@ -747,6 +749,7 @@ static void test_wdt(void)
 static QTestState *wdt_count_on(const char *machine)
 {
     QTestState *qts = qtest_initf("-machine %s", machine);
+    qtest_writel(qts, TCU + TCU_TSCR, 1u << 16);   /* WDTS: clock on */
 
     qtest_writel(qts, TCU + 0x0c, 1 << 2);         /* WDT TCSR: EXCLK */
     qtest_writel(qts, TCU + 0x00, 0xffff);         /* WDT TDR */
@@ -765,6 +768,7 @@ static QTestState *wdt_count(void)
 static QTestState *wdt_rtc_on(const char *machine, uint32_t counts)
 {
     QTestState *qts = qtest_initf("-machine %s", machine);
+    qtest_writel(qts, TCU + TCU_TSCR, 1u << 16);   /* WDTS: clock on */
 
     qtest_writel(qts, TCU + 0x0c, 1 << 1);         /* WDT TCSR: RTC */
     qtest_writel(qts, TCU + 0x00, 0xffff);         /* WDT TDR */
@@ -827,6 +831,7 @@ static void test_wdt_rtc(void)
     for (int i = 0; i < ARRAY_SIZE(parts); i++) {
         QTestState *qts = qtest_initf("-machine %s", parts[i].machine);
 
+        qtest_writel(qts, TCU + TCU_TSCR, 1u << 16);
         qtest_writel(qts, TCU + 0x0c, 1 << 1);     /* WDT TCSR: RTC */
         qtest_writel(qts, TCU + 0x00, 0xffff);
         qtest_writel(qts, TCU + 0x04, 1);
@@ -893,6 +898,7 @@ static void test_wdt_rsr(void)
 
         g_assert_cmphex(qtest_readl(qts, CPM_RSR), ==, 1);
         for (int k = 0; k < 2; k++) {
+            qtest_writel(qts, TCU + TCU_TSCR, 1u << 16);
             qtest_writel(qts, TCU + 0x0c, 1 << 1);   /* WDT TCSR: RTC */
             qtest_writel(qts, TCU + 0x00, 10);
             qtest_writel(qts, TCU + 0x08, 0);
@@ -918,6 +924,41 @@ static void test_wdt_wrap(void)
     qtest_clock_step(qts, 200000);                 /* past 0xffff to 1000 */
     qtest_qmp_eventwait(qts, "RESET");
     qtest_quit(qts);
+}
+
+/*
+ * TSR out of reset has only WDTS set on every part measured, read at a
+ * U-Boot prompt after two cold boots; the T30, T33 and T40N are unmeasured
+ */
+static void test_tsr_reset(void)
+{
+    static const struct {
+        const char *args;
+        uint32_t tsr;
+    } parts[] = {
+        { "-machine ingenic-t31", 1u << 16 },
+        { "-machine ingenic-t20", 1u << 16 },
+        { "-machine ingenic-t21", 1u << 16 },
+        { "-machine ingenic-t32", 1u << 16 },
+        { "-machine ingenic-t41", 1u << 16 },
+        { "-machine ingenic-a1", 1u << 16 },
+        { "-machine ingenic-t40 -global ingenic-t40.soc-variant=t40xp",
+          1u << 16 },
+        { "-machine ingenic-t30", 0 },
+        { "-machine ingenic-t33", 0 },
+        { "-machine ingenic-t40", 0 },
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(parts); i++) {
+        QTestState *qts = qtest_init(parts[i].args);
+
+        g_assert_cmphex(qtest_readl(qts, TCU + TCU_TSR), ==, parts[i].tsr);
+        if (parts[i].tsr) {
+            qtest_writel(qts, TCU + TCU_TSCR, 1u << 16);
+            g_assert_cmphex(qtest_readl(qts, TCU + TCU_TSR), ==, 0);
+        }
+        qtest_quit(qts);
+    }
 }
 
 /* WDTS stops the count where it is; TCSR without a clock does too */
@@ -969,6 +1010,7 @@ static QTestState *t41_wdt_fed(void)
 {
     QTestState *qts = qtest_init("-machine ingenic-t41");
 
+    qtest_writel(qts, TCU + TCU_TSCR, 1u << 16);
     qtest_writel(qts, TCU + 0x00, 0xffff);
     qtest_writel(qts, TCU + 0x0c, 3 << 3 | 1 << 1);
     qtest_writel(qts, TCU + 0x04, 1);
@@ -1065,6 +1107,7 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-tcu/wdt", test_wdt);
     qtest_add_func("ingenic-tcu/wdt-wrap", test_wdt_wrap);
     qtest_add_func("ingenic-tcu/wdt-stop", test_wdt_stop);
+    qtest_add_func("ingenic-tcu/tsr-reset", test_tsr_reset);
     qtest_add_func("ingenic-tcu/wdt-above", test_wdt_above);
     qtest_add_func("ingenic-tcu/wdt-t33", test_wdt_t33);
     qtest_add_func("ingenic-tcu/wdt-rtc", test_wdt_rtc);

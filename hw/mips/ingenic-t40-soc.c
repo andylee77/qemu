@@ -1095,6 +1095,15 @@ static void ingenic_t40_realize(DeviceState *dev, Error **errp)
         /* and drops every write to a stopped channel */
         qdev_prop_set_uint32(DEVICE(&s->tcu), "stop-drops", 0xf);
     }
+    /*
+     * TSR out of reset has only WDTS set: read at a U-Boot prompt after two
+     * cold boots on a T40XP and a T41NQ (the T41LQ takes the T41NQ's). The
+     * T40N is unmeasured and keeps 0.
+     */
+    if (t41 || !strcmp(ingenic_t40_find_variant(s->soc_variant)->name,
+                       "t40xp")) {
+        qdev_prop_set_uint32(DEVICE(&s->tcu), "tsr-reset", 1u << 16);
+    }
     /* a T40N's and T41NQ's watchdog counts on with TCER clear */
     qdev_prop_set_bit(DEVICE(&s->tcu), "wdt-tcer-runs", true);
     sysbus_realize(SYS_BUS_DEVICE(&s->tcu), &error_fatal);

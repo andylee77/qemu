@@ -1028,7 +1028,7 @@ static void tcu_reset_hold(Object *obj, ResetType type)
     s->ost_csr = 0;
 
     s->ter = 0;
-    s->tsr = 0;
+    s->tsr = s->tsr_reset;
     s->tfr = 0;
     s->tmr = s->flags;          /* all flags masked at reset */
     s->tstr = 0;
@@ -1202,6 +1202,7 @@ static const VMStateDescription vmstate_tcu = {
 static const Property tcu_properties[] = {
     DEFINE_PROP_UINT32("flags", IngenicTcuState, flags, 0x00ff80ff),
     DEFINE_PROP_UINT32("tdfr-reset", IngenicTcuState, tdfr_reset, 0xffff),
+    DEFINE_PROP_UINT32("tsr-reset", IngenicTcuState, tsr_reset, 0),
     DEFINE_PROP_UINT32("tcsr-mask", IngenicTcuState, tcsr_mask, 0xffff),
     DEFINE_PROP_BOOL("tcsr-bit11-stops", IngenicTcuState, tcsr_bit11_stops,
                      false),

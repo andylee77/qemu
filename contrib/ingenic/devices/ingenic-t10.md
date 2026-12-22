@@ -11,7 +11,7 @@ Memory map of the `ingenic-t10` machine, SoC type `ingenic-t31`, with the `t10l`
 | 0x00000000 | 64 MiB | ingenic-t31.sdram #0 | `memory region (ram)` | helper region |  |
 | 0x10000000 | 0x100 | ingenic-t31-cpm | `ingenic-t31-cpm` | modelled |  |
 | 0x10001000 | 0x200 | ingenic-intc | `ingenic-intc` | register-accurate | t10l 6 |
-| 0x10002000 | 0x100 | ingenic-tcu | `ingenic-tcu` | register-accurate | t10l 22 |
+| 0x10002000 | 0x100 | ingenic-tcu | `ingenic-tcu` | register-accurate | t10l 21 |
 | 0x10003000 | 4 KiB | ingenic-rtc | `ingenic-rtc` | modelled |  |
 | 0x10010000 | 64 KiB | ingenic-gpio | `ingenic-gpio` | register-accurate | t10l 7 |
 | 0x10020000 | 4 KiB | ingenic-aic window 0 | `ingenic-aic` | register-accurate | t10l 7 |
@@ -95,7 +95,7 @@ A block is listed with the span its device maps. A stub wholly covered by a mode
 
 | Part | Variant | Registers | In a block of this map |
 |---|---|---|---|
-| t10l | t10l | 328 | 316 |
+| t10l | t10l | 327 | 315 |
 
 The registers are counted against the reference variant's map, so a part of another variant may have some outside it.
 

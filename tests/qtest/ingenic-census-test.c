@@ -8,8 +8,11 @@
  * what the silicon read fails here. Registers the firmware had programmed
  * by then and the model leaves at reset are not in the table, and neither
  * are the CPM (its own test), the RTC (a clock), the eFuse (unique to each
- * chip) and the PHY blocks. A block the model only stubs as zeroes appears
- * when the silicon also read zero.
+ * chip) and the PHY blocks. TSR is out of the table where the model resets
+ * it with WDTS set: the vendor SPL and U-Boot the census ran under start the
+ * watchdog's clock (TSCR), a bootrom-booted loader leaves it stopped. A
+ * block the model only stubs as zeroes appears when the silicon also read
+ * zero.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *

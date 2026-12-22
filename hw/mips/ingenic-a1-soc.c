@@ -922,6 +922,8 @@ static void ingenic_a1_realize(DeviceState *dev, Error **errp)
      */
     qdev_prop_set_uint32(DEVICE(&s->tcu), "flags", 0x01ff80ff);  /* an A1N's */
     qdev_prop_set_uint32(DEVICE(&s->tcu), "tdfr-reset", 0);
+    /* TSR out of reset has only WDTS set: read at a U-Boot prompt, 2 boots */
+    qdev_prop_set_uint32(DEVICE(&s->tcu), "tsr-reset", 1u << 16);
     /* an A1N's channels count only with TCSR's extra enable bits */
     qdev_prop_set_uint32(DEVICE(&s->tcu), "tcsr-mask", 0x00fffffc);
     qdev_prop_set_bit(DEVICE(&s->tcu), "tcsr-gated", true);

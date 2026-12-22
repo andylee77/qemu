@@ -11,7 +11,7 @@ Memory map of the `ingenic-t40` machine, SoC type `ingenic-t40`, with the `t40n`
 | 0x00000000 | 256 MiB | ingenic-t40.sdram #0 | `memory region (ram)` | helper region |  |
 | 0x10000000 | 0x100 | ingenic-t40-cpm | `ingenic-t40-cpm` | modelled |  |
 | 0x10001000 | 4 KiB | ingenic-intc window 1 | `ingenic-intc` | modelled |  |
-| 0x10002000 | 0x100 | ingenic-tcu | `ingenic-tcu` | register-accurate | t40nn 18, t40xp 19 |
+| 0x10002000 | 0x100 | ingenic-tcu | `ingenic-tcu` | register-accurate | t40nn 18, t40xp 18 |
 | 0x10003000 | 4 KiB | busregs zero4k #0 | `ingenic-busregs` | register-less window |  |
 | 0x10004000 | 4 KiB | busregs zero4k #1 | `ingenic-busregs` | register-less window |  |
 | 0x10010000 | 64 KiB | ingenic-gpio | `ingenic-gpio` | register-accurate | t40nn 30, t40xp 30 |
@@ -100,7 +100,7 @@ A block is listed with the span its device maps. A stub wholly covered by a mode
 | Part | Variant | Registers | In a block of this map |
 |---|---|---|---|
 | t40nn | t40n | 696 | 657 |
-| t40xp | t40xp | 698 | 659 |
+| t40xp | t40xp | 697 | 658 |
 
 The registers are counted against the reference variant's map, so a part of another variant may have some outside it.
 

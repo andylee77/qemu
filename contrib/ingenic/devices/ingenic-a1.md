@@ -11,7 +11,7 @@ Memory map of the `ingenic-a1` machine, SoC type `ingenic-a1`, with the `a1n` va
 | 0x00000000 | 256 MiB | ingenic-a1.sdram #0 | `memory region (ram)` | helper region |  |
 | 0x10000000 | 0x200 | ingenic-a1-cpm | `ingenic-a1-cpm` | modelled |  |
 | 0x10001000 | 4 KiB | ingenic-intc window 1 | `ingenic-intc` | modelled |  |
-| 0x10002000 | 0x100 | ingenic-tcu | `ingenic-tcu` | register-accurate | a1n 32 |
+| 0x10002000 | 0x100 | ingenic-tcu | `ingenic-tcu` | register-accurate | a1n 31 |
 | 0x10003000 | 4 KiB | ingenic-a1-rtc | `ingenic-a1-rtc` | modelled |  |
 | 0x10010000 | 64 KiB | ingenic-gpio | `ingenic-gpio` | register-accurate | a1n 46 |
 | 0x10020000 | 4 KiB | ingenic-aic window 0 #0 | `ingenic-aic` | register-accurate | a1n 10 |
@@ -88,7 +88,7 @@ A block is listed with the span its device maps. A stub wholly covered by a mode
 
 | Part | Variant | Registers | In a block of this map |
 |---|---|---|---|
-| a1n | a1n | 284 | 264 |
+| a1n | a1n | 283 | 263 |
 
 The registers are counted against the reference variant's map, so a part of another variant may have some outside it.
 

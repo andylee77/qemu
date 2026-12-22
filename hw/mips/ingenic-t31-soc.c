@@ -1926,6 +1926,16 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
         break;
     }
     /*
+     * TSR out of reset has only WDTS set, so the watchdog's clock is off
+     * until a TSCR write: read at a U-Boot prompt after two cold boots on
+     * a T10L, T20X, T21N, T23N, T31X and T32LQ. The T30 and T33 are
+     * unmeasured and keep 0.
+     */
+    if (ingenic_t31_family_bit(s->harb0_cpuid) &
+        (FAM_T10 | FAM_T20 | FAM_T21 | FAM_T23 | FAM_T31 | FAM_T32)) {
+        qdev_prop_set_uint32(DEVICE(&s->tcu), "tsr-reset", 1u << 16);
+    }
+    /*
      * A T20X's, T21N's, T23N's, T30X's and T31X's watchdog counts on with
      * TCER clear; a T32LQ's and T33L's stands (the T10's is unmeasured)
      */
