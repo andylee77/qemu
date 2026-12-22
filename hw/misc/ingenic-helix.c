@@ -110,6 +110,7 @@
 #include "migration/vmstate.h"
 #include "qemu/aio-wait.h"
 #include "qemu/error-report.h"
+#include "qemu/main-loop.h"
 #include "system/runstate.h"
 #include "system/address-spaces.h"
 #include "hw/misc/ingenic-helix.h"
@@ -277,6 +278,8 @@ struct IngenicHelixJob {
     IngenicAvpuH264 *h264;
     uint32_t w, h;              /* whole macroblocks */
     uint8_t *y, *uv;            /* the source, @w apart; uv within y's */
+    bool from_isp;              /* its picture comes over IVDC */
+    bool wait_isp;              /* and waits for the ISP's frame */
     IngenicIspState *ivdc;      /* the ISP whose IVDC frame it codes */
     uint8_t *ref_y, *ref_uv;    /* P: the reference, as the ring holds it */
     uint8_t *rec_uv;            /* the reconstruction's chroma, NV12 */
@@ -1174,15 +1177,15 @@ static void helix_done(void *opaque, int ret)
     helix_job_free(j);
 }
 
-/* A job under way, in the pool */
-static void helix_start(IngenicHelixState *s, IngenicHelixJob *j)
+/* A job whose picture is there goes to the pool */
+static void helix_submit(IngenicHelixState *s, IngenicHelixJob *j)
 {
-    s->job = j;
-    j->start = get_clock();
-    j->tasks = j->jpeg || j->dec ? 1 : 2;
-    R(VDMA_TASKST) = TASKST_BUSY;
-    R(SCH_STAT) |= helix_layout(s)->busy;
-    if (j->jjob) {
+    if (j->jpeg) {
+        j->nbands = MAX(1, MIN(MIN(JPEG_BANDS_MAX, g_get_num_processors()),
+                               (j->h / 16) / JPEG_BAND_ROWS));
+        j->jjob = ingenic_avpu_jpeg_job_new(j->y, j->w, j->uv, j->w, j->w,
+                                            j->h, j->t32_dct, j->mul, j->shift,
+                                            j->huff, 0, j->nbands);
         j->tasks = j->pending = j->nbands;
         for (unsigned i = 0; i < j->nbands; i++) {
             j->bands[i] = (HelixBand) { j, i };
@@ -1191,26 +1194,62 @@ static void helix_start(IngenicHelixState *s, IngenicHelixJob *j)
         }
         return;
     }
-    if (!j->jpeg && !j->dec) {
+    if (!j->dec) {
         thread_pool_submit_aio(helix_stats, j, helix_done, j);
     }
     thread_pool_submit_aio(helix_work, j, helix_done, j);
 }
 
-/* The picture to code, from memory or over IVDC */
+/* The picture of a job over IVDC, and the job into the pool */
+static void helix_ivdc_run(IngenicHelixState *s, IngenicHelixJob *j)
+{
+    j->wait_isp = false;
+    ingenic_isp_render_vpu(s->isp, j->jpeg, j->w, j->h, j->y);
+    j->ivdc = s->isp;
+    ingenic_isp_ivdc_coding(s->isp, true);
+    helix_submit(s, j);
+}
+
+static void helix_isp_bh(void *opaque)
+{
+    IngenicHelixState *s = opaque;
+
+    if (s->job && s->job->wait_isp) {
+        helix_ivdc_run(s, s->job);
+    }
+}
+
+/*
+ * A job under way. One over IVDC, while an ISP frame is in a pass, waits for
+ * the frame's end; the guest sees it busy.
+ */
+static void helix_start(IngenicHelixState *s, IngenicHelixJob *j)
+{
+    s->job = j;
+    j->start = get_clock();
+    j->tasks = j->jpeg || j->dec ? 1 : 2;
+    R(VDMA_TASKST) = TASKST_BUSY;
+    R(SCH_STAT) |= helix_layout(s)->busy;
+    if (j->from_isp && ingenic_isp_in_pass(s->isp)) {
+        j->wait_isp = true;
+        qemu_bh_schedule(s->isp_bh);
+    } else if (j->from_isp) {
+        helix_ivdc_run(s, j);
+    } else {
+        helix_submit(s, j);
+    }
+}
+
+/* The picture to code, from memory; over IVDC it comes in helix_start() */
 static void helix_source(IngenicHelixState *s, IngenicHelixJob *j,
                          uint32_t ystride, uint32_t cstride)
 {
     if (R(EFE_RAWY) & IVDC_ADDR) {
         /* ingenic_isp_render_vpu() writes every byte */
+        j->from_isp = s->isp != NULL;
         j->y = s->isp ? g_malloc((size_t)j->w * j->h * 3 / 2)
                       : g_malloc0((size_t)j->w * j->h * 3 / 2);
         j->uv = j->y + (size_t)j->w * j->h;
-        if (s->isp) {
-            ingenic_isp_render_vpu(s->isp, j->jpeg, j->w, j->h, j->y);
-            j->ivdc = s->isp;
-            ingenic_isp_ivdc_coding(s->isp, true);
-        }
         return;
     }
     j->y = g_malloc0((size_t)j->w * j->h * 3 / 2);
@@ -1379,11 +1418,6 @@ static void helix_jpeg(IngenicHelixState *s)
     }
 
     helix_source(s, j, ystride, cstride);
-    j->nbands = MAX(1, MIN(MIN(JPEG_BANDS_MAX, g_get_num_processors()),
-                           (j->h / 16) / JPEG_BAND_ROWS));
-    j->jjob = ingenic_avpu_jpeg_job_new(j->y, j->w, j->uv, j->w, j->w, j->h,
-                                        j->t32_dct, j->mul, j->shift,
-                                        j->huff, 0, j->nbands);
     helix_start(s, j);
 }
 
@@ -1631,10 +1665,12 @@ static void ingenic_helix_reset_hold(Object *obj, ResetType type)
 {
     IngenicHelixState *s = INGENIC_HELIX(obj);
 
-    if (s->job) {
+    if (s->job && s->job->wait_isp) {
+        helix_job_free(s->job);
+    } else if (s->job) {
         s->job->s = NULL;           /* its completion just frees it */
-        s->job = NULL;
     }
+    s->job = NULL;
     memset(s->regs, 0, INGENIC_HELIX_IOSIZE);
     for (unsigned i = 0; i < helix_layout(s)->nreset; i++) {
         R(helix_layout(s)->reset[i][0]) = helix_layout(s)->reset[i][1];
@@ -1696,12 +1732,16 @@ static void helix_vm_change(void *opaque, bool running, RunState state)
     IngenicHelixState *s = opaque;
 
     if (!running) {
+        helix_isp_bh(s);
         AIO_WAIT_WHILE(NULL, s->job);
     }
 }
 
 static void ingenic_helix_realize(DeviceState *dev, Error **errp)
 {
+    IngenicHelixState *s = INGENIC_HELIX(dev);
+
+    s->isp_bh = aio_bh_new(iohandler_get_aio_context(), helix_isp_bh, s);
     qdev_add_vm_change_state_handler(dev, helix_vm_change, NULL, dev);
 }
 

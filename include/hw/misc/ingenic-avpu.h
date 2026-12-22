@@ -59,6 +59,7 @@ struct IngenicAvpuState {
     bool silicon_time;          /* a job takes the part's time in guest time */
     uint32_t host_delay_ms;     /* tests: the host codes this slowly */
     QEMUBH *hold_bh;
+    QEMUBH *isp_bh;             /* a job waits for the ISP's frame */
     AioContext *due_ctx;        /* the due thread's, NULL without it */
     QemuThread due_thread;
     bool due_stop;              /* the due thread's: unrealize stops it */

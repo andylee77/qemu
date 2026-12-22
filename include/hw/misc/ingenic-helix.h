@@ -44,6 +44,7 @@ struct IngenicHelixState {
 
     uint32_t *regs;             /* the whole window, INGENIC_HELIX_IOSIZE */
     IngenicHelixJob *job;       /* in flight */
+    QEMUBH *isp_bh;             /* it waits for the ISP's frame */
     IngenicIspState *isp;       /* whose channel 0 comes over IVDC */
     /* H.264 coders idle between jobs, by picture size: host state */
     struct IngenicAvpuH264 *coders[INGENIC_HELIX_CODERS];

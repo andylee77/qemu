@@ -11,6 +11,8 @@
  *   core reads the VIC's interrupt mask, as the vendor driver's handler does;
  * - the ISP's clock coming back on a T41, with a frame of its own: the CPM's
  *   gate word;
+ * - a job of the T41's encoders on a picture over IVDC, which waits for the
+ *   frame under way: the encoder's registers;
  * - an SD card's block, whose read runs QEMU's bottom halves on the vCPU's
  *   thread, a frame that is due among them: the SD controller's registers.
  *
@@ -43,8 +45,14 @@
 #define ISP_GATE        (1u << 23)
 #define ISP             0x13300000
 #define VIC             (ISP + 0x80000)
+#define AVPU_JPEG       0x13102000
+#define HELIX           0x13280000
 #define SDHC            0x13060000
 #define CH_BUF          0x03000000
+#define TABLES          0x00500000
+#define LIST            0x00600000
+#define STREAM          0x01000000
+#define OVER_IVDC       (1u << 31)
 
 #define W               1920
 #define H               1080
@@ -226,6 +234,42 @@ static void t41_clock(QTestState *qts, uint32_t *at)
     add(qts, at, CPM_CLKGR0, 0);
 }
 
+static void t41_avpu(QTestState *qts, uint32_t *at)
+{
+    t41_frames(qts, at);
+    qtest_memset(qts, TABLES, 1, 0x200);
+    qtest_writel(qts, AVPU_JPEG + 0x40, 1);
+    qtest_writel(qts, AVPU_JPEG + 0x44, 63 << 16 | 63);
+    qtest_writel(qts, AVPU_JPEG + 0x58, TABLES);
+    qtest_writel(qts, AVPU_JPEG + 0x60, STREAM);
+    qtest_writel(qts, AVPU_JPEG + 0x70, 0x100000);
+    qtest_writel(qts, AVPU_JPEG + 0x74, 64);
+    qtest_writel(qts, AVPU_JPEG + 0x78, 64);
+    qtest_writel(qts, AVPU_JPEG + 0x80, OVER_IVDC);
+    add(qts, at, AVPU_JPEG + 0x18, 1);
+}
+
+static void t41_helix(QTestState *qts, uint32_t *at)
+{
+    static const uint32_t list[][2] = {
+        { 0x20004, 3 << 16 | 3 },       /* 64x64 */
+        { 0x20010, OVER_IVDC },
+        { 0x30004, 1 },
+        { 0x3000c, STREAM },
+        { 0x30028, 15 },
+        { 0x20000, 0x400b },            /* JPEG, go */
+    };
+
+    t41_frames(qts, at);
+    for (unsigned i = 0; i < ARRAY_SIZE(list); i++) {
+        qtest_writel(qts, LIST + 8 * i, list[i][1]);
+        qtest_writel(qts, LIST + 8 * i + 4, 1u << 31 |
+                     (i == ARRAY_SIZE(list) - 1) << 30 |
+                     (0x80000 + list[i][0]));
+    }
+    add(qts, at, HELIX + 0x84, LIST | 1);
+}
+
 static void test_smp(const void *data)
 {
     const Case *c = data;
@@ -266,6 +310,9 @@ static void test_smp(const void *data)
 static const Case cases[] = {
     { "vic-start/t40", "ingenic-t40", "jxq03", t40_start, VIC + 0x1e8, 20 },
     { "clock/t41", "ingenic-t41", "gc4023", t41_clock, CPM_CLKGR0, 40 },
+    { "ivdc-avpu/t41", "ingenic-t41", "gc4023", t41_avpu, 0x13100014, 200 },
+    { "ivdc-helix/t41", "ingenic-t41", "gc4023", t41_helix, HELIX + 0x34,
+      200 },
     /* a frame comes due in a read once in some hundred rounds */
     { "sd-read/t40", "ingenic-t40", "jxq03", t40_sd, SDHC + 0x24, 3000,
       "-drive if=sd,driver=null-co,size=64M,latency-ns=1000000" },

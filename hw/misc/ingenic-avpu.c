@@ -230,6 +230,7 @@ struct IngenicAvpuJob {
     bool coded;                 /* the host has finished coding it */
     bool late;                  /* its time was up before it was coded */
     bool held;                  /* the guest's clock waits for it */
+    bool wait_isp;              /* its picture waits for the ISP's frame */
 };
 
 static const IngenicAvpuLayout *avpu_layout(IngenicAvpuState *s)
@@ -1258,6 +1259,29 @@ static void avpu_ivdc_source(IngenicAvpuState *s, IngenicAvpuJob *j)
     }
 }
 
+/* While a frame is in a pass the job, busy to the guest, waits for its end */
+static void avpu_ivdc_start(IngenicAvpuState *s, IngenicAvpuJob *j)
+{
+    j->wait_isp = s->isp && ingenic_isp_in_pass(s->isp);
+    if (j->wait_isp) {
+        qemu_bh_schedule(s->isp_bh);
+        return;
+    }
+    avpu_ivdc_source(s, j);
+    avpu_submit(s, j);
+}
+
+static void avpu_isp_bh(void *opaque)
+{
+    IngenicAvpuState *s = opaque;
+
+    for (int c = 0; c < INGENIC_AVPU_CORES; c++) {
+        if (s->job[c] && s->job[c]->wait_isp) {
+            avpu_ivdc_start(s, s->job[c]);
+        }
+    }
+}
+
 /*
  * The macroblock kinds the capture reports (0 I4x4, 1 I8x8, 2 I16x16,
  * 3 P16x16, 4 skipped, plus 8 for 8x8 transforms), and with h264-types
@@ -1431,8 +1455,7 @@ static void avpu_enc1(IngenicAvpuState *s, int core)
 
 source:
     if (j->src_y & AVPU_IVDC_ADDR) {
-        avpu_ivdc_source(s, j);
-        avpu_submit(s, j);
+        avpu_ivdc_start(s, j);
         return;
     }
     ylen = (size_t)j->stride * j->pic.height;
@@ -1491,8 +1514,7 @@ static void avpu_jpeg(IngenicAvpuState *s, int core)
         }
     }
     if (R(zone + r->y) & AVPU_IVDC_ADDR) {
-        avpu_ivdc_source(s, j);
-        avpu_submit(s, j);
+        avpu_ivdc_start(s, j);
         return;
     }
     ylen = (size_t)j->stride * j->pic.height;
@@ -1655,7 +1677,7 @@ static void avpu_drop_jobs(IngenicAvpuState *s)
             if (j->held) {
                 avpu_release();
             }
-            if (j->coded) {
+            if (j->coded || j->wait_isp) {
                 avpu_job_free(j);
             } else {
                 j->s = NULL;        /* its completion just frees it */
@@ -1721,6 +1743,7 @@ static void avpu_vm_change(void *opaque, bool running, RunState state)
 
     if (!running) {
         avpu_paused = false;            /* the stop has the vCPUs now */
+        avpu_isp_bh(s);
         for (int c = 0; c < INGENIC_AVPU_CORES; c++) {
             if (s->job[c] && s->job[c]->coded) {
                 avpu_finish(s->job[c]);
@@ -1764,6 +1787,7 @@ static void ingenic_avpu_realize(DeviceState *dev, Error **errp)
         avpu_hold_lock_init = true;
     }
     s->hold_bh = qemu_bh_new(avpu_hold_bh, s);
+    s->isp_bh = aio_bh_new(iohandler_get_aio_context(), avpu_isp_bh, s);
     if (s->silicon_time && !qtest_enabled() && !icount_enabled()) {
         s->due_ctx = aio_context_new(errp);
         if (!s->due_ctx) {

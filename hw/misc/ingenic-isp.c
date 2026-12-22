@@ -6489,6 +6489,11 @@ static void isp_render(IngenicIspState *s, unsigned input, uint32_t seq,
     }
 }
 
+bool ingenic_isp_in_pass(IngenicIspState *s)
+{
+    return s->unlocked;
+}
+
 void ingenic_isp_render(IngenicIspState *s, uint32_t w, uint32_t h,
                         uint8_t *nv12)
 {

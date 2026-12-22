@@ -319,6 +319,14 @@ struct IngenicIspState {
 };
 
 /*
+ * Whether another thread's frame is in a pass, with the BQL released: a
+ * picture asked for waits for its end and lets the BQL go for that, which a
+ * register access must not (the device's other accesses are refused while
+ * one is under way). A bottom half of the iohandler context comes after it.
+ */
+bool ingenic_isp_in_pass(IngenicIspState *s);
+
+/*
  * The picture channel 0 sends over IVDC, as the ISP draws it, top-left in
  * an NV12 buffer w x h (both even); past the channel's own size its last
  * row and column repeat. With two sensors on one ring it is the scene of
