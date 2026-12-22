@@ -38,8 +38,10 @@
  *
  * INIT_VPU's boot parameters 0x16C and 0x170 give the command ring: 16
  * slots of 256 bytes, each an image of registers 0x100-0x1FF. When the
- * doorbell moves, the slots from the read index to it are taken at once
- * and run in order, one picture at a time: an ENC_PIC (0x100) reads its
+ * doorbell moves, the slots from the read index to it are taken, up to
+ * the 16 this device holds, and run in order, one picture at a time. The
+ * read index stays at the first slot not taken, which the host must not
+ * write; it goes on as pictures end. An ENC_PIC (0x100) reads its
  * source (0x148 Y, 0x14C CbCr, NV12, 0x154 the strides), codes it on a
  * worker thread into the bitstream buffer (0x118, size 0x11C), writes
  * the instance's result block (CREATE_INSTANCE's 0x14C) and raises
@@ -1002,6 +1004,29 @@ static bool vpu_source(SStarVpuState *s, SStarVpuJob *j)
     return true;
 }
 
+/* Take the ring's slots up to the doorbell, as far as there is room */
+static void vpu_take(SStarVpuState *s)
+{
+    uint32_t rd = s->regs[R(RING_RD)] % RING_SLOTS;
+    uint32_t wr = s->regs[R(RING_WR)] % RING_SLOTS;
+
+    if (s->ring_size < RING_SLOTS * SLOT_SIZE) {
+        return;
+    }
+    while (rd != wr && s->queued < RING_SLOTS) {
+        uint32_t *q = s->queue[(s->q_head + s->queued) % RING_SLOTS];
+
+        address_space_read(&s->miu_as, vpu_addr(s, s->ring) + rd * SLOT_SIZE,
+                           MEMTXATTRS_UNSPECIFIED, q, SLOT_SIZE);
+        for (int i = 0; i < SLOT_SIZE / 4; i++) {
+            q[i] = le32_to_cpu(q[i]);
+        }
+        s->queued++;
+        rd = (rd + 1) % RING_SLOTS;
+    }
+    s->regs[R(RING_RD)] = rd;
+}
+
 /* Start the next ENC_PIC of the ring, if the core is free */
 static void vpu_kick(SStarVpuState *s)
 {
@@ -1013,6 +1038,7 @@ static void vpu_kick(SStarVpuState *s)
         memcpy(j->slot, s->queue[s->q_head], sizeof(j->slot));
         s->q_head = (s->q_head + 1) % RING_SLOTS;
         s->queued--;
+        vpu_take(s);
         j->inst = j->slot[S(INSTANCE_INFO)] & 0xffff;
         trace_sstar_vpu_slot(j->slot[S(COMMAND)], j->inst);
         in = j->inst < SSTAR_VPU_INSTANCES ? &s->inst[j->inst] : NULL;
@@ -1067,26 +1093,17 @@ static void vpu_kick_bh(void *opaque)
     vpu_kick(opaque);
 }
 
-/* The doorbell: take the slots up to @wr */
+/* The doorbell */
 static void vpu_ring(SStarVpuState *s, uint32_t wr)
 {
-    uint32_t rd = s->regs[R(RING_RD)] % RING_SLOTS;
-
-    wr %= RING_SLOTS;
-    trace_sstar_vpu_ring(wr);
-    while (s->ring_size >= RING_SLOTS * SLOT_SIZE && rd != wr &&
-           s->queued < RING_SLOTS) {
-        uint32_t *q = s->queue[(s->q_head + s->queued) % RING_SLOTS];
-
-        address_space_read(&s->miu_as, vpu_addr(s, s->ring) + rd * SLOT_SIZE,
-                           MEMTXATTRS_UNSPECIFIED, q, SLOT_SIZE);
-        for (int i = 0; i < SLOT_SIZE / 4; i++) {
-            q[i] = le32_to_cpu(q[i]);
-        }
-        s->queued++;
-        rd = (rd + 1) % RING_SLOTS;
+    trace_sstar_vpu_ring(wr % RING_SLOTS);
+    if (s->ring_size < RING_SLOTS * SLOT_SIZE) {
+        qemu_log_mask(LOG_GUEST_ERROR, "sstar-vpu: a command ring of 0x%x "
+                      "bytes, 0x%x needed\n", s->ring_size,
+                      RING_SLOTS * SLOT_SIZE);
+        return;
     }
-    s->regs[R(RING_RD)] = wr;
+    vpu_take(s);
     vpu_kick(s);
 }
 

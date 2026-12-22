@@ -144,9 +144,16 @@ static void test_bring_up(void)
     command(qts, 0x4000);
     g_assert_cmphex(qtest_readl(qts, VPU(RET_SEQ_OK)), ==, 1);
 
-    /* The ring's doorbell is taken at once */
+    /* No ring given: nothing is taken */
+    qtest_writel(qts, VPU(RING_WR), 2);
+    g_assert_cmphex(qtest_readl(qts, VPU(RING_RD)), ==, 0);
+
+    /* The ring's doorbell is taken at once; commands of 0 do nothing */
+    qtest_writel(qts, VPU(0x170), 0x1000);
+    command(qts, 1);
     qtest_writel(qts, VPU(RING_WR), 2);
     g_assert_cmphex(qtest_readl(qts, VPU(RING_RD)), ==, 2);
+    g_assert_cmphex(qtest_readl(qts, VPU(VPU_INT_STS)), ==, 0);
     qtest_quit(qts);
 }
 
@@ -348,6 +355,48 @@ static void test_pictures(void)
     qtest_quit(qts);
 }
 
+/*
+ * A full ring: 15 commands, then 15 more with none of the first ended.
+ * The device holds 16 and the one in the core, so the read index stops at
+ * the first slot it has not taken, goes on as pictures end, and every
+ * command is answered, in order
+ */
+static void test_full_ring(void)
+{
+    QTestState *qts = enc_start();
+    uint32_t rd = 0;
+    int slot = 0, sent = 0;
+
+    for (int done = 0; done < 30; done++) {
+        /* As the driver: a slot is written while the ring is not full */
+        for (;;) {
+            rd = qtest_readl(qts, VPU(RING_RD));
+            if (sent == 30 || (slot + 1) % 16 == rd) {
+                break;
+            }
+            ring_cmd(qts, slot, 0, BS0 + slot * 0x1000, 0x1000, SRC,
+                     0x100 + sent++);
+            slot = (slot + 1) % 16;
+            qtest_writel(qts, VPU(RING_WR), slot);
+        }
+        if (!done) {
+            /* All 30 are sent now: 17 taken, 13 waiting in the ring */
+            g_assert_cmpint(sent, ==, 30);
+            g_assert_cmpuint(rd, ==, 17 % 16);
+        }
+        g_assert_true(wait_done(qts));
+        g_assert_cmphex(qtest_readl(qts, DRAM + BASE + RESULT0), ==,
+                        0x100 + done);
+        g_assert_cmpuint(qtest_readl(qts, DRAM + BASE + RESULT0 + 0x4c), >,
+                         0);
+        ack_irq(qts);
+    }
+    g_assert_cmphex(qtest_readl(qts, VPU(RING_RD)), ==, 30 % 16);
+    g_usleep(100000);
+    g_assert_cmphex(qtest_readl(qts, VPU(VPU_INT_STS)), ==, 0);
+    qtest_quit(qts);
+}
+
 /* Instance 1: AVC, 48x32 */
 static void second_instance(QTestState *qts)
 {
@@ -544,6 +593,7 @@ int main(int argc, char **argv)
 
     qtest_add_func("/sigmastar-i6c/vpu/bring_up", test_bring_up);
     qtest_add_func("/sigmastar-i6c/vpu/pictures", test_pictures);
+    qtest_add_func("/sigmastar-i6c/vpu/full_ring", test_full_ring);
     qtest_add_func("/sigmastar-i6c/vpu/cascade", test_cascade);
     qtest_add_func("/sigmastar-i6c/vpu/two_sources", test_two_sources);
     qtest_add_func("/sigmastar-i6c/vpu/hevc", test_hevc);
