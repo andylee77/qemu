@@ -18,7 +18,8 @@
  * on the channels enabled as it goes. A host that stops QEMU for longer than
  * that (its virtual clock running on) does not use the hold up: the frame let
  * go then, before the guest ran, had a 7.4 T23 kernel's tx-isp clear the
- * buffer it queued next, run out of list nodes and oops.
+ * buffer it queued next, run out of list nodes and oops. Nor does a host
+ * that keeps the guest's CPU alone from running, for up to 10 s.
  *
  * Status bit 28 is raised by each line the ISP sends: cleared, it comes
  * back with the next line, and stays clear through the vertical blank.
@@ -282,6 +283,43 @@ static void test_switch_stall(void)
     qtest_quit(qts);
 }
 
+/* VIC 0 looks on every ms, and the guest's CPU gets no time to serve it */
+static void test_switch_starved(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-t23 "
+                                 "-global ingenic-isp.x-cpu-away=on "
+                                 "-device image-sensor,model=jxq03,bus=i2c0,"
+                                 "fps=25 -device image-sensor,model=jxq03,"
+                                 "bus=i2c0,address=0x32,input=1,fps=25");
+
+    qtest_writel(qts, CPM_CLKGR0, 0);
+    qtest_writel(qts, CPM_CLKGR1, 0);
+    qtest_writel(qts, ISP_CH_EN, 1);
+    qtest_writel(qts, ISP_VIC_SWITCH, 0x80010001);
+    serve(qts, true);
+    qtest_writel(qts, ISP_VIC, 1);
+    qtest_clock_step(qts, FRAME_NS + MS);
+    g_assert_true(took(qts));
+
+    /* past the ten frame times, and once set up the frame goes at once */
+    serve(qts, false);
+    qtest_clock_step(qts, 30 * (int64_t)FRAME_NS);
+    g_assert_false(took(qts));
+    for (int n = 0; n < 3; n++) {
+        qtest_writel(qts, ISP_CH0 + n * 0x100 + 0x44, 0);
+    }
+    qtest_clock_step(qts, 2 * MS);
+    g_assert_true(took(qts));
+
+    /* never set up: 10 s, then the ten frame times */
+    serve(qts, false);
+    qtest_clock_step(qts, 10000 * (int64_t)MS + 9 * (int64_t)FRAME_NS);
+    g_assert_false(took(qts));
+    qtest_clock_step(qts, 3 * (int64_t)FRAME_NS);
+    g_assert_true(took(qts));
+    qtest_quit(qts);
+}
+
 static void test_switch(void)
 {
     QTestState *qts = qtest_init("-machine ingenic-t23 "
@@ -445,6 +483,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ingenic-ivdc-pace/t23/switch-auto", test_switch_auto);
     qtest_add_func("/ingenic-ivdc-pace/t23/switch-turns", test_switch_turns);
     qtest_add_func("/ingenic-ivdc-pace/t23/switch-stall", test_switch_stall);
+    qtest_add_func("/ingenic-ivdc-pace/t23/switch-starved",
+                   test_switch_starved);
     qtest_add_func("/ingenic-ivdc-pace/t32/serve", test_t32_serve);
     qtest_add_func("/ingenic-ivdc-pace/t32/scaled", test_t32_scaled);
     return g_test_run();

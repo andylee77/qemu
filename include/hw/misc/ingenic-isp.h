@@ -74,6 +74,7 @@ typedef struct IngenicIspVic {
     int64_t served;                     /* when the guest served its last */
                                         /* frame behind a MIPI switch */
     int64_t polled;                     /* when it last looked, holding */
+    uint32_t away;                      /* looks the guest's CPU missed */
     int64_t next;                       /* when the next frame is due, traced */
     uint32_t sub;                       /* T32: which of its two inputs */
 } IngenicIspVic;
@@ -293,6 +294,8 @@ struct IngenicIspState {
     uint16_t ae_seq[2];                 /* T32: the frames AE has counted */
     uint32_t ae_key[2];                 /* in the grid it has: columns, rows */
     bool x_held;                        /* x-held: the BQL stays held */
+    bool x_cpu_away;                    /* x-cpu-away, for the qtest */
+    bool cpu_asked;                     /* its thread has yet to answer */
     uint32_t auto_bands;                /* the host's, once looked up */
     uint32_t khz[2], khz_cdr[2];        /* the clocks as the frame began */
     bool khz_ok;

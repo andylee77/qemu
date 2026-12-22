@@ -328,6 +328,7 @@
 #include "io/channel-buffer.h"
 #include "hw/core/resettable.h"
 #include "system/address-spaces.h"
+#include "exec/icount.h"
 #include "hw/misc/ingenic-isp.h"
 #include "hw/misc/ingenic-cgu.h"
 #include "hw/misc/ingenic-bus-hang.h"
@@ -9830,8 +9831,10 @@ static ImageSensorState *isp_vic_sensor(IngenicIspState *s, unsigned n)
  * buffers, or ten frame times after the serving (a channel the driver
  * skips stays empty; a loaded host has stalled a guest for most of a
  * second there, and a frame let go early jams the driver's lists). The
- * time counted is the time VIC 0 looked, every ms: a host that stops QEMU
- * runs the virtual clock on, and its timers before the guest's CPU after.
+ * time counted is the time VIC 0 looked, every ms, and the guest's CPU ran
+ * or slept: a host that stops QEMU runs the virtual clock on, and its timers
+ * before the guest's CPU after, and one with too few CPUs can keep the
+ * vCPU's thread alone off them for as long (isp_cpu_away()).
  *
  * Over IVDC the encoder has to start on a frame within some 500 lines of
  * it, the next sensor's frame following on the ring, which silicon's
@@ -9842,6 +9845,7 @@ static ImageSensorState *isp_vic_sensor(IngenicIspState *s, unsigned n)
  * the IVDC holds it for one to take ("hold-lines").
  */
 #define SWITCH_HOLD         10
+#define SWITCH_AWAY_MAX     10000   /* chosen: the ms not counted, at most */
 
 /*
  * Whether the driver's interrupt for the last IVDC frame is still being
@@ -9863,11 +9867,46 @@ static bool isp_ivdc_unserved(IngenicIspState *s)
     return s->isp_level;
 }
 
-/* VIC @v looks again, late: the holds start later by what it missed */
+static void isp_cpu_answer(CPUState *cpu, run_on_cpu_data data)
+{
+    IngenicIspState *s = data.host_ptr;
+
+    s->cpu_asked = false;
+}
+
+/*
+ * Whether the guest's CPU, which serves the ISP's interrupts, has had no host
+ * CPU since VIC 0 last looked. Each look leaves its thread some work, which it
+ * does between two blocks of the guest's code, or woken from the guest's
+ * wait: undone at the next look, the thread has not run. Only behind a MIPI
+ * switch; -icount's clock stands with the CPU, and qtest has none.
+ */
+static bool isp_cpu_away(IngenicIspState *s)
+{
+    if (!isp_switched(s) || icount_enabled() || qtest_enabled()) {
+        return s->x_cpu_away;
+    }
+    if (s->cpu_asked) {
+        return true;
+    }
+    s->cpu_asked = true;
+    async_run_on_cpu(first_cpu, isp_cpu_answer, RUN_ON_CPU_HOST_PTR(s));
+    return false;
+}
+
+/*
+ * VIC @v looks again: the holds start later by what it missed, looking late,
+ * and by all of the time since it last looked if the guest's CPU did not run
+ */
 static void isp_hold_shift(IngenicIspState *s, IngenicIspVic *v, int64_t now)
 {
-    int64_t missed = v->polled ? now - v->polled - SCALE_MS : 0;
+    int64_t missed = v->polled ? now - v->polled : 0;
 
+    if (v->n || !isp_cpu_away(s) || v->away >= SWITCH_AWAY_MAX) {
+        missed -= SCALE_MS;
+    } else {
+        v->away++;
+    }
     v->polled = now;
     if (missed <= 0) {
         return;
@@ -11078,6 +11117,7 @@ static void isp_frame_run(IngenicIspVic *v)
         return;
     }
     v->polled = 0;
+    v->away = 0;
     isp_vic_wait(v, NULL);
     v->frame++;
     if (!image_sensor_frame_start(sensor, v->frame)) {
@@ -11268,6 +11308,7 @@ static void isp_vic_start(IngenicIspState *s, int vic)
     s->vic_running |= BIT(vic);
     s->vic[vic].served = 0;
     s->vic[vic].polled = 0;
+    s->vic[vic].away = 0;
     s->vic[vic].next = 0;
     if (isp_layout(s)->vic_turns && !vic) {
         /* the driver counts its sensors' frames from 0 as it starts */
@@ -12728,6 +12769,7 @@ static void ingenic_isp_reset_hold(Object *obj, ResetType type)
         s->vic[v].frame = 0;
         s->vic[v].served = 0;
         s->vic[v].polled = 0;
+        s->vic[v].away = 0;
         s->vic[v].sub = 0;
     }
     memset(s->regs, 0, sizeof(s->regs));
@@ -13518,6 +13560,7 @@ static int ingenic_isp_pre_load(void *opaque)
     s->due = 0;
     for (unsigned v = 0; v < INGENIC_ISP_VICS; v++) {
         s->vic[v].polled = 0;           /* on the clock before the load */
+        s->vic[v].away = 0;
     }
     return 0;
 }
@@ -13652,6 +13695,7 @@ static const Property ingenic_isp_props[] = {
     DEFINE_PROP_BOOL("x-mdns-avx2", IngenicIspState, mdns_avx2, true),
     DEFINE_PROP_BOOL("x-frame-bh", IngenicIspState, frame_bh, false),
     DEFINE_PROP_BOOL("x-held", IngenicIspState, x_held, false),
+    DEFINE_PROP_BOOL("x-cpu-away", IngenicIspState, x_cpu_away, false),
     DEFINE_PROP_UINT32("x-bands", IngenicIspState, nbands, 0),
     DEFINE_PROP_BOOL("x-stats-cache", IngenicIspState, stats_cache, true),
     DEFINE_PROP_UINT32("x-pass-delay-ms", IngenicIspState, pass_delay_ms, 0),
