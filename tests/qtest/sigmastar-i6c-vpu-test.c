@@ -183,11 +183,21 @@ static bool wait_done(QTestState *qts)
     return false;
 }
 
-static void end_irq(QTestState *qts)
+/*
+ * End the interrupt. With another picture in the queue its interrupt may
+ * be up again before the next access, so nothing is read here
+ */
+static void ack_irq(QTestState *qts)
 {
     qtest_writel(qts, VPU(INST_PIC_DONE), 0x00ffffff);
     qtest_writel(qts, VPU(VINT_REASON_CLR), 0x100);
     qtest_writel(qts, VPU(VINT_CLEAR), 1);
+}
+
+/* End the interrupt of the last picture queued: it stays down */
+static void end_irq(QTestState *qts)
+{
+    ack_irq(qts);
     g_assert_cmphex(qtest_readl(qts, VPU(VPU_INT_STS)), ==, 0);
     g_assert_false(qtest_get_irq(qts, SPI_IRQ(VPU_LINE)));
 }
@@ -307,7 +317,7 @@ static void test_pictures(void)
     qtest_writel(qts, VPU(RING_WR), 2);
     g_usleep(100000);
     g_assert_cmphex(qtest_readl(qts, DRAM + BASE + RESULT0), ==, 0x51);
-    end_irq(qts);
+    ack_irq(qts);
     check_picture(qts, RESULT0, BS0 + 0x1000, 0x52, 1, false);
     end_irq(qts);
 
@@ -351,7 +361,7 @@ static void cascade(int h)
     ring_cmd(qts, 1, 1, BS1, 0x10000, CASC, 0x62);
     qtest_writel(qts, VPU(RING_WR), 2);
     check_picture(qts, RESULT0, BS0, 0x61, 5, true);
-    end_irq(qts);
+    ack_irq(qts);
     check_picture(qts, RESULT1, BS1, 0x62, 5, true);
     g_assert_cmphex(qtest_readl(qts, VPU(INST_PIC_DONE)), ==, 0x01ffff01);
     end_irq(qts);
