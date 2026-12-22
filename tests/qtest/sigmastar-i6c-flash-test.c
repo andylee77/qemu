@@ -11,10 +11,10 @@
  * SPI NOR's RDID (from the image's SNI, from the flash-jedec property,
  * and from the image's size), its SFDP, reads, programs and erases
  * through FSP fires; BDMA from the flash to DRAM and to the IMI, from
- * DRAM to the FSP's outside write buffer, a pattern fill and a copy; the
- * CPU read window. A SPI NAND image (SNI at offset 0): its ID, page reads
- * through the cache, programs and erases. The boot ROM's copy of the IPL
- * into the IMI.
+ * DRAM to the FSP's outside write buffer (started after the fire, and
+ * before it), a pattern fill and a copy; the CPU read window. A SPI
+ * NAND image (SNI at offset 0): its ID, page reads through the cache,
+ * programs and erases. The boot ROM's copy of the IPL into the IMI.
  */
 
 #include "qemu/osdep.h"
@@ -55,6 +55,7 @@
 #define BDMA_SIZE_H         0x09
 #define BDMA_PATTERN_L      0x0a
 #define BDMA_PATTERN_H      0x0b
+#define BDMA_BUSY           0x02
 #define BDMA_DONE           0x08
 #define BDMA_INT            0x04
 
@@ -479,6 +480,69 @@ static void test_bdma_program(void)
     unlink(path);
 }
 
+/*
+ * The same with the channel started first: it stays busy until a fire
+ * takes its bytes. The fire carries the command and address in the WBF,
+ * with the outside data in place of byte 4.
+ */
+static void test_bdma_program_early(void)
+{
+    g_autofree char *path = make_nor_image(NULL, 0);
+    QTestState *qts = start_flash(path, NULL);
+    uint8_t se[] = { 0x20, 0x04, 0x00, 0x00 };
+    uint8_t pp[] = { 0x02, 0x04, 0x00, 0x20 };
+    uint8_t data[68], buf[68];
+
+    qtest_irq_intercept_in(qts, "/machine/gic");
+    qtest_writew(qts, REG(0x1009, 0x54 + 40 / 16), 0xffff & ~(1 << (40 % 16)));
+    for (int i = 0; i < sizeof(data); i++) {
+        data[i] = 0x35 ^ i;
+    }
+    qtest_memwrite(qts, DRAM + 0x00500000, data, sizeof(data));
+    nor_wren(qts);
+    nor_cmd(qts, se, sizeof(se), NULL, 0);
+
+    /* A stopped channel gives its bytes to no fire */
+    bdma_start(qts, 0, 0x2b41, 0x0000, 0x00600000, 0, sizeof(data));
+    g_assert_cmphex(qtest_readw(qts, BDMA(0, BDMA_STATUS)), ==, BDMA_BUSY);
+    qtest_writew(qts, BDMA(0, BDMA_CTRL), 0x10);
+    g_assert_cmphex(qtest_readw(qts, BDMA(0, BDMA_STATUS)), ==, 0);
+
+    nor_wren(qts);
+    sw_cs(qts, true);
+    qtest_writew(qts, FSP(FSP_CTRL), 0x0007);
+    bdma_start(qts, 0, 0x2b41, 0x0002, 0x00500000, 0, sizeof(data));
+    g_assert_cmphex(qtest_readw(qts, BDMA(0, BDMA_STATUS)), ==, BDMA_BUSY);
+    g_assert_false(qtest_get_irq(qts, 32 + 40));
+    for (int k = 0; k < sizeof(pp); k++) {
+        qtest_writeb(qts, FSP(FSP_WBF0 + k / 2) + (k & 1), pp[k]);
+    }
+    qtest_writew(qts, FSP(FSP_OUTSIDE_CTRL), 0x1004);
+    qtest_writew(qts, FSP(FSP_OUTSIDE_SIZE), sizeof(data) + 1);
+    qtest_writew(qts, FSP(FSP_WSIZE), sizeof(pp));
+    qtest_writew(qts, FSP(FSP_RSIZE), 0);
+    qtest_writew(qts, FSP(FSP_TRIGGER), 1);
+    g_assert_cmphex(qtest_readw(qts, FSP(FSP_DONE)) & 1, ==, 1);
+    g_assert_cmphex(qtest_readw(qts, BDMA(0, BDMA_STATUS)), ==,
+                    BDMA_DONE | BDMA_INT);
+    g_assert_true(qtest_get_irq(qts, 32 + 40));
+    qtest_writew(qts, BDMA(0, BDMA_STATUS), BDMA_DONE | BDMA_INT);
+    g_assert_false(qtest_get_irq(qts, 32 + 40));
+    qtest_writew(qts, FSP(FSP_CLEAR_DONE), 1);
+    qtest_writew(qts, FSP(FSP_OUTSIDE_CTRL), 0);
+    qtest_writew(qts, FSP(FSP_OUTSIDE_SIZE), 0);
+    sw_cs(qts, false);
+
+    nor_read(qts, 0x040020, buf, sizeof(buf));
+    g_assert_cmpmem(buf, sizeof(buf), data, sizeof(data));
+    nor_read(qts, 0x040000, buf, 0x20);
+    for (int i = 0; i < 0x20; i++) {
+        g_assert_cmphex(buf[i], ==, 0xff);
+    }
+    qtest_quit(qts);
+    unlink(path);
+}
+
 static void nand_page_read(QTestState *qts, uint32_t page)
 {
     uint8_t cmd[] = { 0x13, page >> 16, page >> 8, page };
@@ -626,6 +690,8 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/bdma/flash", test_bdma_flash);
     qtest_add_func("sigmastar-i6c/bdma/fill-copy", test_bdma_fill_copy);
     qtest_add_func("sigmastar-i6c/bdma/program", test_bdma_program);
+    qtest_add_func("sigmastar-i6c/bdma/program-early",
+                   test_bdma_program_early);
     qtest_add_func("sigmastar-i6c/nand/read", test_nand_read);
     qtest_add_func("sigmastar-i6c/nand/program-erase",
                    test_nand_program_erase);
