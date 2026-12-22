@@ -191,6 +191,7 @@ typedef struct AvpuChan {
 
 struct IngenicAvpuJob {
     IngenicAvpuState *s;        /* NULL once the device has reset */
+    IngenicAvpuState *dev;      /* the same, reset or not */
     int core;
     bool jpeg;
     uint8_t units;              /* APP0's density */
@@ -905,13 +906,14 @@ static void avpu_complete(IngenicAvpuJob *j)
 
 /*
  * silicon-time holds the guest's clock while the host codes a job that is
- * past its time, as a stop does but for this job only: the virtual clock
- * stopped, at once, and the vCPUs paused, without a run state change, so
- * nothing else sees a stop. pause_all_vcpus() waits for the timers'
- * callbacks to return, so a timer's callback cannot do it: it schedules a
- * bottom half. Pausing first would let the clock run on while the vCPUs
- * stop (measured, an x86 host with the coders busy: the guest saw 12 ms
- * more than the part's time).
+ * past its time: the virtual clock is stopped, at once, without a run state
+ * change, so nothing else sees a stop. The vCPUs run on, which gives back a
+ * little of what TCG takes longer than the part: paused, the T31X SDK demo's
+ * guest missed frames (measured, 18.7 to 20.8 fps for 24.7).
+ *
+ * Under -icount, whose clock is the vCPUs' instructions, they are paused. As
+ * pause_all_vcpus() waits for the timers' callbacks to return, a timer's
+ * callback cannot do it: it schedules a bottom half.
  */
 /* One guest clock: the holds are shared by every AVPU instance */
 static QemuMutex avpu_hold_lock;   /* the due thread holds without the BQL */
@@ -956,6 +958,17 @@ static void avpu_hold_bh(void *opaque)
     }
 }
 
+/* The job completes, and the hold it had on the guest's clock ends */
+static void avpu_finish(IngenicAvpuJob *j)
+{
+    bool held = j->held;
+
+    avpu_complete(j);
+    if (held) {
+        avpu_release();
+    }
+}
+
 /* The job's time is up; held, the guest's clock already waits for it */
 static void avpu_time_up(IngenicAvpuJob *j, bool held)
 {
@@ -972,7 +985,9 @@ static void avpu_time_up(IngenicAvpuJob *j, bool held)
     if (!held) {
         avpu_hold();
     }
-    qemu_bh_schedule(j->s->hold_bh);
+    if (!j->s->due_ctx) {
+        qemu_bh_schedule(j->s->hold_bh);
+    }
 }
 
 static void avpu_due(void *opaque)
@@ -983,12 +998,16 @@ static void avpu_due(void *opaque)
 /*
  * With the guest's clock on the host's, a timer of the main loop comes as
  * late as the main loop is busy (10 to 20 ms behind an ISP frame pass), and
- * the guest's clock runs on meanwhile. So a thread of the device's own
- * watches the job's time, and holds the clock as it comes: the main loop
- * then completes the job at that time in guest time, whenever it gets to
- * it. The thread takes no BQL, as pause_all_vcpus() waits with it for the
- * virtual clock's timer callbacks. Under qtest and icount the clock waits
- * for the main loop's timers, and those keep the job's time.
+ * so does the end of a host job. So a thread of the device's own, with an
+ * AioContext of its own, has both: the coding's end is reaped there, and the
+ * job's time is watched there and holds the guest's clock as it comes. A job
+ * whose time is up and which is coded completes on that thread, under the
+ * BQL, which an ISP pass releases while its bands run.
+ *
+ * The timer's callback takes no BQL, as pause_all_vcpus() waits with it for
+ * the virtual clock's timer callbacks: a bottom half does. Under qtest and
+ * icount the clock waits for the main loop's timers, and those keep the
+ * job's time.
  */
 static void avpu_due_fire(void *opaque)
 {
@@ -1011,7 +1030,10 @@ static void avpu_due_stop(void *opaque)
 {
     IngenicAvpuState *s = opaque;
 
+    bql_lock();
     s->due_stop = true;
+    qemu_cond_broadcast(&s->idle);
+    bql_unlock();
 }
 
 /* Runs until unrealize; the device is not unrealized at exit */
@@ -1053,48 +1075,84 @@ static bool avpu_due_cancel(IngenicAvpuState *s, unsigned core)
     return held;
 }
 
-static void avpu_due_bh(void *opaque)
+/* The host has coded the job: it completes, unless its time is to come */
+static void avpu_coded(IngenicAvpuJob *j)
 {
-    IngenicAvpuState *s = opaque;
+    if (j->vt_due && !j->late && runstate_is_running() &&
+        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < j->vt_due) {
+        return;                         /* its time is not up: avpu_due */
+    }
+    avpu_finish(j);
+}
 
+/* What the due thread found, under the BQL: jobs coded, or their time up */
+static void avpu_due_run(IngenicAvpuState *s)
+{
     for (unsigned c = 0; c < INGENIC_AVPU_CORES; c++) {
         IngenicAvpuDue *d = &s->due[c];
+        IngenicAvpuJob *j = s->job[c];
         bool held;
 
         qemu_mutex_lock(&s->due_lock);
         held = d->held;
         d->held = false;
         qemu_mutex_unlock(&s->due_lock);
-        if (!held) {
-            continue;
-        }
-        if (s->job[c]) {
-            avpu_time_up(s->job[c], true);
-        } else {
+        if (held && j) {
+            avpu_time_up(j, true);
+        } else if (held) {
             avpu_release();
+        } else if (j && j->coded) {
+            avpu_coded(j);
         }
     }
+}
+
+static void avpu_due_bh(void *opaque)
+{
+    IngenicAvpuState *s = opaque;
+
+    if (s->due_stop) {
+        return;                 /* unrealize waits, with the BQL */
+    }
+    bql_lock();
+    avpu_due_run(s);
+    bql_unlock();
 }
 
 static void avpu_done(void *opaque, int ret)
 {
     IngenicAvpuJob *j = opaque;
-    IngenicAvpuState *s = j->s;
-    bool held = j->held;
 
-    if (!s) {
+    if (!j->s) {
         avpu_job_free(j);
         return;
     }
     j->coded = true;
-    if (j->vt_due && !j->late && runstate_is_running() &&
-        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < j->vt_due) {
-        return;                         /* its time is not up: avpu_due */
+    avpu_coded(j);
+}
+
+/* avpu_done() on the due thread, whose thread pool job this was */
+static void avpu_due_done(void *opaque, int ret)
+{
+    IngenicAvpuJob *j = opaque;
+    IngenicAvpuState *s = j->dev;
+
+    bql_lock();
+    s->in_pool--;
+    if (j->s) {
+        j->coded = true;
+        avpu_due_run(s);
+    } else {
+        avpu_job_free(j);
     }
-    avpu_complete(j);
-    if (held) {
-        avpu_release();
-    }
+    qemu_cond_broadcast(&s->idle);
+    bql_unlock();
+}
+
+/* A pool's job is reaped in the AioContext it was submitted from */
+static void avpu_due_submit(void *opaque)
+{
+    thread_pool_submit_aio(avpu_work, opaque, avpu_due_done, opaque);
 }
 
 /*
@@ -1139,7 +1197,13 @@ static void avpu_submit(IngenicAvpuState *s, IngenicAvpuJob *j)
             timer_mod(j->due, j->vt_due);
         }
     }
-    thread_pool_submit_aio(avpu_work, j, avpu_done, j);
+    if (s->due_ctx) {
+        j->dev = s;
+        s->in_pool++;
+        aio_bh_schedule_oneshot(s->due_ctx, avpu_due_submit, j);
+    } else {
+        thread_pool_submit_aio(avpu_work, j, avpu_done, j);
+    }
 }
 
 /*
@@ -1576,10 +1640,8 @@ static const MemoryRegionOps ingenic_avpu_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
-static void ingenic_avpu_reset_hold(Object *obj, ResetType type)
+static void avpu_drop_jobs(IngenicAvpuState *s)
 {
-    IngenicAvpuState *s = INGENIC_AVPU(obj);
-
     for (int c = 0; c < INGENIC_AVPU_CORES; c++) {
         IngenicAvpuJob *j = s->job[c];
 
@@ -1600,6 +1662,15 @@ static void ingenic_avpu_reset_hold(Object *obj, ResetType type)
             }
             s->job[c] = NULL;
         }
+    }
+}
+
+static void ingenic_avpu_reset_hold(Object *obj, ResetType type)
+{
+    IngenicAvpuState *s = INGENIC_AVPU(obj);
+
+    avpu_drop_jobs(s);
+    for (int c = 0; c < INGENIC_AVPU_CORES; c++) {
         s->clock[c] = false;
     }
     memset(s->regs, 0, sizeof(s->regs));
@@ -1626,11 +1697,13 @@ static void ingenic_avpu_init(Object *obj)
     sysbus_init_irq(sbd, &s->irq);
     s->chans = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL,
                                      avpu_chan_free);
+    qemu_cond_init(&s->idle);
 }
 
 static void ingenic_avpu_finalize(Object *obj)
 {
     g_hash_table_destroy(INGENIC_AVPU(obj)->chans);
+    qemu_cond_destroy(&INGENIC_AVPU(obj)->idle);
 }
 
 static bool avpu_busy(IngenicAvpuState *s)
@@ -1650,10 +1723,16 @@ static void avpu_vm_change(void *opaque, bool running, RunState state)
         avpu_paused = false;            /* the stop has the vCPUs now */
         for (int c = 0; c < INGENIC_AVPU_CORES; c++) {
             if (s->job[c] && s->job[c]->coded) {
-                avpu_complete(s->job[c]);
+                avpu_finish(s->job[c]);
             }
         }
-        AIO_WAIT_WHILE(NULL, avpu_busy(s));
+        if (!s->due_ctx) {
+            AIO_WAIT_WHILE(NULL, avpu_busy(s));
+        }
+        /* the due thread takes the BQL to complete them */
+        while (avpu_busy(s)) {
+            qemu_cond_wait_bql(&s->idle);
+        }
     }
 }
 
@@ -1699,7 +1778,7 @@ static void ingenic_avpu_realize(DeviceState *dev, Error **errp)
                                        SCALE_NS, avpu_due_fire, &s->due[c]),
             };
         }
-        s->due_bh = qemu_bh_new(avpu_due_bh, s);
+        s->due_bh = aio_bh_new(s->due_ctx, avpu_due_bh, s);
         qemu_thread_create(&s->due_thread, "avpu-due", avpu_due_main, s,
                            QEMU_THREAD_JOINABLE);
     }
@@ -1713,14 +1792,20 @@ static void ingenic_avpu_unrealize(DeviceState *dev)
     if (!s->due_ctx) {
         return;
     }
+    avpu_drop_jobs(s);
+    while (s->in_pool) {
+        qemu_cond_wait_bql(&s->idle);
+    }
+    aio_bh_schedule_oneshot(s->due_ctx, avpu_due_stop, s);
+    while (!s->due_stop) {
+        qemu_cond_wait_bql(&s->idle);
+    }
+    qemu_thread_join(&s->due_thread);
     for (unsigned c = 0; c < INGENIC_AVPU_CORES; c++) {
+        /* a time that came as its job was dropped may hold the clock */
         if (avpu_due_cancel(s, c)) {
             avpu_release();
         }
-    }
-    aio_bh_schedule_oneshot(s->due_ctx, avpu_due_stop, s);
-    qemu_thread_join(&s->due_thread);
-    for (unsigned c = 0; c < INGENIC_AVPU_CORES; c++) {
         timer_free(s->due[c].timer);
     }
     qemu_bh_delete(s->due_bh);

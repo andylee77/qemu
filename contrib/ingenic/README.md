@@ -633,15 +633,22 @@ CPUs get at least half the host's time and the camera still boots. Under
 H.265 job the part's own time in guest time, from START to its interrupt,
 as measured on a T31X (a 1080p P picture: 16.2 ms in H.264, 19.2 ms in
 H.265): while the host still codes a job whose time is up, the guest's
-clock and CPUs wait for it. The encoder's jobs then take the part's time
-whatever the host, and the guest runs slower than real time on a host
-slower than the part. The guest's own CPU work is not held, so on a busy
-host its frame rate still drops. A thread of the encoder's own watches
-each job's time and holds the clock as it comes, so a main loop busy with
-an ISP frame does not delay the interrupt in guest time; under qtest and
-`-icount` the main loop's timer keeps the time. `-trace ingenic_avpu_done`
-gives each job's completion in guest time, so a test can count the frames
-in a second of guest time rather than of wall time.
+clock stands still. The encoder's jobs then take the part's time whatever
+the host, and the guest runs slower than real time on a host slower than
+the part. A thread of the encoder's own watches each job's time, stops the
+clock as it comes and completes the job, so a main loop busy with an ISP
+frame delays the interrupt neither in guest time nor in wall time. `-trace
+ingenic_avpu_late` gives each interrupt's delay in both, and `-trace
+ingenic_avpu_done` each job's completion in guest time, so a test can count
+the frames in a second of guest time rather than of wall time.
+
+The guest's own code still runs at the host's speed, in guest time: a T31X
+coding 2560x1440 and a small stream at 30 fps has about 5 ms a frame for it,
+so on a host slower than that it drops frames. With `-icount
+shift=1,sleep=on` as well, guest time follows the instructions the guest
+runs and it holds the 30, slower than real time. Under qtest and `-icount`
+the main loop's timer keeps the job's time, and under `-icount` the CPUs
+wait as the clock does.
 
 An H.264 P picture is by default what the model began as: each
 macroblock skipped, coded with no motion, or intra. `h264-motion=search`

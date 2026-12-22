@@ -63,7 +63,9 @@ struct IngenicAvpuState {
     QemuThread due_thread;
     bool due_stop;              /* the due thread's: unrealize stops it */
     QemuMutex due_lock;         /* due[].armed and .held */
-    QEMUBH *due_bh;             /* the main loop takes a held job over */
+    QEMUBH *due_bh;             /* the due thread's: a job's time is up */
+    unsigned in_pool;           /* the due thread's host jobs, reset or not */
+    QemuCond idle;              /* a job has ended, or the due thread */
     IngenicAvpuDue due[INGENIC_AVPU_CORES];
     IngenicIspState *isp;       /* whose channel 0 comes over IVDC */
     IngenicEncCapture capture;

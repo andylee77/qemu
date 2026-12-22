@@ -28,6 +28,7 @@
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
 #include "libqtest.h"
+#include "qobject/qdict.h"
 
 #define W               32
 #define H               8
@@ -579,22 +580,18 @@ static void test_picture_sizes(const void *data)
  */
 #define SILICON_NS      4422
 
-static void silicon_start(QTestState *qts, const Avpu *a)
+static void silicon_start_at(QTestState *qts, const Avpu *a, uint32_t y,
+                             uint32_t c, unsigned width, unsigned height)
 {
     g_autofree uint32_t *w = g_new0(uint32_t, 0x1000 / 4);
-    uint8_t y[W * H], c[W * H / 2];
 
-    memset(y, 90, sizeof(y));
-    memset(c, 128, sizeof(c));
-    qtest_memwrite(qts, SRC_Y, y, sizeof(y));
-    qtest_memwrite(qts, SRC_C, c, sizeof(c));
     w[0] = CL_LAST | 1u << 28;                      /* H.265 */
-    w[1] = (W / 8 - 1) | (H / 8 - 1) << 12;
+    w[1] = (width / 8 - 1) | (height / 8 - 1) << 12;
     w[2] = CABAC;
     w[3] = 2u << 28 | QP << 16;                     /* intra */
-    w[0x20] = SRC_Y;
-    w[0x21] = SRC_C;
-    w[0x22] = W;
+    w[0x20] = y;
+    w[0x21] = c;
+    w[0x22] = width;
     w[0x30] = BS;
     w[0x33] = ROOM;
     for (int i = 0; i < 0x1000 / 4; i++) {
@@ -603,6 +600,17 @@ static void silicon_start(QTestState *qts, const Avpu *a)
     qtest_memwrite(qts, LIST, w, 0x1000);
     qtest_writel(qts, a->base + a->cl_addr, LIST);
     qtest_writel(qts, a->base + a->start, 2);
+}
+
+static void silicon_start(QTestState *qts, const Avpu *a)
+{
+    uint8_t y[W * H], c[W * H / 2];
+
+    memset(y, 90, sizeof(y));
+    memset(c, 128, sizeof(c));
+    qtest_memwrite(qts, SRC_Y, y, sizeof(y));
+    qtest_memwrite(qts, SRC_C, c, sizeof(c));
+    silicon_start_at(qts, a, SRC_Y, SRC_C, W, H);
 }
 
 static bool silicon_irq(QTestState *qts)
@@ -654,29 +662,42 @@ static void test_silicon_stop(void)
 }
 
 /*
- * A machine whose vCPU runs (TCG), on a kernel image that loops: the guest's
- * clock is the host's
+ * A machine whose vCPU runs (TCG) @code as its kernel: the guest's clock is
+ * the host's
  */
-static QTestState *silicon_tcg(int host_delay_ms, char **path)
+static QTestState *silicon_kernel(const uint32_t *code, unsigned words,
+                                  const char *extra, char **path)
 {
-    uint8_t img[64 + 8] = { 0 };
+    size_t len = 64 + words * 4;
+    g_autofree uint8_t *img = g_malloc0(len);
     int fd = g_file_open_tmp("ingenic-avpu-loop-XXXXXX", path, NULL);
 
-    stl_le_p(img + 64, 0x1000ffff);     /* b . */
+    for (unsigned i = 0; i < words; i++) {
+        stl_le_p(img + 64 + i * 4, code[i]);
+    }
     stl_be_p(img, 0x27051956);
-    stl_be_p(img + 12, 8);
+    stl_be_p(img + 12, words * 4);
     stl_be_p(img + 16, 0x80010000);
     stl_be_p(img + 20, 0x80010000);
     img[28] = 5;                        /* Linux */
     img[29] = 5;                        /* MIPS */
     img[30] = 2;                        /* kernel */
     g_assert(fd >= 0);
-    g_assert(write(fd, img, sizeof(img)) == sizeof(img));
+    g_assert(write(fd, img, len) == len);
     close(fd);
     return qtest_initf("-machine %s -kernel %s -accel tcg "
-                       "-global ingenic-avpu.silicon-time=on "
-                       "-global ingenic-avpu.x-host-delay-ms=%d",
-                       el150.machine, *path, host_delay_ms);
+                       "-global ingenic-avpu.silicon-time=on %s",
+                       el150.machine, *path, extra);
+}
+
+static QTestState *silicon_tcg(int host_delay_ms, char **path)
+{
+    static const uint32_t loop[] = { 0x1000ffff, 0 };   /* b . */
+    g_autofree char *extra = g_strdup_printf("-global "
+                                             "ingenic-avpu.x-host-delay-ms=%d",
+                                             host_delay_ms);
+
+    return silicon_kernel(loop, ARRAY_SIZE(loop), extra, path);
 }
 
 static bool silicon_wait_irq(QTestState *qts)
@@ -727,6 +748,113 @@ static void test_silicon_thread_stop(void)
     qtest_writel(qts, el150.base + el150.irq, 1);
     silicon_start(qts, &el150);
     g_assert_true(silicon_wait_irq(qts));
+    qtest_quit(qts);
+    unlink(img);
+}
+
+/*
+ * A reset while the clock is held for a job the host is still coding: the
+ * job's end is dropped, and the clock and the vCPU run again for the next
+ */
+static void test_silicon_thread_reset(void)
+{
+    g_autofree char *img = NULL;
+    QTestState *qts = silicon_tcg(200, &img);
+
+    for (int i = 0; i < 3; i++) {
+        silicon_start(qts, &el150);
+        g_usleep(i * 50 * 1000);
+        qtest_system_reset(qts);
+        g_assert_false(silicon_irq(qts));
+        g_usleep(300 * 1000);
+        g_assert_false(silicon_irq(qts));
+        silicon_start(qts, &el150);
+        g_assert_true(silicon_wait_irq(qts));
+    }
+    qtest_quit(qts);
+    unlink(img);
+}
+
+/* A migration with a job in flight waits for it: its stream is in the RAM */
+static void test_silicon_thread_migrate(void)
+{
+    g_autofree char *img = NULL;
+    QTestState *qts = silicon_tcg(400, &img);
+    const char *status = "";
+
+    silicon_start(qts, &el150);
+    g_assert_false(silicon_irq(qts));
+    qtest_qmp_assert_success(qts, "{'execute': 'migrate', 'arguments': "
+                             "{'uri': 'exec:cat >/dev/null'}}");
+    for (int i = 0; i < 20000 && strcmp(status, "completed"); i++) {
+        QDict *r = qtest_qmp_assert_success_ref(qts, "{'execute': "
+                                                "'query-migrate'}");
+
+        status = !strcmp(qdict_get_str(r, "status"), "completed") ?
+                 "completed" : "";
+        g_assert_cmpstr(qdict_get_str(r, "status"), !=, "failed");
+        qobject_unref(r);
+        g_usleep(500);
+    }
+    g_assert_cmpstr(status, ==, "completed");
+    g_assert_true(silicon_irq(qts));
+    qtest_quit(qts);
+    unlink(img);
+}
+
+/*
+ * A job whose time comes while the main loop runs an ISP frame, each pass
+ * of which takes a second here: the interrupt does not wait for the frame.
+ * The guest polls for it and then keeps the last word of the frame's chroma,
+ * which the last pass writes. The frame starts within the job's 10.2 ms.
+ */
+#define VIC_START       0x133e0000
+#define ISP_CH_EN       0x13309804
+#define ISP_CH0         0x13309900
+#define CH_BUF          0x03000000
+#define MARK            0x00900000
+
+static void test_silicon_thread_busy(void)
+{
+    static const uint32_t code[] = {
+        0x3c08b321,                     /* lui   t0, 0xb321 */
+        0x8d098018,                     /* 1: lw t1, -0x7fe8(t0), the IRQs */
+        0x31290001,                     /* andi  t1, t1, 1 */
+        0x1120fffd,                     /* beqz  t1, 1b */
+        0,
+        0x3c0aa344,                     /* lui   t2, 0xa344 */
+        0x8d4b57fc,                     /* lw    t3, 0x57fc(t2), the chroma */
+        0x3c0ca090,                     /* lui   t4, 0xa090 */
+        0xad8b0004,                     /* sw    t3, 4(t4) */
+        0x24090001,                     /* li    t1, 1 */
+        0xad890000,                     /* sw    t1, 0(t4) */
+        0x1000ffff,                     /* b     . */
+        0,
+    };
+    const unsigned w = 2304, h = 1296;
+    const uint32_t last = CH_BUF + w * h * 3 / 2 - 4;
+    g_autofree char *img = NULL;
+    QTestState *qts = silicon_kernel(code, ARRAY_SIZE(code),
+        "-device image-sensor,model=jxq03,bus=i2c0 "
+        "-global ingenic-isp.x-bands=2 "
+        "-global ingenic-isp.x-pass-delay-ms=1000", &img);
+
+    qtest_writel(qts, 0x10000020, 0);               /* CPM: every clock on */
+    qtest_writel(qts, ISP_CH_EN, 1);
+    qtest_writel(qts, ISP_CH0, w << 16 | h);
+    qtest_writel(qts, ISP_CH0 + 0x80, w);
+    qtest_writel(qts, ISP_CH0 + 0x98, w);
+    qtest_writel(qts, ISP_CH0 + 0x6c, CH_BUF);
+    qtest_writel(qts, ISP_CH0 + 0x84, CH_BUF + w * h);
+    silicon_start_at(qts, &el150, 0x02000000, 0x02100000, 1280, 720);
+    qtest_writel(qts, VIC_START, 1);                /* back at its end */
+    g_assert_cmphex(last, ==, 0x034457fc);
+    g_assert_cmphex(qtest_readl(qts, last), !=, 0);
+    for (int i = 0; i < 20000 && !qtest_readl(qts, MARK); i++) {
+        g_usleep(500);
+    }
+    g_assert_cmpuint(qtest_readl(qts, MARK), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, MARK + 4), ==, 0);
     qtest_quit(qts);
     unlink(img);
 }
@@ -826,6 +954,12 @@ int main(int argc, char **argv)
                         GINT_TO_POINTER(60), test_silicon_thread);
     qtest_add_func("ingenic/avpu/el150/silicon-time/thread/stop",
                    test_silicon_thread_stop);
+    qtest_add_func("ingenic/avpu/el150/silicon-time/thread/reset",
+                   test_silicon_thread_reset);
+    qtest_add_func("ingenic/avpu/el150/silicon-time/thread/migrate",
+                   test_silicon_thread_migrate);
+    qtest_add_func("ingenic/avpu/el150/silicon-time/thread/busy-main-loop",
+                   test_silicon_thread_busy);
     qtest_add_data_func("ingenic/avpu/zone/t40", &el150_t40, test_zone);
     qtest_add_data_func("ingenic/avpu/zone/t41", &el200, test_zone);
     qtest_add_data_func("ingenic/avpu/mirror/t40", &mirror_t40, test_mirror);
