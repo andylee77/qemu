@@ -65,11 +65,27 @@
  * conformance window crops them to the size. A source taller
  * than that size is scaled down to it. A source at the base of the
  * scaler's ring (the "scl" link) is the frame the scaler last put in the
- * ring, whole, whatever the ring's depth. A source in a buffer no device
- * fills, of the size of the last picture read (its lines rounded up to 32
- * or not) and named by another instance (the second stream, bound to the
- * first channel's output), is given that picture: the model writes it
- * there and codes it.
+ * ring, whole, whatever the ring's depth.
+ *
+ * A second stream can be bound to the first one's output, so that its
+ * channel codes the first channel's picture. The MI driver keeps a pointer
+ * to the previous and to the next channel in each instance, and passes
+ * both on in an ENC_PIC's word 0x144:
+ *
+ *   bits     field              unused
+ *   15:0     source index
+ *   23:16    next channel       0xFF
+ *   31:24    previous channel   0xFF
+ *
+ * What vpu_source() returns to code:
+ *
+ *   a previous channel       the source its latest command with a next
+ *                            channel had; no picture if there was none
+ *   else, the ring's base    the scaler's ring frame
+ *   else                     the NV12 picture at 0x148 and 0x14C
+ *
+ * With a previous channel, 0x148 and 0x14C are not looked at. If the core
+ * itself writes the first picture there is not confirmed on silicon.
  *
  * The FIO bus-status registers (0x88F4 without a backbone, 0x8E14, 0x9E14
  * and 0xFE14 with one) read 0x3F, the bus idle: the driver waits on them
@@ -133,7 +149,7 @@
 /* An ENC_PIC command's fields, in a ring slot or the registers */
 #define PIC_BS_ADDR         0x118
 #define PIC_BS_SIZE         0x11c
-#define PIC_SRC_IDX         0x144
+#define PIC_SRC_IDX         0x144   /* and the cascade, bits 31:16 */
 #define PIC_SRC_Y           0x148
 #define PIC_SRC_C           0x14c
 #define PIC_STRIDE          0x154
@@ -209,6 +225,7 @@ typedef struct SStarVpuJob {
     uint32_t frame_num, idr_id;
     uint32_t cap;               /* the bitstream buffer's size */
     GByteArray *out;
+    bool none;                  /* cascaded, with no picture to take yet */
     bool lost;                  /* coded, but too big for the buffer */
 } SStarVpuJob;
 
@@ -797,6 +814,14 @@ static void vpu_coder_free(SStarVpuState *s, SStarVpuInst *in)
     in->hevc = NULL;
 }
 
+/* Destroy an instance */
+static void vpu_inst_clear(SStarVpuState *s, SStarVpuInst *in)
+{
+    vpu_coder_free(s, in);
+    g_free(in->casc);
+    memset(in, 0, sizeof(*in));
+}
+
 /* The result block of a done picture, as the firmware writes it */
 static void vpu_result(SStarVpuState *s, SStarVpuJob *j, uint32_t len)
 {
@@ -880,21 +905,38 @@ static void vpu_done(void *opaque, int ret)
     vpu_update_irq(s);
 }
 
-/* @rows of @width bytes at MIU @a, @stride apart, to or from @p packed */
+/* @rows of @width bytes at MIU @a, @stride apart, to @p packed */
 static void vpu_rows(SStarVpuState *s, uint64_t a, uint32_t stride,
-                     uint8_t *p, uint32_t width, uint32_t rows, bool write)
+                     uint8_t *p, uint32_t width, uint32_t rows)
 {
     for (uint32_t r = 0; r < rows; r++) {
-        address_space_rw(&s->miu_as, a + (uint64_t)r * stride,
-                         MEMTXATTRS_UNSPECIFIED, p + (size_t)r * width,
-                         width, write);
+        address_space_read(&s->miu_as, a + (uint64_t)r * stride,
+                           MEMTXATTRS_UNSPECIFIED, p + (size_t)r * width,
+                           width);
     }
 }
 
+/* A copy of @j's source for the instance cascaded from its own, if any */
+static void vpu_save_for_next(SStarVpuState *s, const SStarVpuJob *j)
+{
+    SStarVpuInst *in = &s->inst[j->inst];
+    unsigned next = j->slot[S(PIC_SRC_IDX)] >> 16 & 0xff;
+    size_t luma = (size_t)j->sw * j->sh;
+
+    if (next >= SSTAR_VPU_INSTANCES || next == j->inst) {
+        return;
+    }
+    g_free(in->casc);
+    in->casc = g_malloc(luma * 3 / 2);
+    memcpy(in->casc, j->y, luma);
+    memcpy(in->casc + luma, j->uv, luma / 2);
+    in->casc_w = j->sw;
+    in->casc_h = j->sh;
+}
+
 /*
- * The source of an ENC_PIC: the scaler's ring frame, the picture at the
- * slot's addresses, or the last one read if this is a cascaded channel's
- * (see the top)
+ * The source of an ENC_PIC: the picture of the instance it is cascaded
+ * from, the scaler's ring frame, or the picture at the slot's addresses
  */
 static bool vpu_source(SStarVpuState *s, SStarVpuJob *j)
 {
@@ -904,25 +946,32 @@ static bool vpu_source(SStarVpuState *s, SStarVpuJob *j)
     uint64_t ca = j->slot[S(PIC_SRC_C)];
     uint32_t ys = j->slot[S(PIC_STRIDE)] >> 16;
     uint32_t cs = j->slot[S(PIC_STRIDE)] & 0xffff;
+    unsigned prev = j->slot[S(PIC_SRC_IDX)] >> 24;
     uint32_t rows = 0, rw, rh;
-    const uint8_t *ring;
-    size_t luma;
-    bool casc;
+    const uint8_t *pic = NULL;
 
-    /* not confirmed on silicon: the ring's frame reaches the core whole */
-    if (s->scl && sstar_scl_ring_picture(s->scl, ya, &rw, &rh, &ring) &&
-        rw <= 8192 && rh <= 8192) {
+    if (prev < SSTAR_VPU_INSTANCES && prev != j->inst) {
+        const SStarVpuInst *from = &s->inst[prev];
+
+        if (!from->casc) {
+            j->none = true;
+            return true;
+        }
+        pic = from->casc;
+        rw = from->casc_w;
+        rh = from->casc_h;
+    } else if (s->scl) {
+        /* not confirmed on silicon: the ring's frame reaches the core whole */
+        sstar_scl_ring_picture(s->scl, ya, &rw, &rh, &pic);
+    }
+    if (pic) {
+        size_t luma = (size_t)rw * rh;
+
         j->sw = rw;
         j->sh = rh;
-        luma = (size_t)rw * rh;
-        j->y = g_memdup2(ring, luma);
-        j->uv = g_memdup2(ring + luma, luma / 2);
-        g_free(s->casc_pic);
-        s->casc_pic = g_memdup2(ring, luma * 3 / 2);
-        s->casc_y = ya;
-        s->casc_inst = j->inst;
-        s->casc_w = rw;
-        s->casc_h = rh;
+        j->y = g_memdup2(pic, luma);
+        j->uv = g_memdup2(pic + luma, luma / 2);
+        vpu_save_for_next(s, j);
         return true;
     }
     if (!ys) {
@@ -945,35 +994,11 @@ static bool vpu_source(SStarVpuState *s, SStarVpuJob *j)
     if (ys < j->sw || cs < j->sw || j->sw > 8192 || j->sh > 8192) {
         return false;
     }
-    casc = s->casc_pic && s->casc_y != ya && s->casc_inst != j->inst &&
-           s->casc_w == j->sw && s->casc_h <= j->sh &&
-           j->sh <= ROUND_UP(s->casc_h, 32);
-    if (casc) {
-        /* the buffer's lines rounded up to 32: the picture's own count */
-        j->sh = s->casc_h;
-    }
-    luma = (size_t)j->sw * j->sh;
-    j->y = g_malloc(luma);
-    j->uv = g_malloc(luma / 2);
-
-    if (casc) {
-        /* not confirmed on silicon: the cascade's frame is the encoder's */
-        memcpy(j->y, s->casc_pic, luma);
-        memcpy(j->uv, s->casc_pic + luma, luma / 2);
-        vpu_rows(s, ya, ys, j->y, j->sw, j->sh, true);
-        vpu_rows(s, ca, cs, j->uv, j->sw, j->sh / 2, true);
-        return true;
-    }
-    vpu_rows(s, ya, ys, j->y, j->sw, j->sh, false);
-    vpu_rows(s, ca, cs, j->uv, j->sw, j->sh / 2, false);
-    g_free(s->casc_pic);
-    s->casc_pic = g_malloc(luma * 3 / 2);
-    memcpy(s->casc_pic, j->y, luma);
-    memcpy(s->casc_pic + luma, j->uv, luma / 2);
-    s->casc_y = ya;
-    s->casc_inst = j->inst;
-    s->casc_w = j->sw;
-    s->casc_h = j->sh;
+    j->y = g_malloc((size_t)j->sw * j->sh);
+    j->uv = g_malloc((size_t)j->sw * j->sh / 2);
+    vpu_rows(s, ya, ys, j->y, j->sw, j->sh);
+    vpu_rows(s, ca, cs, j->uv, j->sw, j->sh / 2);
+    vpu_save_for_next(s, j);
     return true;
 }
 
@@ -1029,7 +1054,7 @@ static void vpu_kick(SStarVpuState *s)
         j->frame_num = j->idr ? 0 : in->since_idr % (1 << LOG2_MAX_FRAME_NUM);
         j->idr_id = in->idr_id & 0xffff;
         j->qp = in->qp;
-        j->cap = j->slot[S(PIC_BS_SIZE)];
+        j->cap = j->none ? 0 : j->slot[S(PIC_BS_SIZE)];
         j->out = g_byte_array_new();
         s->busy = true;
         s->busy_coder = vpu_inst_coder(in);
@@ -1140,8 +1165,7 @@ static void vpu_command(SStarVpuState *s, uint32_t cmd)
         break;
     case CMD_CREATE_INSTANCE:
         if (in) {
-            vpu_coder_free(s, in);
-            memset(in, 0, sizeof(*in));
+            vpu_inst_clear(s, in);
             in->used = true;
             in->std = info >> 16;
             in->result = vpu_addr(s, s->regs[R(CREATE_RESULT)]);
@@ -1168,8 +1192,7 @@ static void vpu_command(SStarVpuState *s, uint32_t cmd)
         break;
     case CMD_DESTROY_INSTANCE:
         if (in) {
-            vpu_coder_free(s, in);
-            memset(in, 0, sizeof(*in));
+            vpu_inst_clear(s, in);
         }
         break;
     }
@@ -1287,15 +1310,13 @@ static void vpu_drop(SStarVpuState *s)
             ingenic_avpu_h264_free(in->coder);
             ingenic_avpu_hevc_free(in->hevc);
         }
+        g_free(in->casc);
         memset(in, 0, sizeof(*in));
     }
     s->gen++;
     s->busy = s->busy_orphan = false;
     s->busy_coder = NULL;
     s->queued = s->q_head = 0;
-    g_free(s->casc_pic);
-    s->casc_pic = NULL;
-    s->casc_y = 0;
 }
 
 static void vpu_reset_hold(Object *obj, ResetType type)
@@ -1344,7 +1365,10 @@ static void vpu_realize(DeviceState *dev, Error **errp)
     s->kick_bh = qemu_bh_new(vpu_kick_bh, s);
 }
 
-/* No coder is migrated: each instance starts again at an IDR */
+/*
+ * No coder is migrated: each instance starts again at an IDR. Nor is the
+ * picture kept for a cascade: the next one of its instance replaces it
+ */
 static int vpu_post_load(void *opaque, int version_id)
 {
     SStarVpuState *s = opaque;
@@ -1353,11 +1377,10 @@ static int vpu_post_load(void *opaque, int version_id)
         s->inst[i].coder = NULL;
         s->inst[i].hevc = NULL;
         s->inst[i].since_idr = 0;
+        s->inst[i].casc = NULL;
     }
     s->busy = s->busy_orphan = false;
     s->busy_coder = NULL;
-    s->casc_pic = NULL;
-    s->casc_y = 0;
     qemu_bh_schedule(s->kick_bh);
     return 0;
 }

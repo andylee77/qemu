@@ -44,6 +44,9 @@ typedef struct SStarVpuInst {
     IngenicAvpuH264 *coder;     /* an AVC instance's */
     IngenicAvpuHevc *hevc;      /* an HEVC instance's */
     uint32_t hevc_w, hevc_h;    /* the size @hevc codes */
+    /* Its last source, NV12, for the instance cascaded from it, or NULL */
+    uint8_t *casc;
+    uint32_t casc_w, casc_h;
 } SStarVpuInst;
 
 struct SStarVpuState {
@@ -77,12 +80,6 @@ struct SStarVpuState {
     uint32_t gen;               /* a job of another generation is dropped */
     const void *busy_coder;     /* its instance's coder, either kind */
     bool busy_orphan;           /* its instance went: drop the result */
-
-    /* The last source read, for a channel cascaded from it */
-    uint8_t *casc_pic;
-    uint64_t casc_y;
-    unsigned casc_inst;
-    uint32_t casc_w, casc_h;
 };
 
 #endif /* HW_MISC_SSTAR_VPU_H */

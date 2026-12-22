@@ -19,11 +19,14 @@
  * an IDR slice, then a P slice, then an IDR again), its result block
  * written (the tag, success, the read and write pointers, the byte count,
  * the NAL type) and reason bit 8 raised on line 26 with the instance in
- * 0x1E8, until the host ends the interrupt. A second instance of 48x32
- * named a 96x64 source in another buffer is the cascade: it gets the
- * first instance's picture, scaled, and so it does when that picture is
- * 96x48 (its buffer's lines rounded up to 32). A command with no
- * bitstream buffer gets no picture.
+ * 0x1E8, until the host ends the interrupt. A command with no bitstream
+ * buffer gets no picture.
+ *
+ * A second instance of 48x32 whose command names the first as the one it
+ * is cascaded from (0x144 bits 31:24) codes the first one's picture,
+ * scaled: the stream is byte for byte that of the same instance given the
+ * first one's buffer. One that names none codes its own buffer, whatever
+ * its size. Neither buffer is written.
  *
  * An HEVC instance (CREATE_INSTANCE's standard 1) is answered the same way
  * in H.265 Annex B: its first picture is an IDR (IDR_W_RADL) after the
@@ -78,6 +81,7 @@
 #define BS1                 0x00340000
 #define SRC                 0x02000000      /* not base-relative */
 #define CASC                0x02800000
+#define NO_CASCADE          0xffff0000      /* 0x144: from none, to none */
 #define W                   96
 #define H                   64
 
@@ -159,6 +163,7 @@ static void ring_cmd_std(QTestState *qts, int std, int slot, uint32_t inst,
     qtest_writel(qts, a + 0x10, std << 16 | inst);
     qtest_writel(qts, a + 0x18, bs);
     qtest_writel(qts, a + 0x1c, bs_size);
+    qtest_writel(qts, a + 0x44, NO_CASCADE | slot);
     qtest_writel(qts, a + 0x48, y);
     qtest_writel(qts, a + 0x4c, y + W * H);
     qtest_writel(qts, a + 0x54, W << 16 | W);
@@ -343,12 +348,9 @@ static void test_pictures(void)
     qtest_quit(qts);
 }
 
-static void cascade(int h)
+/* Instance 1: AVC, 48x32 */
+static void second_instance(QTestState *qts)
 {
-    QTestState *qts = enc_start_h(h);
-    uint8_t row[W];
-
-    /* Instance 1: 48x32, its source a 96x64 frame in its own buffer */
     qtest_writel(qts, VPU(INST_INFO), 0x30001);
     qtest_writel(qts, VPU(0x14c), RESULT1);
     qtest_writel(qts, VPU(0x150), 0x100);
@@ -356,35 +358,93 @@ static void cascade(int h)
     qtest_writel(qts, VPU(0x11c), (H / 2) << 16 | W / 2);
     qtest_writel(qts, VPU(0x150), 25);
     command(qts, 0x200);
-
-    ring_cmd(qts, 0, 0, BS0, 0x10000, SRC, 0x61);
-    ring_cmd(qts, 1, 1, BS1, 0x10000, CASC, 0x62);
-    qtest_writel(qts, VPU(RING_WR), 2);
-    check_picture(qts, RESULT0, BS0, 0x61, 5, true);
-    ack_irq(qts);
-    check_picture(qts, RESULT1, BS1, 0x62, 5, true);
-    g_assert_cmphex(qtest_readl(qts, VPU(INST_PIC_DONE)), ==, 0x01ffff01);
-    end_irq(qts);
-
-    /* The cascade's buffer holds instance 0's picture */
-    qtest_memread(qts, DRAM + CASC + 10 * W, row, W);
-    g_assert_cmpuint(row[0], ==, 16 + 10);
-    g_assert_cmpuint(row[W - 1], ==, 16 + W - 1 + 10);
-    qtest_quit(qts);
 }
 
-static void test_cascade(void)
+/* 0x144's cascade of the command in @slot: from instance @prev to @next */
+static void link_cmd(QTestState *qts, int slot, uint8_t prev, uint8_t next)
 {
-    cascade(H);
+    qtest_writel(qts, DRAM + BASE + RING + slot * 0x100 + 0x44,
+                 (uint32_t)prev << 24 | next << 16 | slot);
 }
 
 /*
- * The first picture's lines not a multiple of 32: the cascade's buffer
- * has them rounded up, and still gets that picture
+ * The first picture's stream of instance 1, whose source is at @src and
+ * which is cascaded from instance @prev, behind a picture of instance 0
+ * that goes on to @next (behind none if @first is false)
  */
-static void test_cascade_aligned(void)
+static uint32_t second_stream(int h, bool first, uint8_t next, uint8_t prev,
+                              uint32_t src, uint8_t *out, uint32_t max)
 {
-    cascade(H - 16);
+    QTestState *qts = enc_start_h(h);
+    g_autofree uint8_t *before = g_malloc(W * H * 3 / 2);
+    g_autofree uint8_t *after = g_malloc(W * H * 3 / 2);
+    uint32_t len;
+    int slot = 0;
+
+    /* The second buffer, of the first's size: a flat dark grey */
+    qtest_memset(qts, DRAM + CASC, 40, W * H);
+    qtest_memset(qts, DRAM + CASC + W * H, 128, W * H / 2);
+    qtest_memread(qts, DRAM + CASC, before, W * H * 3 / 2);
+    second_instance(qts);
+
+    if (first) {
+        ring_cmd(qts, slot, 0, BS0, 0x10000, SRC, 0x61);
+        link_cmd(qts, slot++, 0xff, next);
+    }
+    ring_cmd(qts, slot, 1, BS1, 0x10000, src, 0x62);
+    link_cmd(qts, slot++, prev, 0xff);
+    qtest_writel(qts, VPU(RING_WR), slot);
+    if (first) {
+        check_picture(qts, RESULT0, BS0, 0x61, 5, true);
+        ack_irq(qts);
+    }
+    g_assert_true(wait_done(qts));
+    g_assert_cmphex(qtest_readl(qts, VPU(INST_PIC_DONE)), ==, 0x01ffff01);
+    len = qtest_readl(qts, DRAM + BASE + RESULT1 + 0x4c);
+    g_assert_cmpuint(len, <=, max);
+    if (len) {
+        check_picture(qts, RESULT1, BS1, 0x62, 5, true);
+    }
+    qtest_memread(qts, DRAM + BASE + BS1, out, len);
+    end_irq(qts);
+
+    qtest_memread(qts, DRAM + CASC, after, W * H * 3 / 2);
+    g_assert_cmpmem(after, W * H * 3 / 2, before, W * H * 3 / 2);
+    qtest_quit(qts);
+    return len;
+}
+
+/* The second stream of a cascade is the first instance's picture */
+static void test_cascade(void)
+{
+    uint8_t casc[4096], want[4096];
+    uint32_t len = second_stream(H, true, 1, 0, CASC, casc, sizeof(casc));
+    uint32_t n = second_stream(H, false, 0xff, 0xff, SRC, want, sizeof(want));
+
+    g_assert_cmpmem(casc, len, want, n);
+
+    /* Before the first instance has a picture there is none */
+    g_assert_cmpuint(second_stream(H, false, 0xff, 0, CASC, casc,
+                                   sizeof(casc)), ==, 0);
+}
+
+/*
+ * Two instances with a source each of one size, no cascade: the second's
+ * stream is its own source's, and the same where the first's picture is
+ * shorter by less than 32 lines
+ */
+static void test_two_sources(void)
+{
+    uint8_t own[4096], want[4096], casc[4096];
+    uint32_t len = second_stream(H, true, 0xff, 0xff, CASC, own, sizeof(own));
+    uint32_t n = second_stream(H, false, 0xff, 0xff, CASC, want,
+                               sizeof(want));
+    uint32_t c = second_stream(H, true, 1, 0, CASC, casc, sizeof(casc));
+
+    g_assert_cmpmem(own, len, want, n);
+    g_assert_false(len == c && !memcmp(own, casc, len));
+    len = second_stream(H - 16, true, 0xff, 0xff, CASC, own, sizeof(own));
+    g_assert_cmpmem(own, len, want, n);
 }
 
 /* The H.265 NAL unit types in @len bytes of Annex B at MIU @bs, in order */
@@ -485,8 +545,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/vpu/bring_up", test_bring_up);
     qtest_add_func("/sigmastar-i6c/vpu/pictures", test_pictures);
     qtest_add_func("/sigmastar-i6c/vpu/cascade", test_cascade);
-    qtest_add_func("/sigmastar-i6c/vpu/cascade_aligned",
-                   test_cascade_aligned);
+    qtest_add_func("/sigmastar-i6c/vpu/two_sources", test_two_sources);
     qtest_add_func("/sigmastar-i6c/vpu/hevc", test_hevc);
     qtest_add_func("/sigmastar-i6c/vpu/hevc_crop", test_hevc_crop);
 
