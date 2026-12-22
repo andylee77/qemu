@@ -304,7 +304,9 @@ static void nor_lock_set(IngenicA1SfcState *s, uint32_t addr, bool lock)
 
 static void nor_lock_all(IngenicA1SfcState *s, bool lock)
 {
-    memset(s->lock, lock ? 0xFF : 0, s->lock_len);
+    if (s->lock_len) {
+        memset(s->lock, lock ? 0xFF : 0, s->lock_len);
+    }
 }
 
 static bool nor_locked(IngenicA1SfcState *s, uint32_t addr, uint32_t len)
@@ -1303,7 +1305,9 @@ static void ingenic_a1_sfc_realize(DeviceState *dev, Error **errp)
         s->flash_size = s->absent ? 0 : INGENIC_A1_SFC_FLASH_SIZE;
     }
     s->flash_data = g_malloc0(s->flash_size);
-    memset(s->flash_data, 0xFF, s->flash_size);
+    if (s->flash_size) {
+        memset(s->flash_data, 0xFF, s->flash_size);
+    }
     s->lock_len = DIV_ROUND_UP(s->flash_size, 4 * KiB * 8);
     s->lock = g_malloc(s->lock_len);
     nor_lock_all(s, true);
