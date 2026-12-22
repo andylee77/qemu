@@ -3206,7 +3206,8 @@ static bool isp_ldc_on(IngenicIspState *s, unsigned pipe, uint32_t *w,
  * large enough to want them: a pass would otherwise start and join as many.
  * The caller runs the first band itself.
  *
- * On a layout with par_unlocked the BQL is released while the bands run, so
+ * On a layout with par_unlocked the BQL is released while the bands (or the
+ * one, on the caller's thread, of a pass too small for more) run, so
  * that the guest's CPUs and the other devices go on with it, and the frame
  * stays whole to the guest by the register file standing still for all of
  * it. The passes read nothing of the device: each takes its inputs from the
@@ -3521,11 +3522,8 @@ static void isp_par(IngenicIspState *s, unsigned bands, IspParFn fn,
     IspPool *pool = s->pool;
     bool out;
 
-    if (bands <= 1) {
-        fn(arg, 0, 1);
-        return;
-    }
-    if (!pool) {
+    bands = CLAMP(bands, 1, ISP_BANDS);
+    if (bands > 1 && !pool) {
         pool = s->pool = g_new0(IspPool, 1);
         qemu_sem_init(&pool->done, 0);
         for (unsigned i = 0; i < ISP_BANDS - 1; i++) {
@@ -3535,10 +3533,11 @@ static void isp_par(IngenicIspState *s, unsigned bands, IspParFn fn,
                                &pool->worker[i], QEMU_THREAD_JOINABLE);
         }
     }
-    bands = MIN(bands, ISP_BANDS);
-    pool->fn = fn;
-    pool->arg = arg;
-    pool->bands = bands;
+    if (bands > 1) {
+        pool->fn = fn;
+        pool->arg = arg;
+        pool->bands = bands;
+    }
     out = isp_may_unlock(s);
     if (out) {
         isp_unlock(s);
@@ -5914,7 +5913,7 @@ static void isp_mdns_post(IngenicIspState *s, const IngenicIspMdns *m,
     }
     if (s->mdns_post_ok && key == s->mdns_post_key &&
         !memcmp(s->mdns_pic, in, n) && !memcmp(wmap, wm, n)) {
-        memcpy(s->mdns_pic, out, n);
+        isp_copy(s, s->mdns_pic, out, n);
         return;
     }
     if (!isp_mdns_filter(s, m, s->mdns_pic, out, wmap, w, h, age, bw, bh,
@@ -5934,8 +5933,8 @@ static void isp_mdns_post(IngenicIspState *s, const IngenicIspMdns *m,
     len = s->mdns_pic_len;
     s->mdns_pic_len = s->mdns_work_len[15];
     s->mdns_work_len[15] = len;
-    memcpy(s->mdns_pic, out, n);
-    memcpy(s->mdns_pic + n, pic + n, n / 2);
+    isp_copy(s, s->mdns_pic, out, n);
+    isp_copy(s, s->mdns_pic + n, pic + n, n / 2);
     s->mdns_post_key = key;
     s->mdns_post_ok = true;
 }
