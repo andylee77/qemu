@@ -249,6 +249,9 @@ static void i6c_bdma_init(SigmaStarI6CMachineState *s)
         qdev_connect_gpio_out_named(DEVICE(&s->fsp), "drq", i,
                                     qdev_get_gpio_in_named(DEVICE(sbd),
                                                            "fsp-drq", 0));
+        qdev_connect_gpio_out_named(DEVICE(&s->fsp), "drop", i,
+                                    qdev_get_gpio_in_named(DEVICE(sbd),
+                                                           "fsp-drop", 0));
     }
 }
 

@@ -37,6 +37,7 @@ struct SStarFspState {
     MemoryRegion window;        /* MMIO 2: the CPU read window */
     qemu_irq irq;
     qemu_irq drq[SSTAR_FSP_NUM_DRQ];    /* a fire wants outside bytes */
+    qemu_irq drop[SSTAR_FSP_NUM_DRQ];   /* held outside bytes are void */
 
     BlockBackend *blk;
     uint32_t jedec;             /* "flash-jedec": 0 takes the image's ID */
@@ -93,6 +94,13 @@ void sstar_fsp_read(SStarFspState *s, uint32_t addr, uint8_t *buf,
  */
 uint32_t sstar_fsp_outside_write(SStarFspState *s, const uint8_t *buf,
                                  uint32_t len);
+
+/*
+ * A new BDMA channel is to feed the outside write buffer: pulses the
+ * "drop" outputs, on which a channel still held from an earlier transfer
+ * gives it up.
+ */
+void sstar_fsp_outside_claim(SStarFspState *s);
 
 /*
  * The array as the boot ROM reads it, from @offset: on SPI NAND, the

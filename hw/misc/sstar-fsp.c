@@ -58,6 +58,7 @@
 #define FSP_OUTSIDE_SIZE    0x78
 #define FSP_OUTSIDE_CTRL    0x79
 
+#define CTRL_RESET          BIT(1)
 #define CTRL_INT            BIT(2)
 #define CTRL_THIRD_CMD      BIT(14)
 #define CTRL_SECOND_CMD     BIT(15)
@@ -679,6 +680,13 @@ uint32_t sstar_fsp_outside_write(SStarFspState *s, const uint8_t *buf,
     return i;
 }
 
+void sstar_fsp_outside_claim(SStarFspState *s)
+{
+    for (int i = 0; i < SSTAR_FSP_NUM_DRQ; i++) {
+        qemu_irq_pulse(s->drop[i]);
+    }
+}
+
 void sstar_fsp_read(SStarFspState *s, uint32_t addr, uint8_t *buf,
                     uint32_t len)
 {
@@ -729,6 +737,15 @@ static void sstar_fsp_write_reg(void *opaque, hwaddr addr, uint64_t value,
         return;
     case FSP_CTRL:
         s->fsp[r] = v;
+        if (v & CTRL_RESET) {
+            /*
+             * Every known driver writes this bit before each program, and
+             * before it starts the BDMA channel that feeds it. So a channel
+             * held by now is left from a program given up. Not confirmed
+             * on silicon: that the write voids its bytes.
+             */
+            sstar_fsp_outside_claim(s);
+        }
         fsp_update_irq(s);
         return;
     default:
@@ -947,6 +964,7 @@ static void sstar_fsp_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->window);
     sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
     qdev_init_gpio_out_named(dev, s->drq, "drq", SSTAR_FSP_NUM_DRQ);
+    qdev_init_gpio_out_named(dev, s->drop, "drop", SSTAR_FSP_NUM_DRQ);
 }
 
 static void sstar_fsp_unrealize(DeviceState *dev)

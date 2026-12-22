@@ -14,7 +14,9 @@
  * completes at once, but for one to the FSP: that moves only the bytes a
  * waiting fire asks for, and stays busy, with no done bit, until a fire
  * has taken them all. So a driver may start the channel before or after
- * it triggers the FSP.
+ * it triggers the FSP. A held transfer ends with no done bit on the
+ * channel's stop bit, on a 1 to its busy bit, when a channel of either
+ * group starts a new one to the FSP, and on the FSP's reset bit.
  *
  * Endpoints: the MIU/IMI ports (DRAM, or the IMI SRAM as the port's
  * memory select says), a 32-bit pattern fill, the SPI flash read path
@@ -222,6 +224,11 @@ static void bdma_start(SStarBdmaState *s, int ch)
     /* not confirmed on silicon: a start clears the last transfer's done bit */
     r[REG_STATUS] &= ~STATUS_DONE;
     s->pos[ch] = 0;
+    s->held[ch] = false;
+    if (s->fsp && extract32(r[REG_SEL], 8, 4) == SEL_FSP) {
+        /* One channel feeds the FSP at a time (not confirmed on silicon) */
+        sstar_fsp_outside_claim(s->fsp);
+    }
     bdma_run(s, ch);
 }
 
@@ -233,6 +240,21 @@ static void bdma_fsp_drq(void *opaque, int n, int level)
     for (int ch = 0; level && ch < SSTAR_BDMA_CHANNELS; ch++) {
         if (s->held[ch]) {
             bdma_run(s, ch);
+        }
+    }
+}
+
+/* The FSP is to be fed anew: no held channel may feed it */
+static void bdma_fsp_drop(void *opaque, int n, int level)
+{
+    SStarBdmaState *s = opaque;
+
+    for (int ch = 0; level && ch < SSTAR_BDMA_CHANNELS; ch++) {
+        if (s->held[ch]) {
+            qemu_log_mask(LOG_GUEST_ERROR, "%s: channel %d: transfer to the "
+                          "FSP given up by a new one, %u bytes in\n",
+                          TYPE_SSTAR_BDMA, ch, s->pos[ch]);
+            bdma_drop(s, ch);
         }
     }
 }
@@ -311,6 +333,7 @@ static void sstar_bdma_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     qdev_init_gpio_in_named(DEVICE(obj), bdma_fsp_drq, "fsp-drq", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), bdma_fsp_drop, "fsp-drop", 1);
 }
 
 static const VMStateDescription vmstate_sstar_bdma = {
