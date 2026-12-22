@@ -133,6 +133,7 @@ typedef struct SStarJpeJob {
     SStarJpeState *s;
     uint32_t gen;
     uint32_t width, height;
+    uint64_t start, end;        /* the output buffer, past its last unit */
     uint8_t *y, *uv;            /* packed: width and width (even) a row */
     uint32_t cstride;
     bool h2v1;                  /* 4:2:2: @uv has a row for each luma row */
@@ -209,32 +210,44 @@ static void jpe_record(SStarJpeState *s)
                         MEMTXATTRS_UNSPECIFIED, r, sizeof(r));
 }
 
+static void jpe_done(void *opaque, int ret);
+
+static void jpe_submit(SStarJpeState *s, SStarJpeJob *j)
+{
+    s->job = j;
+    thread_pool_submit_aio(jpe_work, j, jpe_done, j);
+}
+
 static void jpe_done(void *opaque, int ret)
 {
     SStarJpeJob *j = opaque;
     SStarJpeState *s = j->s;
-    uint64_t start = jpe_addr(s, R_OUT_START);
-    uint64_t end = jpe_addr(s, R_OUT_END) + 16;
     uint32_t len = j->out->len;
-    uint32_t last, cycles;
+    uint32_t first, last, cycles;
 
+    s->job = NULL;
     if (j->gen != s->gen) {
-        jpe_job_free(j);            /* dropped by a reset */
+        /* dropped by a reset: the picture started since then goes on */
+        jpe_job_free(j);
+        if (s->next) {
+            jpe_submit(s, g_steal_pointer(&s->next));
+        }
         return;
     }
     s->busy = false;
     s->regs[R_CTRL] &= ~CTRL_START;
-    if (end < start || len > end - start) {
+    if (j->end < j->start || len > j->end - j->start) {
         s->status |= IRQ_OFLOW;
         trace_sstar_jpe_done(s->pictures, 0, true);
     } else {
-        address_space_write(&s->miu_as, start, MEMTXATTRS_UNSPECIFIED,
+        address_space_write(&s->miu_as, j->start, MEMTXATTRS_UNSPECIFIED,
                             j->out->data, len);
         s->pictures++;
         /* not confirmed on silicon: the end is the last unit written */
-        s->regs[R_RES_START] = s->regs[R_OUT_START];
-        s->regs[R_RES_START + 1] = s->regs[R_OUT_START + 1];
-        last = (start + len - 1) >> 4;
+        first = j->start >> 4;
+        s->regs[R_RES_START] = first;
+        s->regs[R_RES_START + 1] = first >> 16;
+        last = (j->start + len - 1) >> 4;
         s->regs[R_RES_END] = last;
         s->regs[R_RES_END + 1] = last >> 16;
         s->regs[R_RES_COUNT] = len;
@@ -324,6 +337,8 @@ static void jpe_fire(SStarJpeState *s)
     j = g_new0(SStarJpeJob, 1);
     j->s = s;
     j->gen = s->gen;
+    j->start = jpe_addr(s, R_OUT_START);
+    j->end = jpe_addr(s, R_OUT_END) + 16;
     j->width = w;
     j->height = h;
     j->cstride = ROUND_UP(w, 2);
@@ -351,14 +366,26 @@ static void jpe_fire(SStarJpeState *s)
     jpe_tables(s, j);
     j->out = g_byte_array_new();
     s->busy = true;
-    thread_pool_submit_aio(jpe_work, j, jpe_done, j);
+    if (s->job) {
+        s->next = j;
+    } else {
+        jpe_submit(s, j);
+    }
 }
 
-/* Reset: the picture in progress and the interrupt state go */
+/*
+ * Reset: the picture in progress and the interrupt state go. A worker does
+ * not stop, so a dropped picture stays in @job until its end, and one
+ * started meanwhile waits for that in @next
+ */
 static void jpe_drop(SStarJpeState *s)
 {
     s->gen++;
     s->busy = false;
+    if (s->next) {
+        jpe_job_free(s->next);
+        s->next = NULL;
+    }
     s->status = s->status2 = 0;
 }
 

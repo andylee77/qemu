@@ -17,8 +17,10 @@
  * over the status, the start, the end, the count twice, and three words of
  * 0. 4:2:2 and 4:2:0
  * scans of a picture whose chroma varies by row differ. An output buffer
- * too small gets nothing and status bit 4. A CMDQ job waiting on
- * JPE0_TRIG (group B slot 0) goes on when the picture is done.
+ * too small gets nothing and status bit 4. The buffer is the one given at
+ * the start. A reset drops the picture in progress, and the one started
+ * after it is coded, with one of them at work at a time. A CMDQ job
+ * waiting on JPE0_TRIG (group B slot 0) goes on when the picture is done.
  */
 
 #include "qemu/osdep.h"
@@ -272,6 +274,105 @@ static void test_overflow(void)
     qtest_quit(qts);
 }
 
+/* A picture of noise, which keeps the JPE busy for a while */
+#define BIG                 2048
+#define BIG_SRC             0x02000000
+#define BIG_OUT             0x03000000
+#define BIG_OUT_SIZE        0x01000000
+
+static QTestState *jpe_start_big(void)
+{
+    QTestState *qts = jpe_start();
+    size_t n = BIG * BIG * 3 / 2;
+    g_autofree uint8_t *noise = g_malloc(n);
+    GRand *rand = g_rand_new_with_seed(1);
+
+    for (size_t i = 0; i < n; i++) {
+        noise[i] = g_rand_int(rand) >> 24;
+    }
+    g_rand_free(rand);
+    qtest_bufwrite(qts, DRAM + BIG_SRC, noise, n);
+    qtest_writew(qts, JPE(WIDTH), BIG);
+    qtest_writew(qts, JPE(HEIGHT), BIG);
+    set_addr(qts, IN_Y, BIG_SRC);
+    set_addr(qts, IN_C, BIG_SRC + BIG * BIG);
+    qtest_writew(qts, JPE(Y_PITCH), BIG / 16);
+    qtest_writew(qts, JPE(C_PITCH), BIG / 16);
+    set_addr(qts, OUT_START, BIG_OUT);
+    set_addr(qts, OUT_END, BIG_OUT + BIG_OUT_SIZE - 16);
+    return qts;
+}
+
+/* The output buffer is the one the registers gave at the start */
+static void test_output_at_start(void)
+{
+    QTestState *qts = jpe_start_big();
+
+    qtest_writel(qts, DRAM + BIG_OUT, 0);
+    fire(qts, 0x0010);
+    set_addr(qts, OUT_START, OUT);
+    set_addr(qts, OUT_END, OUT + OUT_SIZE - 16);
+    g_assert_cmphex(wait_end(qts), ==, DONE);
+    g_assert_cmphex(get32(qts, RES_START), ==, BIG_OUT >> 4);
+    g_assert_cmphex(qtest_readl(qts, DRAM + BIG_OUT), !=, 0);
+    g_assert_cmphex(qtest_readb(qts, DRAM + OUT), ==, 0xaa);
+    qtest_quit(qts);
+}
+
+#ifdef CONFIG_LINUX
+/* QEMU's resident memory in MiB */
+static long rss_mib(QTestState *qts)
+{
+    g_autofree char *path = g_strdup_printf("/proc/%d/status",
+                                            (int)qtest_pid(qts));
+    g_autofree char *text = NULL;
+    const char *line;
+    long kib;
+
+    g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+    line = strstr(text, "VmRSS:");
+    g_assert_nonnull(line);
+    g_assert_cmpint(sscanf(line, "VmRSS: %ld", &kib), ==, 1);
+    return kib >> 10;
+}
+#endif
+
+/*
+ * A reset drops the picture in progress. The starts after it are answered
+ * by the last one's picture alone, and what the dropped ones hold does not
+ * pile up: 8 MiB of source each
+ */
+static void test_dropped(void)
+{
+    QTestState *qts = jpe_start_big();
+    int n = 80;
+#ifdef CONFIG_LINUX
+    long rss = rss_mib(qts);
+#endif
+
+    for (int i = 0; i < n; i++) {
+        fire(qts, 0x0010);
+    }
+#ifdef CONFIG_LINUX
+    /* room for a sanitizer's quarantine, 256 MiB */
+    g_assert_cmpint(rss_mib(qts) - rss, <, n * 8 * 5 / 8);
+#endif
+    /* The last: a small picture, whose stream only it has */
+    qtest_writew(qts, JPE(WIDTH), W);
+    qtest_writew(qts, JPE(HEIGHT), H);
+    set_addr(qts, OUT_START, OUT + ROOM);
+    set_addr(qts, OUT_END, OUT + OUT_SIZE - 16);
+    qtest_writel(qts, DRAM + BIG_OUT, 0);
+    fire(qts, 0x0010);
+    g_assert_cmphex(wait_end(qts), ==, DONE);
+    check_scan(qts);
+    g_assert_cmphex(qtest_readl(qts, DRAM + BIG_OUT), ==, 0);
+    qtest_writew(qts, JPE(IRQ_CLR), DONE);
+    g_usleep(100000);
+    g_assert_cmphex(qtest_readw(qts, JPE(IRQ_STATUS)), ==, 0);
+    qtest_quit(qts);
+}
+
 static void test_cmdq(void)
 {
     QTestState *qts = jpe_start();
@@ -314,6 +415,9 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/jpe/picture", test_picture);
     qtest_add_func("/sigmastar-i6c/jpe/sampling", test_sampling);
     qtest_add_func("/sigmastar-i6c/jpe/overflow", test_overflow);
+    qtest_add_func("/sigmastar-i6c/jpe/output_at_start",
+                   test_output_at_start);
+    qtest_add_func("/sigmastar-i6c/jpe/dropped", test_dropped);
     qtest_add_func("/sigmastar-i6c/jpe/cmdq", test_cmdq);
 
     return g_test_run();

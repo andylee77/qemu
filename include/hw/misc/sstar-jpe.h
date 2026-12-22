@@ -34,6 +34,8 @@ struct SStarJpeState {
     uint16_t status;            /* reg 0x22, toward the CPU */
     uint16_t status2;           /* reg 0x2A, toward the CMDQ */
     bool busy;                  /* a picture is being coded */
+    /* The worker's picture, one dropped by a reset too, and the next */
+    struct SStarJpeJob *job, *next;
     uint32_t gen;               /* a job of another generation is dropped */
     uint32_t pictures;          /* pictures done since reset */
 };
