@@ -763,7 +763,7 @@ config ARMSSE
 config SIGMASTAR_I6C
     bool
     default y
-    depends on TCG && ARM
+    depends on TCG && AARCH64
     select ARM_GIC
     select SERIAL_MM
     select SSTAR_AESDMA
