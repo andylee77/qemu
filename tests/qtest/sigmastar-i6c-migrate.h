@@ -13,6 +13,7 @@
 #include "qobject/qdict.h"
 #include <glib/gstdio.h>
 
+/* Wait until @cmd's status is @want; a migration's other end fails the test */
 static inline void i6c_wait_status(QTestState *qts, const char *cmd,
                                    const char *want)
 {
@@ -22,7 +23,8 @@ static inline void i6c_wait_status(QTestState *qts, const char *cmd,
                                            "status");
         bool done = st && !strcmp(st, want);
 
-        g_assert_false(st && !done && !strcmp(st, "failed"));
+        g_assert_false(st && !done && (!strcmp(st, "failed") ||
+                                       !strcmp(st, "completed")));
         qobject_unref(rsp);
         if (done) {
             return;
@@ -76,6 +78,52 @@ static inline QTestState *i6c_migrate(QTestState *src, const char *args)
     g_autofree char *path = i6c_save(src);
 
     return i6c_load(path, args, 0);
+}
+
+/* The one place in the @len bytes at @b that holds the @m bytes at @at */
+static inline char *i6c_find(char *b, size_t len, const void *at, size_t m)
+{
+    char *p = NULL;
+
+    for (size_t i = 0; i + m <= len; i++) {
+        if (!memcmp(b + i, at, m)) {
+            g_assert_null(p);
+            p = b + i;
+        }
+    }
+    g_assert_nonnull(p);
+    return p;
+}
+
+/*
+ * Put @n bytes at @to in the saved file, @off bytes after the start of the
+ * one place that holds the @m bytes at @at
+ */
+static inline void i6c_patch(const char *path, const void *at, size_t m,
+                             size_t off, const void *to, size_t n)
+{
+    g_autofree char *b = NULL;
+    char *p;
+    gsize len;
+
+    g_assert_true(g_file_get_contents(path, &b, &len, NULL));
+    p = i6c_find(b, len, at, m);
+    g_assert_cmpuint(p - b + off + n, <=, len);
+    memcpy(p + off, to, n);
+    g_assert_true(g_file_set_contents(path, b, len, NULL));
+}
+
+/* Check that the file is refused, and QEMU is still there */
+static inline void i6c_load_fails(const char *path, const char *args)
+{
+    QTestState *qts = qtest_initf("%s -incoming defer", args);
+    g_autofree char *uri = g_strdup_printf("file:%s", path);
+
+    qtest_qmp_assert_success(qts, "{ 'execute': 'migrate-incoming',"
+                             " 'arguments': { 'uri': %s,"
+                             " 'exit-on-error': false } }", uri);
+    i6c_wait_status(qts, "query-migrate", "failed");
+    qtest_quit(qts);
 }
 
 #endif /* SIGMASTAR_I6C_MIGRATE_H */

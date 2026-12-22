@@ -481,6 +481,48 @@ static void test_migrate(void)
     qtest_quit(qts);
 }
 
+/* A state no machine saves is refused, and not used */
+static void test_bad_state(void)
+{
+    /* pc 0x1000 | ring | ring_size | queue[16][64] | q_head | queued | inst */
+    static const uint8_t at[] = {
+        0x00, 0x00, 0x10, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    };
+    /*
+     * an instance: used (a byte), std, result (64 bits), result_size, width,
+     * height, gop, target, qp
+     */
+    enum { Q = sizeof(at) + 16 * 256, INST = Q + 8, SIZE = INST + 17 };
+    static const struct {
+        size_t off;
+        uint8_t be32[4];
+    } bad[] = {
+        { Q, { 0x00, 0x10, 0x00, 0x00 } },          /* q_head */
+        { Q, { 0, 0, 0, 16 } },
+        { Q + 4, { 0, 0, 0, 17 } },                 /* queued */
+        { SIZE, { 0, 0, 0, 8 } },          /* width */
+        { SIZE, { 0, 0, 0x20, 0x02 } },
+        { SIZE + 4, { 0, 0, 0, 65 } },         /* height */
+        { SIZE + 16, { 0, 0, 0, 52 } },
+        { SIZE + 16, { 0xff, 0xff, 0xff, 0xff } },
+    };
+    QTestState *qts = enc_start();
+    char *file = i6c_save(qts);
+
+    for (int i = 0; i < ARRAY_SIZE(bad); i++) {
+        g_autofree char *b = NULL;
+        gsize len;
+
+        g_assert_true(g_file_get_contents(file, &b, &len, NULL));
+        i6c_patch(file, at, sizeof(at), bad[i].off, bad[i].be32, 4);
+        i6c_load_fails(file, "-machine ssc377d");
+        g_assert_true(g_file_set_contents(file, b, len, NULL));
+    }
+    qts = i6c_load(file, "-machine ssc377d", 0);
+    g_free(file);
+    qtest_quit(qts);
+}
+
 /*
  * A reset while a picture is in the core: it is dropped, with no interrupt
  * and nothing written, and the next bring-up's first picture is coded
@@ -712,6 +754,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/vpu/pictures", test_pictures);
     qtest_add_func("/sigmastar-i6c/vpu/full_ring", test_full_ring);
     qtest_add_func("/sigmastar-i6c/vpu/migrate", test_migrate);
+    qtest_add_func("/sigmastar-i6c/vpu/bad_state", test_bad_state);
     qtest_add_func("/sigmastar-i6c/vpu/reset", test_reset);
     qtest_add_func("/sigmastar-i6c/vpu/cascade", test_cascade);
     qtest_add_func("/sigmastar-i6c/vpu/two_sources", test_two_sources);

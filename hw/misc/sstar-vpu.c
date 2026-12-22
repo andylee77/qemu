@@ -179,6 +179,7 @@
 #define STD_HEVC            1
 #define STD_AVC             3
 
+#define MAX_SIDE            8192            /* the largest picture coded */
 #define RING_SLOTS          SSTAR_VPU_RING_SLOTS
 #define SLOT_SIZE           0x100
 
@@ -997,7 +998,7 @@ static bool vpu_source(SStarVpuState *s, SStarVpuJob *j)
         j->sw = in->width;
         j->sh = in->height;
     }
-    if (ys < j->sw || cs < j->sw || j->sw > 8192 || j->sh > 8192) {
+    if (ys < j->sw || cs < j->sw || j->sw > MAX_SIDE || j->sh > MAX_SIDE) {
         return false;
     }
     j->y = g_malloc((size_t)j->sw * j->sh);
@@ -1222,8 +1223,8 @@ static void vpu_command(SStarVpuState *s, uint32_t cmd)
     case CMD_ENC_SET_PARAM:
         /* the call that carries the size: both halves at least 16 */
         if (in && (size & 0xffff) >= 16 && (size >> 16) >= 16) {
-            in->width = MIN(size & 0xffff, 8192) & ~1u;
-            in->height = MIN(size >> 16, 8192) & ~1u;
+            in->width = MIN(size & 0xffff, MAX_SIDE) & ~1u;
+            in->height = MIN(size >> 16, MAX_SIDE) & ~1u;
             in->gop = s->regs[R(SEQ_GOP)];
             if (s->regs[R(SEQ_BITRATE)]) {
                 in->target = s->regs[R(SEQ_BITRATE)] / 8 / DEFAULT_FPS;
@@ -1411,6 +1412,11 @@ static void vpu_realize(DeviceState *dev, Error **errp)
     qdev_add_vm_change_state_handler(dev, vpu_vm_change, NULL, s);
 }
 
+static bool vpu_size_ok(uint32_t n)
+{
+    return !n || (n >= 16 && n <= MAX_SIDE && !(n & 1));
+}
+
 /*
  * No coder is migrated: each instance starts again at an IDR. Nor is the
  * picture kept for a cascade: the next one of its instance replaces it
@@ -1419,6 +1425,18 @@ static int vpu_post_load(void *opaque, int version_id)
 {
     SStarVpuState *s = opaque;
 
+    if (s->q_head >= RING_SLOTS || s->queued > RING_SLOTS) {
+        return -EINVAL;
+    }
+    for (int i = 0; i < SSTAR_VPU_INSTANCES; i++) {
+        const SStarVpuInst *in = &s->inst[i];
+
+        /* as CREATE_INSTANCE and ENC_SET_PARAM leave them */
+        if (!vpu_size_ok(in->width) || !vpu_size_ok(in->height) ||
+            (in->used && (in->qp < QP_MIN || in->qp > QP_MAX))) {
+            return -EINVAL;
+        }
+    }
     for (int i = 0; i < SSTAR_VPU_INSTANCES; i++) {
         s->inst[i].coder = NULL;
         s->inst[i].hevc = NULL;
