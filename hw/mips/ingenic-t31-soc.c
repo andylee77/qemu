@@ -1942,6 +1942,15 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
         qdev_prop_set_uint32(DEVICE(&s->tcu), "tsr-reset", 1u << 16);
     }
     /*
+     * With WDTS set a T21N's, T23N's and T31X's watchdog drops writes to
+     * TDR, TCSR and TCER, which read what they held: tried at a U-Boot
+     * prompt, the clock never cleared. The others are unmeasured
+     */
+    if (ingenic_t31_family_bit(s->harb0_cpuid) &
+        (FAM_T21 | FAM_T23 | FAM_T31)) {
+        qdev_prop_set_bit(DEVICE(&s->tcu), "wdt-wdts-drops", true);
+    }
+    /*
      * A T20X's, T21N's, T23N's, T30X's and T31X's watchdog counts on with
      * TCER clear; a T32LQ's and T33L's stands (the T10's is unmeasured)
      */

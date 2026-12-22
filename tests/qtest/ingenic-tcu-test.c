@@ -980,6 +980,45 @@ static void test_tsr_reset(void)
     }
 }
 
+/*
+ * With WDTS set a T21N, T23N or T31X drops writes to TDR, TCSR and TCER (a
+ * clock-off watchdog, tried at a U-Boot prompt); a T41NQ takes them
+ */
+static void test_wdt_wdts_writes(void)
+{
+    static const struct {
+        const char *machine;
+        bool drops;
+    } parts[] = {
+        { "ingenic-t21", true },
+        { "ingenic-t23", true },
+        { "ingenic-t31", true },
+        { "ingenic-t41", false },
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(parts); i++) {
+        QTestState *qts = qtest_initf("-machine %s", parts[i].machine);
+
+        qtest_writel(qts, TCU + 0x0c, 0x1a);
+        qtest_writel(qts, TCU + 0x00, 0x3000);
+        qtest_writel(qts, TCU + 0x04, 1);
+        g_assert_cmphex(qtest_readl(qts, TCU + 0x00), ==,
+                        parts[i].drops ? 0 : 0x3000);
+        g_assert_cmphex(qtest_readl(qts, TCU + 0x04), ==, !parts[i].drops);
+        g_assert_cmphex(qtest_readl(qts, TCU + 0x0c), ==,
+                        parts[i].drops ? 0 : 0x1a);
+        qtest_writel(qts, TCU + TCU_TSCR, 1u << 16);
+        qtest_writel(qts, TCU + 0x04, 0);
+        qtest_writel(qts, TCU + 0x0c, 0x1a);
+        qtest_writel(qts, TCU + 0x00, 0x3000);
+        qtest_writel(qts, TCU + TCU_TSSR, 1u << 16);
+        qtest_writel(qts, TCU + 0x00, 0x1234);
+        g_assert_cmphex(qtest_readl(qts, TCU + 0x00), ==,
+                        parts[i].drops ? 0x3000 : 0x1234);
+        qtest_quit(qts);
+    }
+}
+
 /* WDTS stops the count where it is; TCSR without a clock does too */
 static void test_wdt_stop(void)
 {
@@ -1127,6 +1166,7 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-tcu/wdt-wrap", test_wdt_wrap);
     qtest_add_func("ingenic-tcu/wdt-stop", test_wdt_stop);
     qtest_add_func("ingenic-tcu/tsr-reset", test_tsr_reset);
+    qtest_add_func("ingenic-tcu/wdt-wdts-writes", test_wdt_wdts_writes);
     qtest_add_func("ingenic-tcu/wdt-above", test_wdt_above);
     qtest_add_func("ingenic-tcu/wdt-t33", test_wdt_t33);
     qtest_add_func("ingenic-tcu/wdt-rtc", test_wdt_rtc);

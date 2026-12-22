@@ -810,6 +810,9 @@ static void tcu_write(void *opaque, hwaddr offset, uint64_t val,
 
     switch (offset) {
     case WDT_TDR:
+        if (s->wdt_wdts_drops && (s->tsr & TCU_WDTS)) {
+            return;
+        }
         wdt_latch(s);
         s->wdt_tdr = v;
         if (s->wdt_tdr_resumes && (s->tsr & TCU_WDTS) && !s->wdt_run_held) {
@@ -820,6 +823,9 @@ static void tcu_write(void *opaque, hwaddr offset, uint64_t val,
         wdt_reschedule(s);
         return;
     case WDT_TCER:
+        if (s->wdt_wdts_drops && (s->tsr & TCU_WDTS)) {
+            return;
+        }
         /* where TCER only gates the reset, the count carries on as it is */
         if (!s->wdt_tcer_runs) {
             wdt_latch(s);
@@ -840,6 +846,9 @@ static void tcu_write(void *opaque, hwaddr offset, uint64_t val,
         wdt_reschedule(s);
         return;
     case WDT_TCSR:
+        if (s->wdt_wdts_drops && (s->tsr & TCU_WDTS)) {
+            return;
+        }
         wdt_latch(s);
         /*
          * Bit 10 is the XBurst2 counter-clear strobe: the vendor
@@ -1227,6 +1236,7 @@ static const Property tcu_properties[] = {
     DEFINE_PROP_BOOL("wdt-no-ext", IngenicTcuState, wdt_no_ext, false),
     DEFINE_PROP_BOOL("wdt-tcer-runs", IngenicTcuState, wdt_tcer_runs, false),
     DEFINE_PROP_BOOL("wdt-wdts-runs", IngenicTcuState, wdt_wdts_runs, false),
+    DEFINE_PROP_BOOL("wdt-wdts-drops", IngenicTcuState, wdt_wdts_drops, false),
     DEFINE_PROP_BOOL("chn-hold", IngenicTcuState, chn_hold, false),
     DEFINE_PROP_CHR("trace", IngenicTcuState, trace),
 };

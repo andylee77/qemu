@@ -87,6 +87,7 @@ struct IngenicTcuState {
     bool wdt_tcer_runs;     /* the count runs with TCER clear */
     bool wdt_tdr_resumes;   /* a TDR write lets a WDTS-held count run on */
     bool wdt_wdts_runs;     /* WDTS holds nothing: the count runs on */
+    bool wdt_wdts_drops;    /* TDR, TCER and TCSR take no write under WDTS */
     uint32_t tcsr_mask;     /* the channels' TCSR bits that hold a write */
     uint32_t stop_drops;    /* registers a stopped channel drops, bits 0-3 */
     bool tcsr_bit11_stops;  /* a TCSR with bit 11 set does not count */
