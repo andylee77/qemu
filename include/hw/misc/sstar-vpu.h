@@ -76,7 +76,8 @@ struct SStarVpuState {
     SStarVpuInst inst[SSTAR_VPU_INSTANCES];
 
     /* The picture in the core, on a worker thread */
-    bool busy;
+    void *job;                  /* the worker's, one dropped by a reset too */
+    bool busy;                  /* it is not dropped */
     uint32_t gen;               /* a job of another generation is dropped */
     const void *busy_coder;     /* its instance's coder, either kind */
     bool busy_orphan;           /* its instance went: drop the result */

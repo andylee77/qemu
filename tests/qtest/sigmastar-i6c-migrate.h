@@ -11,6 +11,7 @@
 
 #include "libqtest.h"
 #include "qobject/qdict.h"
+#include <glib/gstdio.h>
 
 static inline void i6c_wait_status(QTestState *qts, const char *cmd,
                                    const char *want)
@@ -50,21 +51,31 @@ static inline char *i6c_save(QTestState *src)
 }
 
 /*
- * Save @src, end it, and start a machine with @args that loads what it
- * saved. qtest's virtual clock starts at 0 in the new one: a timer the old
- * one had set at t comes when the new one is stepped to t.
+ * The machine @args loaded from @path, running, and the file deleted. The
+ * virtual clock is not in the stream and starts at 0: it is set to @now, or
+ * at 0 a timer the saved machine had set at t comes when this one is
+ * stepped to t.
  */
+static inline QTestState *i6c_load(const char *path, const char *args,
+                                   int64_t now)
+{
+    QTestState *qts = qtest_initf("%s -incoming file:%s", args, path);
+
+    i6c_wait_status(qts, "query-status", "paused");
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    g_unlink(path);
+    if (now) {
+        qtest_clock_set(qts, now);
+    }
+    return qts;
+}
+
+/* Save @src, end it, and load what it saved in a machine with @args */
 static inline QTestState *i6c_migrate(QTestState *src, const char *args)
 {
     g_autofree char *path = i6c_save(src);
-    g_autofree char *uri = g_strdup_printf("file:%s", path);
-    QTestState *dst;
 
-    dst = qtest_initf("%s -incoming %s", args, uri);
-    i6c_wait_status(dst, "query-status", "paused");
-    qtest_qmp_assert_success(dst, "{ 'execute': 'cont' }");
-    unlink(path);
-    return dst;
+    return i6c_load(path, args, 0);
 }
 
 #endif /* SIGMASTAR_I6C_MIGRATE_H */

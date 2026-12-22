@@ -96,6 +96,7 @@
 
 #include "qemu/osdep.h"
 #include <math.h>
+#include "qemu/aio-wait.h"
 #include "qemu/log.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
@@ -108,6 +109,7 @@
 #include "hw/misc/ingenic-avpu.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
+#include "system/runstate.h"
 #include "trace.h"
 
 #define R(off)              ((off) / 4)
@@ -864,10 +866,12 @@ static void vpu_done(void *opaque, int ret)
     SStarVpuInst *in = &s->inst[j->inst];
     uint32_t len = j->lost ? 0 : j->out->len;
 
+    s->job = NULL;
     if (j->gen != s->gen) {
         /* dropped by a reset: its coder is no instance's now */
         vpu_job_coder_free(j);
         vpu_job_free(j);
+        vpu_kick(s);
         return;
     }
     s->busy = false;
@@ -1027,10 +1031,17 @@ static void vpu_take(SStarVpuState *s)
     s->regs[R(RING_RD)] = rd;
 }
 
-/* Start the next ENC_PIC of the ring, if the core is free */
+/*
+ * Start the next ENC_PIC of the ring, if the core is free. A picture that a
+ * reset dropped is still on its worker: the next waits for that too. While
+ * the VM is stopped nothing starts; vpu_vm_change() goes on from here
+ */
 static void vpu_kick(SStarVpuState *s)
 {
-    while (!s->busy && !s->regs[R(VPU_INT_STS)] && s->queued) {
+    if (!runstate_is_running()) {
+        return;
+    }
+    while (!s->job && !s->regs[R(VPU_INT_STS)] && s->queued) {
         SStarVpuJob *j = g_new0(SStarVpuJob, 1);
         IngenicAvpuPic size;
         SStarVpuInst *in;
@@ -1083,6 +1094,7 @@ static void vpu_kick(SStarVpuState *s)
         j->cap = j->none ? 0 : j->slot[S(PIC_BS_SIZE)];
         j->out = g_byte_array_new();
         s->busy = true;
+        s->job = j;
         s->busy_coder = vpu_inst_coder(in);
         thread_pool_submit_aio(vpu_work, j, vpu_done, j);
     }
@@ -1091,6 +1103,22 @@ static void vpu_kick(SStarVpuState *s)
 static void vpu_kick_bh(void *opaque)
 {
     vpu_kick(opaque);
+}
+
+/*
+ * A stop waits for the picture in the core, so that its stream reaches RAM
+ * and its result the registers before either is saved. A start runs what
+ * the ring's queue holds, after a load too
+ */
+static void vpu_vm_change(void *opaque, bool running, RunState state)
+{
+    SStarVpuState *s = opaque;
+
+    if (running) {
+        vpu_kick(s);
+    } else {
+        AIO_WAIT_WHILE(NULL, s->job);
+    }
 }
 
 /* The doorbell */
@@ -1380,6 +1408,7 @@ static void vpu_realize(DeviceState *dev, Error **errp)
     }
     address_space_init(&s->miu_as, s->miu, "sstar-vpu-miu");
     s->kick_bh = qemu_bh_new(vpu_kick_bh, s);
+    qdev_add_vm_change_state_handler(dev, vpu_vm_change, NULL, s);
 }
 
 /*
@@ -1398,7 +1427,6 @@ static int vpu_post_load(void *opaque, int version_id)
     }
     s->busy = s->busy_orphan = false;
     s->busy_coder = NULL;
-    qemu_bh_schedule(s->kick_bh);
     return 0;
 }
 
@@ -1422,10 +1450,7 @@ static const VMStateDescription vmstate_sstar_vpu_inst = {
     }
 };
 
-/*
- * A picture in the core is not migrated: its command is lost, and the
- * host's MI layer times the task out
- */
+/* No picture is in the core here: see vpu_vm_change() */
 static const VMStateDescription vmstate_sstar_vpu = {
     .name = TYPE_SSTAR_VPU,
     .version_id = 2,

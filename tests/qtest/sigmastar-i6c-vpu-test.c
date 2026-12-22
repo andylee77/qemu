@@ -37,6 +37,7 @@
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "sigmastar-i6c-migrate.h"
 
 #define VPU(off)            (0x1F34D000 + (off))
 #define VCPU_CUR_PC         0x004
@@ -233,11 +234,8 @@ static int nal_types(QTestState *qts, uint32_t bs, uint32_t len,
 }
 
 /* Instance 0 of standard @std at W by @h; its source W by H all the same */
-static QTestState *enc_start_std(int std, int h)
+static void enc_bring_up(QTestState *qts, int std, int h)
 {
-    QTestState *qts = qtest_init("-machine ssc377d");
-
-    qtest_irq_intercept_in(qts, "/machine/gic");
     qtest_writew(qts, INTC_IRQ_MASK(VPU_LINE),
                  0xffff & ~(1 << (VPU_LINE % 16)));
     qtest_writew(qts, BRIDGE_BASE, BASE >> 20);
@@ -257,6 +255,15 @@ static QTestState *enc_start_std(int std, int h)
     qtest_writel(qts, VPU(0x11c), h << 16 | W);
     qtest_writel(qts, VPU(0x150), 2);
     command(qts, 0x200);
+
+}
+
+static QTestState *enc_start_std(int std, int h)
+{
+    QTestState *qts = qtest_init("-machine ssc377d");
+
+    qtest_irq_intercept_in(qts, "/machine/gic");
+    enc_bring_up(qts, std, h);
 
     /* The source: a ramp in luma, grey chroma */
     for (int y = 0; y < H; y++) {
@@ -281,8 +288,9 @@ static QTestState *enc_start(void)
     return enc_start_h(H);
 }
 
-static void check_picture(QTestState *qts, uint32_t result, uint32_t bs,
-                          uint32_t tag, int nal, bool headers)
+/* A done picture: its result block and its stream, but not the line */
+static void check_picture_regs(QTestState *qts, uint32_t result, uint32_t bs,
+                               uint32_t tag, int nal, bool headers)
 {
     uint64_t r = DRAM + BASE + result;
     uint32_t len;
@@ -291,7 +299,6 @@ static void check_picture(QTestState *qts, uint32_t result, uint32_t bs,
 
     g_assert_true(wait_done(qts));
     g_assert_cmphex(qtest_readl(qts, VPU(VINT_REASON)) & 0x100, ==, 0x100);
-    g_assert_true(qtest_get_irq(qts, SPI_IRQ(VPU_LINE)));
     g_assert_cmphex(qtest_readl(qts, r + 0x00), ==, tag);
     g_assert_cmphex(qtest_readl(qts, r + 0x04) & 0xff, ==, 0);
     g_assert_cmphex(qtest_readl(qts, r + 0x08), ==, 1);
@@ -311,6 +318,13 @@ static void check_picture(QTestState *qts, uint32_t result, uint32_t bs,
         g_assert_cmpint(n, ==, 1);
         g_assert_cmpint(types[0], ==, nal);
     }
+}
+
+static void check_picture(QTestState *qts, uint32_t result, uint32_t bs,
+                          uint32_t tag, int nal, bool headers)
+{
+    check_picture_regs(qts, result, bs, tag, nal, headers);
+    g_assert_true(qtest_get_irq(qts, SPI_IRQ(VPU_LINE)));
 }
 
 static void test_pictures(void)
@@ -394,6 +408,109 @@ static void test_full_ring(void)
     g_assert_cmphex(qtest_readl(qts, VPU(RING_RD)), ==, 30 % 16);
     g_usleep(100000);
     g_assert_cmphex(qtest_readl(qts, VPU(VPU_INT_STS)), ==, 0);
+    qtest_quit(qts);
+}
+
+/* A picture of noise, which keeps the core busy for a while */
+#define BIG_W               1920
+#define BIG_H               1088
+#define BIG_BS              0x00800000
+#define BIG_BS_SIZE         0x00800000
+
+/* Instance 0 at that size */
+static void big_size(QTestState *qts)
+{
+    qtest_writel(qts, VPU(INST_INFO), 3 << 16);
+    qtest_writel(qts, VPU(0x11c), BIG_H << 16 | BIG_W);
+    qtest_writel(qts, VPU(0x150), 25);
+    command(qts, 0x200);
+}
+
+static QTestState *enc_start_big(void)
+{
+    QTestState *qts = enc_start();
+    size_t n = BIG_W * BIG_H * 3 / 2;
+    g_autofree uint8_t *noise = g_malloc(n);
+    GRand *rand = g_rand_new_with_seed(1);
+
+    for (size_t i = 0; i < n; i++) {
+        noise[i] = g_rand_int(rand) >> 24;
+    }
+    g_rand_free(rand);
+    qtest_bufwrite(qts, DRAM + SRC, noise, n);
+    big_size(qts);
+    return qts;
+}
+
+static void ring_cmd_big(QTestState *qts, int slot, uint32_t tag)
+{
+    uint64_t a = DRAM + BASE + RING + slot * 0x100;
+
+    ring_cmd(qts, slot, 0, BIG_BS, BIG_BS_SIZE, SRC, tag);
+    qtest_writel(qts, a + 0x4c, SRC + BIG_W * BIG_H);
+    qtest_writel(qts, a + 0x54, BIG_W << 16 | BIG_W);
+}
+
+/*
+ * Saved while a picture is in the core and another waits in the queue: the
+ * first is done before the save, the second after the load, an IDR as the
+ * coder's reference is not saved
+ */
+static void test_migrate(void)
+{
+    QTestState *qts = enc_start_big();
+    char *file;
+
+    ring_cmd_big(qts, 0, 0x81);
+    ring_cmd_big(qts, 1, 0x82);
+    qtest_writel(qts, VPU(RING_WR), 2);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'stop' }");
+    file = i6c_save(qts);
+    qts = i6c_load(file, "-machine ssc377d", 0);
+    g_free(file);
+    qtest_irq_intercept_in(qts, "/machine/gic");
+
+    check_picture_regs(qts, RESULT0, BIG_BS, 0x81, 5, true);
+    ack_irq(qts);
+    check_picture(qts, RESULT0, BIG_BS, 0x82, 5, true);
+    end_irq(qts);
+    ring_cmd_big(qts, 2, 0x83);
+    qtest_writel(qts, VPU(RING_WR), 3);
+    check_picture(qts, RESULT0, BIG_BS, 0x83, 1, false);
+    end_irq(qts);
+    qtest_quit(qts);
+}
+
+/*
+ * A reset while a picture is in the core: it is dropped, with no interrupt
+ * and nothing written, and the next bring-up's first picture is coded
+ */
+static void test_reset(void)
+{
+    QTestState *qts = enc_start_big();
+
+    for (int i = 0; i < 3; i++) {
+        if (i) {
+            enc_bring_up(qts, 3, H);
+            big_size(qts);
+        }
+        qtest_writel(qts, DRAM + BASE + BIG_BS, 0xaaaaaaaa);
+        ring_cmd_big(qts, 0, 0x90);
+        qtest_writel(qts, VPU(RING_WR), 1);
+        qtest_system_reset(qts);
+        g_assert_cmphex(qtest_readl(qts, VPU(RING_RD)), ==, 0);
+        g_assert_cmphex(qtest_readl(qts, VPU(VPU_INT_STS)), ==, 0);
+
+        /* This picture waits for the dropped one's worker */
+        enc_bring_up(qts, 3, H);
+        ring_cmd(qts, 0, 0, BS0, 0x10000, SRC, 0x91);
+        qtest_writel(qts, VPU(RING_WR), 1);
+        check_picture(qts, RESULT0, BS0, 0x91, 5, true);
+        end_irq(qts);
+        g_assert_cmphex(qtest_readl(qts, DRAM + BASE + BIG_BS), ==,
+                        0xaaaaaaaa);
+        qtest_system_reset(qts);
+    }
     qtest_quit(qts);
 }
 
@@ -594,6 +711,8 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/vpu/bring_up", test_bring_up);
     qtest_add_func("/sigmastar-i6c/vpu/pictures", test_pictures);
     qtest_add_func("/sigmastar-i6c/vpu/full_ring", test_full_ring);
+    qtest_add_func("/sigmastar-i6c/vpu/migrate", test_migrate);
+    qtest_add_func("/sigmastar-i6c/vpu/reset", test_reset);
     qtest_add_func("/sigmastar-i6c/vpu/cascade", test_cascade);
     qtest_add_func("/sigmastar-i6c/vpu/two_sources", test_two_sources);
     qtest_add_func("/sigmastar-i6c/vpu/hevc", test_hevc);
