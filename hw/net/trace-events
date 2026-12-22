@@ -36,6 +36,11 @@ atbm_iot_dhcp_send(unsigned type, uint32_t xid) "message %u xid 0x%08x"
 atbm_iot_dhcp_recv(unsigned type, uint32_t yiaddr) "message %u address 0x%08x"
 atbm_tx(uint32_t packet, uint16_t fc, size_t len) "packet 0x%08x fc 0x%04x len %zu"
 
+# atbm-ble.c
+atbm_ble_cmd(uint16_t opcode, unsigned len) "HCI command 0x%04x, %u bytes of parameters"
+atbm_ble_adv(bool enable, unsigned type) "advertising %d, type %u"
+atbm_ble_acl(bool to_host, uint16_t handle, unsigned len) "ACL to the host %d, handle 0x%04x, %u bytes"
+
 # atbm-hera-lmac.c
 atbm_hera_lmac_req(uint32_t addr, uint16_t id, unsigned len) "0x%08x: 0x%04x len %u"
 atbm_hera_lmac_ind(uint32_t addr, uint16_t id, unsigned len) "0x%08x: 0x%04x len %u"

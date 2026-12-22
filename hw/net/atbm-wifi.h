@@ -93,6 +93,39 @@ typedef struct AtbmRtos {
     uint32_t wdt_ms;
 } AtbmRtos;
 
+/*
+ * The Bluetooth LE controller beside the Wi-Fi firmware, and a phone that
+ * connects to it, in atbm-ble.c
+ */
+typedef struct AtbmBle {
+    uint64_t evmask;
+    uint64_t le_evmask;
+    uint8_t rand_addr[6];
+    bool adv;
+    uint8_t adv_type;
+    uint8_t adv_len;
+    uint8_t adv_data[31];
+    uint8_t rsp_len;
+    uint8_t rsp_data[31];
+    /* the connection's handle, 0 when there is none */
+    uint16_t conn;
+    /* host to controller packets sent since the last completed-packets */
+    uint16_t sent;
+    /* the phone */
+    QEMUTimer *timer;
+    uint8_t step;
+    bool phone_done;
+    uint16_t mtu;
+    /* the Improv service's handles and what is left to discover */
+    uint16_t next;
+    uint16_t svc_start;
+    uint16_t svc_end;
+    uint16_t chr[5];
+    uint16_t cccd[5];
+    uint8_t subs;
+    uint8_t state;
+} AtbmBle;
+
 struct AtbmCore {
     /* filled in by the front end before atbm_core_realize() */
     DeviceState *dev;
@@ -105,6 +138,15 @@ struct AtbmCore {
     uint8_t trims[9];
     /* the Wi-Fi 6 drivers' dialect (atbm-606x branches) */
     bool wifi6;
+    /* the die carries a Bluetooth LE controller the driver may start */
+    bool ble;
+    /* the driver waits for a confirm of each HCI packet it sends */
+    bool ble_cnf;
+    AtbmBle ble_state;
+    /* the phone that connects to it: its address, and the Wi-Fi it sets up */
+    MACAddr phone_mac;
+    char *phone_ssid;
+    char *phone_psk;
     /*
      * The host's messages carry the Wi-Fi 6 header and transmit layout: the
      * Wi-Fi 6 dies, and the ATBM6461's driver on an IoT part
@@ -208,7 +250,10 @@ struct AtbmCore {
     DEFINE_PROP_MACADDR("bssid", _state, _core.ap.bssid),                   \
     DEFINE_PROP_NETDEV("client-netdev", _state, _core.client_conf.peers),   \
     DEFINE_PROP_MACADDR("client-mac", _state, _core.client_conf.macaddr),   \
-    DEFINE_PROP_BOOL("legacy-config", _state, _core.legacy_config, false)
+    DEFINE_PROP_BOOL("legacy-config", _state, _core.legacy_config, false),  \
+    DEFINE_PROP_MACADDR("ble-phone-mac", _state, _core.phone_mac),          \
+    DEFINE_PROP_STRING("ble-phone-ssid", _state, _core.phone_ssid),         \
+    DEFINE_PROP_STRING("ble-phone-psk", _state, _core.phone_psk)
 
 extern const VMStateDescription vmstate_atbm_core;
 
@@ -274,6 +319,15 @@ void atbm_mcu_init(AtbmCore *c);
 void atbm_mcu_realize(AtbmCore *c);
 void atbm_mcu_unrealize(AtbmCore *c);
 void atbm_mcu_finalize(AtbmCore *c);
+
+/* The BLE controller, in atbm-ble.c */
+extern const VMStateDescription vmstate_atbm_ble;
+void atbm_ble_init(AtbmCore *c);
+void atbm_ble_finalize(AtbmCore *c);
+/* The firmware starts over: no connection, no advertising */
+void atbm_ble_reset(AtbmCore *c);
+/* A packet from the host's BLE stack: HCI's type byte, then the packet */
+void atbm_ble_host(AtbmCore *c, uint16_t id, const uint8_t *pkt, size_t len);
 
 /* A message from the host, past the header its bus puts in front */
 void atbm_core_wsm(AtbmCore *c, uint16_t id, const uint8_t *body, size_t len);

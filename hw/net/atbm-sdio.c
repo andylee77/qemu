@@ -59,6 +59,10 @@ typedef struct AtbmSdioChip {
     uint8_t func_class;
     uint8_t chip_id;
     bool wifi6;
+    bool ble;
+    bool ble_cnf;
+    uint8_t efuse_index;
+    uint8_t efuse;
     uint32_t excap;
     uint8_t trims[9];
     bool wide_hdr;
@@ -86,6 +90,15 @@ static const AtbmSdioChip atbm_sdio_chips[] = {
     {
         .name = "atbm6031", .desc = "AltoBeam ATBM6031 SDIO Wi-Fi",
         .device = 0x6011, .func_class = 0x07, .chip_id = 0x49,
+    }, {
+        /*
+         * The 6031X die: the driver tells it by efuse bit 9 set and bit 153
+         * clear (fwio.c atbm_check_aresLite_type), and then starts the BLE
+         * host when it loaded the combined firmware
+         */
+        .name = "atbm6031x", .desc = "AltoBeam ATBM6031X SDIO Wi-Fi and BLE",
+        .device = 0x6011, .func_class = 0x07, .chip_id = 0x49,
+        .ble = true, .ble_cnf = true, .efuse_index = 1, .efuse = BIT(1),
     }, {
         .name = "atbm6041", .desc = "AltoBeam ATBM6041 SDIO Wi-Fi",
         .device = 0x6011, .func_class = 0x07, .chip_id = 0x64,
@@ -409,6 +422,9 @@ static void atbm_sdio_init(Object *obj)
     s->core.chip_reset = atbm_sdio_chip_reset;
     s->core.chip_id = chip->chip_id;
     s->core.wifi6 = chip->wifi6;
+    s->core.ble = chip->wifi6 || chip->ble;
+    s->core.ble_cnf = chip->ble_cnf;
+    s->core.efuse[chip->efuse_index] = chip->efuse;
     s->core.excap = chip->excap;
     memcpy(s->core.trims, chip->trims, sizeof(s->core.trims));
     s->core.rtos = chip->rtos;

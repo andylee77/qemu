@@ -483,21 +483,22 @@ static void test_6062s_ble(void)
     msg_push(qts, 0x09c0, reset, sizeof(reset));
     g_assert_true(msg_pop(qts, &m));
     g_assert_cmphex(m.id, ==, 0x0904);
-    g_assert_cmpuint(m.len, ==, 6);
-    g_assert_cmpmem(m.body, 6, ((uint8_t[]){ 0x0e, 4, 1, 3, 0x0c, 0 }), 6);
+    g_assert_cmpuint(m.len, ==, 7);
+    g_assert_cmpmem(m.body, 7,
+                    ((uint8_t[]){ 0x04, 0x0e, 4, 1, 3, 0x0c, 0 }), 7);
     g_assert_false(msg_pop(qts, &m));
 
     msg_push(qts, 0x09c0, addr, sizeof(addr));
     g_assert_true(msg_pop(qts, &m));
     g_assert_cmphex(m.id, ==, 0x0904);
-    g_assert_cmpuint(m.len, ==, 12);
-    g_assert_cmpmem(m.body + 6, 6,
+    g_assert_cmpuint(m.len, ==, 13);
+    g_assert_cmpmem(m.body + 7, 6,
                     ((uint8_t[]){ 0x01, 0x62, 0x60, 0x00, 0x00, 0x02 }), 6);
     g_assert_false(msg_pop(qts, &m));
 
     msg_push(qts, 0x09c0, bogus, sizeof(bogus));
     g_assert_true(msg_pop(qts, &m));
-    g_assert_cmphex(m.body[5], ==, 1);
+    g_assert_cmphex(m.body[6], ==, 1);
     g_assert_false(msg_pop(qts, &m));
     tx_hdr = 8;
     qtest_quit(qts);
@@ -1113,6 +1114,525 @@ static void test_6461_wdt_migrate(const void *data)
     unlink(path);
 }
 
+/*
+ * The ATBM6031X's BLE controller, driven as the driver's BLE host does: HCI
+ * packets in WSM request 0x900 on link 3 (0x9c0 on the wire), the answers
+ * to commands in 0x904, events and ACL data in 0x903, each body led by the
+ * HCI packet type.
+ */
+#define BLE_QEMU        "-machine ingenic-t41 -device atbm6031x,bus=msc0," \
+                        "mac=02:00:00:60:31:01"
+static const uint8_t improv_uuid[16] = {
+    0x00, 0x80, 0x26, 0x78, 0x74, 0x27, 0x63, 0x46,
+    0x72, 0x22, 0x28, 0x62, 0x68, 0x77, 0x46, 0x00,
+};
+#define HANDLE          0x0001
+
+static void ble_boot(QTestState *qts)
+{
+    uint8_t fw[4] = { 1, 2, 3, 4 };
+    Msg m;
+
+    sdio_enumerate(qts);
+    hif_write(qts, HIF_CONFIG, CONFIG_CPU_RESET);
+    hif_write(qts, HIF_SRAM_BASE, 0x00010000);
+    sd_io_extended(qts, true, HIF_SRAM_DPORT, fw, sizeof(fw));
+    hif_write(qts, HIF_CONFIG, CONFIG_IRQ);
+    qtest_clock_step(qts, 500 * 1000000LL);
+    g_assert_true(msg_pop(qts, &m));
+    g_assert_cmphex(m.id, ==, WSM_STARTUP);
+}
+
+static QTestState *ble_start(const char *opts)
+{
+    QTestState *qts = qtest_initf("%s%s", BLE_QEMU, opts);
+
+    ble_boot(qts);
+    return qts;
+}
+
+/*
+ * A packet for the controller. This driver waits for a confirm of the
+ * request id with 0x400 set, with a status of 0, before it sends another.
+ */
+static void ble_push(QTestState *qts, const void *pkt, size_t n)
+{
+    Msg c;
+
+    msg_push(qts, 0x09c0, pkt, n);
+    g_assert_true(msg_pop(qts, &c));
+    g_assert_cmphex(c.id, ==, 0x0dc0);
+    g_assert_cmpuint(c.len, ==, 4);
+    g_assert_cmpuint(ldl_le_p(c.body), ==, 0);
+}
+
+/* An HCI command, and the one message that answers it */
+static void hci(QTestState *qts, Msg *m, uint16_t op, const void *par,
+                size_t n, uint16_t id)
+{
+    uint8_t cmd[4 + 64] = { 1 };
+
+    stw_le_p(cmd + 1, op);
+    cmd[3] = n;
+    memcpy(cmd + 4, par, n);
+    ble_push(qts, cmd, 4 + n);
+    g_assert_true(msg_pop(qts, m));
+    g_assert_cmphex(m->id, ==, id);
+}
+
+/*
+ * A command complete with status 0 and nothing else in the queue: the
+ * packet type, 0x0e, the length, one credit, the opcode, the status, the
+ * return parameters at m->body + 7
+ */
+static void hci_ok(QTestState *qts, Msg *m, uint16_t op, const void *par,
+                   size_t n, size_t rlen)
+{
+    Msg extra;
+
+    hci(qts, m, op, par, n, 0x0904);
+    g_assert_cmpuint(m->len, ==, 7 + rlen);
+    g_assert_cmpuint(m->body[0], ==, 4);
+    g_assert_cmpuint(m->body[1], ==, 0x0e);
+    g_assert_cmpuint(m->body[2], ==, 4 + rlen);
+    g_assert_cmpuint(m->body[3], ==, 1);
+    g_assert_cmphex(lduw_le_p(m->body + 4), ==, op);
+    g_assert_cmpuint(m->body[6], ==, 0);
+    g_assert_false(msg_pop(qts, &extra));
+}
+
+/* A command the controller refuses: the status, and nothing after it */
+static void hci_refused(QTestState *qts, uint16_t op, const void *par, size_t n,
+                        uint8_t status)
+{
+    Msg m, extra;
+
+    hci(qts, &m, op, par, n, 0x0904);
+    g_assert_cmphex(lduw_le_p(m.body + 4), ==, op);
+    g_assert_cmpuint(m.body[6], ==, status);
+    g_assert_false(msg_pop(qts, &extra));
+}
+
+/* The efuse bits the driver tells the die by, and the plain 6031's none */
+static void test_6031x_ids(const void *data)
+{
+    QTestState *qts = qtest_initf("-machine ingenic-t41 -device %s,bus=msc0",
+                                  (const char *)data);
+    bool x = !strcmp(data, "atbm6031x");
+    uint32_t bytes[20];
+
+    sdio_enumerate(qts);
+    hif_write(qts, HIF_CONFIG, CONFIG_CPU_RESET);
+    for (int i = 0; i < 20; i++) {
+        hif_write(qts, HIF_SRAM_BASE, 0x16b00000);
+        hif_write(qts, HIF_AHB_DPORT, i << 8);
+        bytes[i] = chip_read(qts, 0x16b00004);
+    }
+    /* bit 9 is set on the X, bit 153 clear on both */
+    g_assert_cmpuint((bytes[1] >> 1) & 1, ==, x);
+    g_assert_cmpuint((bytes[19] >> 1) & 1, ==, 0);
+    g_assert_cmphex(chip_read(qts, 0x0acc017c), ==, 0x49);
+    qtest_quit(qts);
+}
+
+/* Without the BLE die a request 0x900 is the generic one: a confirm */
+static void test_6031_no_ble(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-t41 -device atbm6031,"
+                                 "bus=msc0");
+    static const uint8_t reset[] = { 1, 0x03, 0x0c, 0 };
+    Msg m;
+
+    ble_boot(qts);
+    msg_push(qts, 0x09c0, reset, sizeof(reset));
+    g_assert_true(msg_pop(qts, &m));
+    g_assert_cmphex(m.id, ==, 0x05c0);
+    qtest_quit(qts);
+}
+
+/*
+ * What NimBLE's start-up sends (ble_hs_startup_go), in its order, and what
+ * each is answered
+ */
+static void test_6031x_ble_start(void)
+{
+    QTestState *qts = ble_start("");
+    static const uint8_t mask[8] = { 0x90, 0x80, 0x00, 0x02, 0x00, 0x80, 0x00,
+                                     0x20 };
+    static const uint8_t mask2[8] = { 0, 0, 0x80 };
+    static const uint8_t lemask[8] = { 0xff, 0x0f, 0x0f };
+    uint8_t bad[3] = {};
+    Msg m;
+
+    hci_ok(qts, &m, 0x0c03, NULL, 0, 0);
+    hci_ok(qts, &m, 0x1001, NULL, 0, 8);
+    /* HCI version 5.0 (9), manufacturer 0xffff */
+    g_assert_cmpuint(m.body[7], ==, 9);
+    g_assert_cmpuint(lduw_le_p(m.body + 7 + 4), ==, 0xffff);
+    hci_ok(qts, &m, 0x1003, NULL, 0, 8);
+    /* LE supported, BR/EDR not: what the host tests */
+    g_assert_cmphex(m.body[7 + 4] & 0x60, ==, 0x60);
+    hci_ok(qts, &m, 0x0c01, mask, sizeof(mask), 0);
+    hci_ok(qts, &m, 0x0c63, mask2, sizeof(mask2), 0);
+    hci_ok(qts, &m, 0x2001, lemask, sizeof(lemask), 0);
+    hci_ok(qts, &m, 0x2002, NULL, 0, 3);
+    g_assert_cmpuint(lduw_le_p(m.body + 7), ==, 251);
+    g_assert_cmpuint(m.body[9], ==, 8);
+    hci_ok(qts, &m, 0x2003, NULL, 0, 8);
+    g_assert_cmpuint(m.body[7], ==, 1);
+    hci_ok(qts, &m, 0x1009, NULL, 0, 6);
+    g_assert_cmpmem(m.body + 7, 6,
+                    ((uint8_t[]){ 0x01, 0x31, 0x60, 0x00, 0x00, 0x02 }), 6);
+    /* a parameter of the wrong size, and a command it does not know */
+    hci_refused(qts, 0x0c01, bad, sizeof(bad), 0x12);
+    hci_refused(qts, 0x2001, bad, sizeof(bad), 0x12);
+    hci_refused(qts, 0x55aa, NULL, 0, 0x01);
+    qtest_quit(qts);
+}
+
+/* The legacy advertising commands, and the state they leave */
+static void test_6031x_ble_adv(void)
+{
+    QTestState *qts = ble_start("");
+    uint8_t rnd[6] = { 1, 2, 3, 4, 5, 0xc6 };
+    uint8_t param[15] = { 0x80, 0x00, 0x80, 0x00 };
+    uint8_t data[32] = { 3, 2, 1, 6 };
+    uint8_t on = 1, off = 0, two = 2;
+    Msg m;
+
+    hci_ok(qts, &m, 0x2005, rnd, sizeof(rnd), 0);
+    hci_ok(qts, &m, 0x2006, param, sizeof(param), 0);
+    hci_ok(qts, &m, 0x2008, data, sizeof(data), 0);
+    hci_ok(qts, &m, 0x2009, data, sizeof(data), 0);
+    hci_ok(qts, &m, 0x200a, &on, 1, 0);
+    hci_ok(qts, &m, 0x200a, &off, 1, 0);
+    hci_refused(qts, 0x200a, &two, 1, 0x12);
+    hci_refused(qts, 0x2006, &on, 1, 0x12);
+    data[0] = 32;
+    hci_refused(qts, 0x2008, data, sizeof(data), 0x12);
+    hci_refused(qts, 0x2009, data, sizeof(data), 0x12);
+    hci_refused(qts, 0x2005, &on, 1, 0x12);
+    qtest_quit(qts);
+}
+
+/* The host's ACL packet carrying an ATT PDU, as NimBLE sends one */
+static void host_att(QTestState *qts, const uint8_t *att, unsigned n)
+{
+    uint8_t p[1 + 4 + 4 + 260] = { 2 };
+
+    stw_le_p(p + 1, HANDLE);
+    stw_le_p(p + 3, 4 + n);
+    stw_le_p(p + 5, n);
+    stw_le_p(p + 7, 4);
+    memcpy(p + 9, att, n);
+    ble_push(qts, p, 9 + n);
+}
+
+/* The controller's credit back for it, then the phone's next PDU */
+static void phone_next(QTestState *qts, Msg *m, uint8_t want, unsigned n)
+{
+    g_assert_true(msg_pop(qts, m));
+    g_assert_cmphex(m->id, ==, 0x0903);
+    /* number of completed packets: the one connection, one packet */
+    g_assert_cmpmem(m->body, 8, ((uint8_t[]){ 4, 0x13, 5, 1, HANDLE, 0, 1, 0 }),
+                    8);
+    g_assert_true(msg_pop(qts, m));
+    g_assert_cmphex(m->id, ==, 0x0903);
+    g_assert_cmpuint(m->body[0], ==, 2);
+    g_assert_cmphex(lduw_le_p(m->body + 1), ==, HANDLE | 0x2000);
+    g_assert_cmpuint(lduw_le_p(m->body + 3), ==, 4 + n);
+    g_assert_cmpuint(lduw_le_p(m->body + 5), ==, n);
+    g_assert_cmpuint(lduw_le_p(m->body + 7), ==, 4);
+    g_assert_cmphex(m->body[9], ==, want);
+}
+
+/* The host side answers the phone with a canned ATT PDU */
+static void answer(QTestState *qts, Msg *m, const uint8_t *att, unsigned n,
+                   uint8_t want, unsigned want_n)
+{
+    host_att(qts, att, n);
+    phone_next(qts, m, want, want_n);
+}
+
+/*
+ * The host, with the Improv service, advertising; a phone connects, finds
+ * the service, subscribes, writes the Wi-Fi settings and leaves when the
+ * state says provisioned
+ */
+/* LE events beyond the enhanced connection's, in the mask's first byte */
+static uint8_t le_mask0;
+
+static void ble_adv_on(QTestState *qts, Msg *m)
+{
+    const uint8_t lemask[8] = { le_mask0, 2 };      /* enhanced connection */
+    static const uint8_t evmask[8] = { 0x10 };      /* disconnection */
+    uint8_t data[32] = { 21, 2, 1, 6, 17, 7 };
+    uint8_t param[15] = {};
+    uint8_t on = 1;
+
+    memcpy(data + 6, improv_uuid, sizeof(improv_uuid));
+    hci_ok(qts, m, 0x0c01, evmask, sizeof(evmask), 0);
+    hci_ok(qts, m, 0x2001, lemask, sizeof(lemask), 0);
+    hci_ok(qts, m, 0x2006, param, sizeof(param), 0);
+    hci_ok(qts, m, 0x2008, data, sizeof(data), 0);
+    hci_ok(qts, m, 0x200a, &on, 1, 0);
+}
+
+/* The phone connects: the event, the first ATT request */
+static void ble_connected(QTestState *qts, Msg *m)
+{
+    /* the phone takes 500 ms; a loaded clock starts over: further off */
+    qtest_clock_step(qts, 1500 * 1000000LL);
+    g_assert_true(msg_pop(qts, m));
+    g_assert_cmphex(m->id, ==, 0x0903);
+    /* LE meta, enhanced connection complete: peripheral, the phone's address */
+    g_assert_cmpuint(m->body[1], ==, 0x3e);
+    g_assert_cmpuint(m->body[2], ==, 31);
+    g_assert_cmpuint(m->body[3], ==, 0x0a);
+    g_assert_cmpuint(m->body[4], ==, 0);
+    g_assert_cmpuint(lduw_le_p(m->body + 5), ==, HANDLE);
+    g_assert_cmpuint(m->body[7], ==, 1);
+    g_assert_cmpmem(m->body + 9, 6,
+                    ((uint8_t[]){ 0x02, 0x31, 0x60, 0x00, 0x00, 0x02 }), 6);
+    g_assert_cmpuint(lduw_le_p(m->body + 27), ==, 24);
+    g_assert_cmpuint(lduw_le_p(m->body + 31), ==, 200);
+    g_assert_true(msg_pop(qts, m));
+    g_assert_cmphex(m->id, ==, 0x0903);
+    g_assert_cmpuint(m->body[0], ==, 2);
+    g_assert_cmphex(lduw_le_p(m->body + 1), ==, HANDLE | 0x2000);
+    /* an exchange of MTUs, with 247 */
+    g_assert_cmpmem(m->body + 9, 3, ((uint8_t[]){ 0x02, 0xf7, 0x00 }), 3);
+}
+
+static void test_6031x_ble_phone(void)
+{
+    QTestState *qts = ble_start(",ble-phone-ssid=lab,"
+                                "ble-phone-psk=passphrase1");
+    static const uint8_t mtu_rsp[] = { 0x03, 0xf7, 0x00 };
+    /* GAP, in a response of its own as 16-bit UUIDs are, then the service */
+    static const uint8_t group_gap[] = {
+        0x11, 6, 0x01, 0x00, 0x05, 0x00, 0x00, 0x18
+    };
+    uint8_t group_rsp[6 + 16] = { 0x11, 20, 0x10, 0x00, 0x20, 0x00 };
+    uint8_t chars[2 + 5 * 21] = { 0x09, 21 };
+    static const uint8_t not_found_chr[] = { 0x01, 0x08, 0x1e, 0x00, 0x0a };
+    static const uint8_t cccd_rsp[] = {
+        0x09, 4, 0x13, 0, 0, 0, 0x16, 0, 0, 0, 0x1b, 0, 0, 0
+    };
+    static const uint8_t not_found_dsc[] = { 0x01, 0x08, 0x1c, 0x00, 0x0a };
+    static const uint8_t write_rsp[] = { 0x13 };
+    static const uint8_t provisioned[] = { 0x1b, 0x12, 0x00, 0x04 };
+    /* declaration, value handle and the characteristic's number per UUID */
+    static const uint16_t decl[5] = { 0x11, 0x14, 0x17, 0x19, 0x1c };
+    Msg m;
+    int i;
+
+    memcpy(group_rsp + 6, improv_uuid, sizeof(improv_uuid));
+    ble_adv_on(qts, &m);
+    ble_connected(qts, &m);
+
+    answer(qts, &m, mtu_rsp, sizeof(mtu_rsp), 0x10, 7);
+    /* all primary services, from handle 1 */
+    g_assert_cmpmem(m.body + 10, 6,
+                    ((uint8_t[]){ 1, 0, 0xff, 0xff, 0x00, 0x28 }), 6);
+    answer(qts, &m, group_gap, sizeof(group_gap), 0x10, 7);
+    g_assert_cmphex(lduw_le_p(m.body + 10), ==, 6);
+    answer(qts, &m, group_rsp, sizeof(group_rsp), 0x08, 7);
+    /* the service's range, characteristic declarations */
+    g_assert_cmpmem(m.body + 10, 6,
+                    ((uint8_t[]){ 0x10, 0, 0x20, 0, 0x03, 0x28 }), 6);
+    for (i = 0; i < 5; i++) {
+        uint8_t *e = chars + 2 + i * 21;
+
+        stw_le_p(e, decl[i]);
+        e[2] = 0x1a;
+        stw_le_p(e + 3, decl[i] + 1);
+        memcpy(e + 5, improv_uuid, 16);
+        e[5] = i + 1;
+    }
+    /* the host's reply fills the MTU: 107 bytes, one packet */
+    answer(qts, &m, chars, sizeof(chars), 0x08, 7);
+    g_assert_cmphex(lduw_le_p(m.body + 10), ==, 0x1d);
+    answer(qts, &m, not_found_chr, sizeof(not_found_chr), 0x08, 7);
+    /* the descriptors: the client characteristic configuration */
+    g_assert_cmpmem(m.body + 10, 6,
+                    ((uint8_t[]){ 0x10, 0, 0x20, 0, 0x02, 0x29 }), 6);
+    answer(qts, &m, cccd_rsp, sizeof(cccd_rsp), 0x08, 7);
+    answer(qts, &m, not_found_dsc, sizeof(not_found_dsc), 0x12, 5);
+    g_assert_cmpmem(m.body + 10, 4, ((uint8_t[]){ 0x13, 0, 1, 0 }), 4);
+    answer(qts, &m, write_rsp, 1, 0x12, 5);
+    g_assert_cmpmem(m.body + 10, 4, ((uint8_t[]){ 0x16, 0, 1, 0 }), 4);
+    answer(qts, &m, write_rsp, 1, 0x12, 5);
+    g_assert_cmpmem(m.body + 10, 4, ((uint8_t[]){ 0x1b, 0, 1, 0 }), 4);
+    /* the Wi-Fi settings: command 1, ssid "lab", the key, the sum */
+    answer(qts, &m, write_rsp, 1, 0x12, 22);
+    g_assert_cmpmem(m.body + 10, 2, ((uint8_t[]){ 0x18, 0 }), 2);
+    g_assert_cmpuint(m.body[12], ==, 1);
+    g_assert_cmpuint(m.body[13], ==, 2 + 3 + 11);
+    g_assert_cmpuint(m.body[14], ==, 3);
+    g_assert_cmpmem(m.body + 15, 3, "lab", 3);
+    g_assert_cmpuint(m.body[18], ==, 11);
+    g_assert_cmpmem(m.body + 19, 11, "passphrase1", 11);
+    {
+        uint8_t sum = 0;
+
+        for (i = 12; i < 30; i++) {
+            sum += m.body[i];
+        }
+        g_assert_cmpuint(m.body[30], ==, sum);
+    }
+
+    /* the write is answered, the state turns to provisioned: it leaves */
+    host_att(qts, write_rsp, 1);
+    g_assert_true(msg_pop(qts, &m));
+    g_assert_cmpuint(m.body[1], ==, 0x13);
+    host_att(qts, provisioned, sizeof(provisioned));
+    g_assert_true(msg_pop(qts, &m));
+    g_assert_cmpuint(m.body[1], ==, 0x13);
+    g_assert_true(msg_pop(qts, &m));
+    /* disconnection complete: the remote user ended it */
+    g_assert_cmpmem(m.body, 7, ((uint8_t[]){ 4, 5, 4, 0, HANDLE, 0, 0x13 }), 7);
+    g_assert_false(msg_pop(qts, &m));
+    qtest_quit(qts);
+}
+
+/* No phone configured: nothing connects, advertising or not */
+static void test_6031x_ble_no_phone(void)
+{
+    QTestState *qts = ble_start("");
+    Msg m;
+
+    ble_adv_on(qts, &m);
+    qtest_clock_step(qts, 5000 * 1000000LL);
+    g_assert_false(msg_pop(qts, &m));
+    qtest_quit(qts);
+}
+
+/* The host ends a connection, and a reset forgets it without a word */
+static void test_6031x_ble_disconnect(void)
+{
+    QTestState *qts = ble_start(",ble-phone-ssid=lab");
+    uint8_t param[3] = { HANDLE, 0, 0x13 };
+    static const uint8_t att[] = { 0x13 };
+    Msg m, extra;
+
+    ble_adv_on(qts, &m);
+    ble_connected(qts, &m);
+    /* a handle that is not the connection's, and a parameter too short */
+    param[0] = 0x44;
+    hci(qts, &m, 0x0406, param, sizeof(param), 0x0904);
+    g_assert_cmpmem(m.body, 7, ((uint8_t[]){ 4, 0x0f, 4, 2, 1, 6, 4 }), 7);
+    hci(qts, &m, 0x0406, param, 2, 0x0904);
+    g_assert_cmpmem(m.body, 7, ((uint8_t[]){ 4, 0x0f, 4, 0x12, 1, 6, 4 }), 7);
+    /* the remote features, which NimBLE asks for on a connection */
+    param[0] = 0x44;
+    hci(qts, &m, 0x2016, param, 2, 0x0904);
+    g_assert_cmpmem(m.body, 7,
+                    ((uint8_t[]){ 4, 0x0f, 4, 2, 1, 0x16, 0x20 }), 7);
+    param[0] = HANDLE;
+    hci(qts, &m, 0x2016, param, 2, 0x0904);
+    g_assert_cmpmem(m.body, 7,
+                    ((uint8_t[]){ 4, 0x0f, 4, 0, 1, 0x16, 0x20 }), 7);
+    /* the mask the test set asks for the enhanced connection event only */
+    g_assert_false(msg_pop(qts, &extra));
+    /* the connection's: a status, then the event, the host's own reason */
+    param[0] = HANDLE;
+    hci(qts, &m, 0x0406, param, sizeof(param), 0x0904);
+    g_assert_cmpmem(m.body, 7, ((uint8_t[]){ 4, 0x0f, 4, 0, 1, 6, 4 }), 7);
+    g_assert_true(msg_pop(qts, &m));
+    g_assert_cmphex(m.id, ==, 0x0903);
+    g_assert_cmpmem(m.body, 7, ((uint8_t[]){ 4, 5, 4, 0, HANDLE, 0, 0x16 }), 7);
+    g_assert_false(msg_pop(qts, &extra));
+    /* ACL for a link that is gone is dropped: no credit back */
+    host_att(qts, att, sizeof(att));
+    g_assert_false(msg_pop(qts, &extra));
+    qtest_quit(qts);
+}
+
+/* The remote features, asked for as NimBLE does on a connection */
+static void test_6031x_ble_features(void)
+{
+    QTestState *qts = ble_start(",ble-phone-ssid=lab");
+    uint8_t param[2] = { HANDLE, 0 };
+    Msg m;
+
+    /* LE read remote features complete is subevent 4: bit 3 */
+    le_mask0 = 0x08;
+    ble_adv_on(qts, &m);
+    ble_connected(qts, &m);
+    hci(qts, &m, 0x2016, param, sizeof(param), 0x0904);
+    g_assert_cmpmem(m.body, 7,
+                    ((uint8_t[]){ 4, 0x0f, 4, 0, 1, 0x16, 0x20 }), 7);
+    g_assert_true(msg_pop(qts, &m));
+    g_assert_cmphex(m.id, ==, 0x0903);
+    g_assert_cmpuint(m.len, ==, 15);
+    g_assert_cmpmem(m.body, 9,
+                    ((uint8_t[]){ 4, 0x3e, 12, 4, 0, HANDLE, 0, 1, 0 }), 9);
+    g_assert_false(msg_pop(qts, &m));
+    le_mask0 = 0;
+    qtest_quit(qts);
+}
+
+static void test_6031x_ble_reset(void)
+{
+    QTestState *qts = ble_start(",ble-phone-ssid=lab");
+    static const uint8_t att[] = { 0x13 };
+    Msg m, extra;
+
+    ble_adv_on(qts, &m);
+    ble_connected(qts, &m);
+    hci_ok(qts, &m, 0x0c03, NULL, 0, 0);
+    host_att(qts, att, sizeof(att));
+    g_assert_false(msg_pop(qts, &extra));
+    /* advertising went with it: the phone has nothing to connect to */
+    qtest_clock_step(qts, 5000 * 1000000LL);
+    g_assert_false(msg_pop(qts, &extra));
+    qtest_quit(qts);
+}
+
+/*
+ * Save with the phone's connection still to come, and again with its
+ * discovery half done: the other side goes on from there.
+ */
+static void test_6031x_ble_migrate(const void *data)
+{
+    bool mid = GPOINTER_TO_INT(data);
+    g_autofree char *path = g_strdup_printf("%s/atbm-ble-migrate-%d.state",
+                                            g_get_tmp_dir(), getpid());
+    g_autofree char *uri = g_strdup_printf("file:%s", path);
+    static const uint8_t mtu_rsp[] = { 0x03, 0xf7, 0x00 };
+    static const uint8_t group_gap[] = {
+        0x11, 6, 0x01, 0x00, 0x05, 0x00, 0x00, 0x18
+    };
+    const char *opts = ",ble-phone-ssid=lab,ble-phone-psk=passphrase1";
+    QTestState *src, *dst;
+    Msg m;
+
+    src = ble_start(opts);
+    ble_adv_on(src, &m);
+    if (mid) {
+        ble_connected(src, &m);
+        answer(src, &m, mtu_rsp, sizeof(mtu_rsp), 0x10, 7);
+    }
+    qtest_qmp_assert_success(src, "{ 'execute': 'stop' }");
+    qtest_qmp_assert_success(src, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': %s } }", uri);
+    wait_status(src, "query-migrate", "active");
+    dst = qtest_initf("%s%s -incoming %s", BLE_QEMU, opts, uri);
+    wait_status(dst, "query-status", "inmigrate");
+    qtest_qmp_assert_success(dst, "{ 'execute': 'cont' }");
+    if (mid) {
+        /* the phone is waiting for the group; the host answers it */
+        answer(dst, &m, group_gap, sizeof(group_gap), 0x10, 7);
+        g_assert_cmphex(lduw_le_p(m.body + 10), ==, 6);
+    } else {
+        ble_connected(dst, &m);
+    }
+    qtest_quit(dst);
+    qtest_quit(src);
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1127,6 +1647,22 @@ int main(int argc, char **argv)
     }
     if (qtest_has_device("atbm6062s")) {
         qtest_add_func("atbm/6062s/ble", test_6062s_ble);
+    }
+    if (qtest_has_device("atbm6031x")) {
+        qtest_add_data_func("atbm/6031x/ids", "atbm6031x", test_6031x_ids);
+        qtest_add_data_func("atbm/6031/ids", "atbm6031", test_6031x_ids);
+        qtest_add_func("atbm/6031/no-ble", test_6031_no_ble);
+        qtest_add_func("atbm/6031x/ble/start", test_6031x_ble_start);
+        qtest_add_func("atbm/6031x/ble/adv", test_6031x_ble_adv);
+        qtest_add_func("atbm/6031x/ble/phone", test_6031x_ble_phone);
+        qtest_add_func("atbm/6031x/ble/no-phone", test_6031x_ble_no_phone);
+        qtest_add_func("atbm/6031x/ble/disconnect", test_6031x_ble_disconnect);
+        qtest_add_func("atbm/6031x/ble/features", test_6031x_ble_features);
+        qtest_add_func("atbm/6031x/ble/reset", test_6031x_ble_reset);
+        qtest_add_data_func("atbm/6031x/ble/migrate/connect",
+                            GINT_TO_POINTER(0), test_6031x_ble_migrate);
+        qtest_add_data_func("atbm/6031x/ble/migrate/discover",
+                            GINT_TO_POINTER(1), test_6031x_ble_migrate);
     }
     qtest_add_data_func("atbm/6041/ids", "atbm6041", test_ids);
     qtest_add_data_func("atbm/6041/join", "atbm6041", test_join);

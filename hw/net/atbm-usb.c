@@ -331,6 +331,7 @@ static void atbm_usb_init(Object *obj)
     s->core.chip_id = chip->chip_id;
     s->core.efuse[chip->efuse_index] = chip->efuse;
     s->core.wifi6 = chip->wifi6;
+    s->core.ble = chip->wifi6;
     s->core.wide_hdr = chip->wifi6;
     atbm_core_init(&s->core);
 }

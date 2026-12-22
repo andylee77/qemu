@@ -60,10 +60,9 @@
  * The Wi-Fi 6 drivers carry the BLE host's HCI packets over WSM: one
  * request id (link 3 in bits 6-9, so 0x9c0 as sent) that the driver sends
  * without waiting for a confirm (wsm_ble_xmit), and 0x903 and 0x904 back
- * (events, and command acknowledgements)
+ * (events, and command acknowledgements): the controller is in atbm-ble.c
  */
 #define WSM_BLE_REQ             0x0900
-#define WSM_BLE_ACK             0x0904
 #define WSM_RECEIVE_IND         0x0804
 #define WSM_SCAN_COMPLETE_IND   0x0806
 #define WSM_SET_PM_COMPLETE_IND 0x0809
@@ -293,6 +292,8 @@ void atbm_core_hold(AtbmCore *c)
     c->gtk_set = false;
     c->fw_written = false;
     c->iot = false;
+    atbm_ble_reset(c);
+    c->ble_state.phone_done = false;
     atbm_iot_reset(c);
     if (c->ap.eapol_timer) {
         wifi_ap_reset(&c->ap);
@@ -611,54 +612,6 @@ static void atbm_map_link(AtbmCore *c, const uint8_t *b, size_t len)
     }
 }
 
-#define HCI_CMD_PACKET          0x01
-#define HCI_EV_CMD_COMPLETE     0x0e
-#define HCI_OP_RESET            0x0c03
-#define HCI_OP_READ_LOCAL_VER   0x1001
-#define HCI_OP_READ_BD_ADDR     0x1009
-#define HCI_STATUS_UNKNOWN_CMD  0x01
-
-/*
- * A BLE controller as far as the host's start-up needs it: every command
- * is answered once, by a command complete in the acknowledgement message.
- * The version and the address are assumed, the chip's own are not known.
- */
-static void atbm_ble_cmd(AtbmCore *c, const uint8_t *body, size_t len)
-{
-    uint8_t ev[2 + 3 + 1 + 8] = { HCI_EV_CMD_COMPLETE };
-    unsigned n = 6;
-    uint16_t op;
-
-    if (len < 4 || body[0] != HCI_CMD_PACKET) {
-        return;
-    }
-    op = lduw_le_p(body + 1);
-    ev[2] = 1;
-    stw_le_p(ev + 3, op);
-    switch (op) {
-    case HCI_OP_RESET:
-        break;
-    case HCI_OP_READ_LOCAL_VER:
-        /* HCI and LMP version 5.0, revisions 0, manufacturer unassigned */
-        ev[6] = 9;
-        ev[9] = 9;
-        stw_le_p(ev + 10, 0xffff);
-        n = 14;
-        break;
-    case HCI_OP_READ_BD_ADDR:
-        for (int i = 0; i < 6; i++) {
-            ev[6 + i] = c->conf.macaddr.a[5 - i];
-        }
-        n = 12;
-        break;
-    default:
-        ev[5] = HCI_STATUS_UNKNOWN_CMD;
-        break;
-    }
-    ev[1] = n - 2;
-    atbm_core_send(c, WSM_BLE_ACK, ev, n);
-}
-
 void atbm_core_wsm(AtbmCore *c, uint16_t id, const uint8_t *body, size_t len)
 {
     uint16_t cnf = (id & 0x03ff) | WSM_CNF;
@@ -679,8 +632,8 @@ void atbm_core_wsm(AtbmCore *c, uint16_t id, const uint8_t *body, size_t len)
         }
         return;
     }
-    if (c->wifi6 && (id & 0x0d3f) == WSM_BLE_REQ) {
-        atbm_ble_cmd(c, body, len);
+    if (c->ble && (id & 0x0d3f) == WSM_BLE_REQ) {
+        atbm_ble_host(c, id, body, len);
         return;
     }
     switch (id & 0x3f) {
@@ -818,6 +771,7 @@ void atbm_core_init(AtbmCore *c)
     c->mem = g_hash_table_new(g_direct_hash, g_direct_equal);
     g_queue_init(&c->out);
     c->ap_if = -1;
+    atbm_ble_init(c);
     atbm_iot_init(c);
     atbm_rtos_init(c);
 }
@@ -863,6 +817,7 @@ void atbm_core_finalize(AtbmCore *c)
 
     timer_free(c->boot);
     timer_free(c->scan);
+    atbm_ble_finalize(c);
     atbm_iot_finalize(c);
     atbm_rtos_finalize(c);
     while ((m = g_queue_pop_head(&c->out))) {
@@ -998,6 +953,7 @@ const VMStateDescription vmstate_atbm_core = {
         &vmstate_atbm_rtos_sub,
         &vmstate_atbm_mcu_sub,
         &vmstate_atbm_client_sub,
+        &vmstate_atbm_ble,
         NULL
     },
 };
