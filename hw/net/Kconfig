@@ -185,10 +185,14 @@ config RTL_WIFI
     select WIFI_CLIENT
     select WIFI_CCMP
 
-config MT7601_WIFI
+config WIFI_USB
     bool
     select WIFI_AP
     select WIFI_CLIENT
+
+config MT7601_WIFI
+    bool
+    select WIFI_USB
     select WIFI_CCMP
 
 config TXW901U_WIFI

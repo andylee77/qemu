@@ -21,19 +21,15 @@
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "qapi/error.h"
-#include "hw/core/qdev-properties.h"
-#include "hw/core/qdev-properties-system.h"
 #include "hw/usb/usb.h"
 #include "hw/usb/desc.h"
 #include "migration/vmstate.h"
 #include "net/net.h"
 #include "net/eth.h"
-#include "hw/net/wifi-ap.h"
-#include "hw/net/wifi-client.h"
 #include "wifi-ccmp.h"
 #include "wifi-frame.h"
 #include "trace.h"
-#include "wifi-vmstate.h"
+#include "wifi-usb.h"
 
 #define TYPE_MT7601U "mt7601u"
 OBJECT_DECLARE_SIMPLE_TYPE(Mt7601uState, MT7601U)
@@ -149,38 +145,16 @@ static const uint8_t mt_ep_out[EP_OUTS] = { EP_OUT_CMD, 4, 5, 6, 7, 9 };
 #define RF_BANKS                16
 #define RF_REGS                 64
 
-#define BEACON_MS               102
-#define RX_QUEUE_MAX            64
 
 struct Mt7601uState {
     USBDevice parent_obj;
 
-    NICConf conf;
-    NICState *nic;
-    WifiAP ap;
-    NICConf client_conf;
-    NICState *client_nic;
-    WifiClient client;
-    QEMUTimer *beacon;
+    WifiUsb wu;
 
     uint8_t regs[MT_REG_SIZE];
     uint8_t bbp[256];
     uint8_t rf[RF_BANKS][RF_REGS];
     uint8_t efuse[MT_EFUSE_SIZE];
-    uint8_t channel;
-    uint64_t ptk_pn, gtk_pn;    /* the AP's packet numbers, as sent */
-
-    /* the chip's own BSS, as its beacon names it */
-    bool bcn;
-    MACAddr bcn_bssid;
-    uint8_t bcn_ssid[32];
-    uint8_t bcn_ssid_len;
-
-    GByteArray *out[EP_OUTS];
-    GQueue rx;                  /* frames for bulk IN 4 */
-    GQueue rsp;                 /* MCU answers for bulk IN 5 */
-    GByteArray *in[2];          /* the transfer each IN endpoint is giving */
-    uint32_t in_off[2];
 };
 
 enum {
@@ -304,7 +278,7 @@ static void mt_efuse_program(Mt7601uState *s)
     memset(e, 0xff, MT_EFUSE_SIZE);
     stw_le_p(e + 0x00, 0x7601);
     stw_le_p(e + 0x02, 0x000d);
-    memcpy(e + 0x04, s->conf.macaddr.a, 6);
+    memcpy(e + 0x04, s->wu.conf.macaddr.a, 6);
     stw_le_p(e + 0x34, 0x1011);
     stw_le_p(e + 0x36, 0x0000);
     stw_le_p(e + 0x38, 0xff05);
@@ -375,7 +349,7 @@ static void mt_rx_frame(Mt7601uState *s, const uint8_t *f, size_t len,
     uint16_t fc;
 
     if (len < WIFI_HDR_LEN - 6 ||
-        g_queue_get_length(&s->rx) >= RX_QUEUE_MAX) {
+        !wifi_usb_rx_room(&s->wu)) {
         return;
     }
     fc = lduw_le_p(f);
@@ -422,12 +396,12 @@ static void mt_rx_frame(Mt7601uState *s, const uint8_t *f, size_t len,
     m = d + 8 + RXWI_LEN;
     if (protected && !(rxinfo & RXINFO_MYBSS)) {
         /* the AP's own encryption, with the key the air used */
-        const uint8_t *tk = group ? s->ap.gtk : s->ap.ptk + 32;
-        uint64_t pn = group ? ++s->gtk_pn : ++s->ptk_pn;
+        const uint8_t *tk = group ? s->wu.ap.gtk : s->wu.ap.ptk + 32;
+        uint64_t pn = group ? ++s->wu.gtk_pn : ++s->wu.ptk_pn;
 
         wifi_ccmp_encrypt(tk, pn, group ? WIFI_AP_GTK_ID : 0, f, len, m);
     } else if (protected) {
-        uint64_t pn = group ? ++s->gtk_pn : ++s->ptk_pn;
+        uint64_t pn = group ? ++s->wu.gtk_pn : ++s->wu.ptk_pn;
         uint8_t *ccmp = m + hdr;
 
         key = group ? mt_gtk_id(s) : 0;
@@ -451,25 +425,7 @@ static void mt_rx_frame(Mt7601uState *s, const uint8_t *f, size_t len,
     d[20] = 30;
     stl_le_p(d + 8 + body, (4 + body) | RXFCE_80211);
     trace_mt7601u_rx(fc, len, wcid);
-    g_queue_push_tail(&s->rx, u);
-}
-
-/* From the access point, heard on its channel */
-static void mt_deliver(void *opaque, const uint8_t *frame, size_t len,
-                       bool protected)
-{
-    Mt7601uState *s = opaque;
-
-    if (s->channel == s->ap.channel) {
-        mt_rx_frame(s, frame, len, protected);
-    }
-}
-
-static void mt_beacon(Mt7601uState *s)
-{
-    uint8_t b[WIFI_AP_BEACON_MAX];
-
-    mt_deliver(s, b, wifi_ap_beacon(&s->ap, b), false);
+    wifi_usb_rx_push(&s->wu, u);
 }
 
 /* The synthesizer's frequency, from RF bank 0: its 2.4 GHz channel */
@@ -480,13 +436,10 @@ static void mt_retune(Mt7601uState *s)
     int mhz = (30 * (((uint64_t)r[20] << 18) + k) >> 18) - 60;
     uint8_t ch = mhz == 2484 ? 14 : (mhz - 2407 + 2) / 5;
 
-    if (ch < 1 || ch > 14 || ch == s->channel) {
-        return;
+    if (ch >= 1 && ch <= 14 && ch != s->wu.channel) {
+        trace_mt7601u_channel(s->wu.channel, ch);
+        wifi_usb_set_channel(&s->wu, ch);
     }
-    trace_mt7601u_channel(s->channel, ch);
-    s->channel = ch;
-    /* a dwell on the channel catches a beacon */
-    mt_beacon(s);
 }
 
 static void mt_rf_write(Mt7601uState *s, unsigned bank, unsigned reg,
@@ -538,7 +491,7 @@ static void mt_bbp_csr(Mt7601uState *s, uint32_t v)
     mt_set_reg(s, MT_BBP_CSR_CFG, v & ~BBP_CSR_BUSY);
 }
 
-static void mt_ap_update(Mt7601uState *s);
+static void mt_ap_update(void *opaque);
 
 /* A MAC register write and what the hardware does with it */
 static void mt_write32(Mt7601uState *s, uint32_t off, uint32_t v)
@@ -640,7 +593,7 @@ static void mt_respond(Mt7601uState *s, unsigned seq, const uint8_t *data,
                    PORT_CPU_RX << 27 | INFO_TYPE_CMD << 30);
     g_byte_array_append(r, info, sizeof(info));
     g_byte_array_append(r, data, len);
-    g_queue_push_tail(&s->rsp, r);
+    wifi_usb_rsp_push(&s->wu, r);
 }
 
 /* A command for the MCU; a sequence number asks for an answer */
@@ -741,11 +694,7 @@ static void mt_data_out(Mt7601uState *s, const uint8_t *buf, size_t len)
             /* the hardware encrypts with the WCID's key: heard in clear */
             stw_le_p(f, fc & ~WIFI_FC_PROTECTED);
             trace_mt7601u_tx(fc, mpdu);
-            if (s->bcn && !memcmp(f + 10, s->bcn_bssid.a, 6)) {
-                wifi_client_receive(&s->client, f, mpdu);
-            } else if (s->channel == s->ap.channel) {
-                wifi_ap_receive(&s->ap, f, mpdu);
-            }
+            wifi_usb_tx(&s->wu, f, mpdu);
         }
         p += ROUND_UP(4 + n, 4);
     }
@@ -755,62 +704,16 @@ static void mt_data_out(Mt7601uState *s, const uint8_t *buf, size_t len)
  * The access point the chip runs: beacons on, and a beacon in BSS0's
  * buffer naming the chip as its BSS. Without one the client has nothing.
  */
-static void mt_ap_update(Mt7601uState *s)
+static void mt_ap_update(void *opaque)
 {
-    const uint8_t *f = s->regs + MT_BEACON0 + TXWI_LEN;
+    Mt7601uState *s = opaque;
     size_t len = TXWI_MPDU_LEN(mt_reg(s, MT_BEACON0 + 4));
-    /* the SSID leads the elements, after timestamp, interval, capability */
-    const size_t ie = WIFI_HDR_LEN + 12;
-    bool up = (mt_reg(s, MT_BCN_TIME_CFG) & BCN_TIME_CFG_BEACON_GEN) &&
-              len >= ie + 2 && len <= BEACON_BUF - TXWI_LEN &&
-              lduw_le_p(f) == WIFI_FC_MGMT(WIFI_STYPE_BEACON) &&
-              !memcmp(f + 10, f + 16, 6) && f[ie] == WIFI_EID_SSID &&
-              ie + 2 + f[ie + 1] <= len;
 
-    if (!s->client_nic) {
-        return;
+    if (len > BEACON_BUF - TXWI_LEN) {
+        len = 0;
     }
-    if (up && (!s->bcn || memcmp(s->bcn_bssid.a, f + 16, 6) ||
-               s->bcn_ssid_len != MIN(f[ie + 1], sizeof(s->bcn_ssid)) ||
-               memcmp(s->bcn_ssid, f + ie + 2, s->bcn_ssid_len))) {
-        const uint8_t *rsn = NULL;
-
-        memcpy(s->bcn_bssid.a, f + 16, 6);
-        s->bcn_ssid_len = MIN(f[ie + 1], sizeof(s->bcn_ssid));
-        memcpy(s->bcn_ssid, f + ie + 2, s->bcn_ssid_len);
-        for (size_t i = ie; i + 2 <= len && i + 2 + f[i + 1] <= len;
-             i += 2 + f[i + 1]) {
-            if (f[i] == WIFI_EID_RSN) {
-                rsn = f + i;
-                break;
-            }
-        }
-        wifi_client_bss(&s->client, s->bcn_bssid.a, s->bcn_ssid,
-                        s->bcn_ssid_len, rsn);
-    } else if (!up && s->bcn) {
-        wifi_client_bss(&s->client, NULL, NULL, 0, NULL);
-    }
-    s->bcn = up;
-}
-
-/* From the client, on the channel of the chip's own BSS */
-static void mt_client_deliver(void *opaque, const uint8_t *frame,
-                              size_t len, bool protected)
-{
-    Mt7601uState *s = opaque;
-
-    if (s->bcn) {
-        mt_rx_frame(s, frame, len, protected);
-    }
-}
-
-static void mt_beacon_tick(void *opaque)
-{
-    Mt7601uState *s = opaque;
-
-    mt_beacon(s);
-    mt_ap_update(s);
-    timer_mod(s->beacon, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + BEACON_MS);
+    wifi_usb_bss_update(&s->wu, s->regs + MT_BEACON0 + TXWI_LEN, len,
+                        mt_reg(s, MT_BCN_TIME_CFG) & BCN_TIME_CFG_BEACON_GEN);
 }
 
 static void mt_handle_control(USBDevice *dev, USBPacket *p, int request,
@@ -860,73 +763,45 @@ static void mt_handle_control(USBDevice *dev, USBPacket *p, int request,
     p->status = USB_RET_STALL;
 }
 
-/* What the host sends, until a short packet ends the transfer */
-static void mt_take(Mt7601uState *s, USBPacket *p, unsigned i)
+static void mt_out(void *opaque, unsigned ep, uint8_t *buf, size_t len)
 {
-    GByteArray *out = s->out[i];
-    size_t len = out->len;
+    Mt7601uState *s = opaque;
 
-    if (len + p->iov.size > OUT_MAX) {
-        g_byte_array_set_size(out, 0);
-        return;
-    }
-    g_byte_array_set_size(out, len + p->iov.size);
-    usb_packet_copy(p, out->data + len, p->iov.size);
-    if (p->iov.size % p->ep->max_packet_size == 0 && p->iov.size) {
-        return;
-    }
-    if (i) {
-        mt_data_out(s, out->data, out->len);
+    if (ep) {
+        mt_data_out(s, buf, len);
     } else {
-        mt_cmd_out(s, out->data, out->len);
+        mt_cmd_out(s, buf, len);
     }
-    g_byte_array_set_size(out, 0);
 }
 
-/* One queued unit a transfer, the zero-length end left to QEMU */
-static void mt_give(Mt7601uState *s, USBPacket *p, unsigned i, GQueue *q)
+static void mt_rx(void *opaque, const uint8_t *frame, size_t len,
+                  bool protected)
 {
-    size_t n;
-
-    if (!s->in[i]) {
-        s->in[i] = g_queue_pop_head(q);
-        s->in_off[i] = 0;
-        if (!s->in[i]) {
-            p->status = USB_RET_NAK;
-            return;
-        }
-        /* room again: what the netdevs held back may come */
-        if (q == &s->rx && g_queue_get_length(q) == RX_QUEUE_MAX - 1) {
-            qemu_flush_queued_packets(qemu_get_queue(s->nic));
-            if (s->client_nic) {
-                qemu_flush_queued_packets(qemu_get_queue(s->client_nic));
-            }
-        }
-    }
-    n = MIN(p->iov.size, s->in[i]->len - s->in_off[i]);
-    usb_packet_copy(p, s->in[i]->data + s->in_off[i], n);
-    s->in_off[i] += n;
-    if (s->in_off[i] == s->in[i]->len) {
-        g_clear_pointer(&s->in[i], g_byte_array_unref);
-    }
+    mt_rx_frame(opaque, frame, len, protected);
 }
+
+static const WifiUsbOps mt_ops = {
+    .rx = mt_rx,
+    .out = mt_out,
+    .tick = mt_ap_update,
+};
 
 static void mt_handle_data(USBDevice *dev, USBPacket *p)
 {
     Mt7601uState *s = MT7601U(dev);
 
     if (p->pid == USB_TOKEN_IN && p->ep->nr == EP_IN_DATA) {
-        mt_give(s, p, 0, &s->rx);
+        wifi_usb_in(&s->wu, p, 0);
         return;
     }
     if (p->pid == USB_TOKEN_IN && p->ep->nr == EP_IN_CMD) {
-        mt_give(s, p, 1, &s->rsp);
+        wifi_usb_in(&s->wu, p, 1);
         return;
     }
     if (p->pid == USB_TOKEN_OUT) {
         for (unsigned i = 0; i < EP_OUTS; i++) {
             if (p->ep->nr == mt_ep_out[i]) {
-                mt_take(s, p, i);
+                wifi_usb_out(&s->wu, p, i, OUT_MAX);
                 return;
             }
         }
@@ -934,173 +809,64 @@ static void mt_handle_data(USBDevice *dev, USBPacket *p)
     p->status = USB_RET_STALL;
 }
 
-static void mt_flush(Mt7601uState *s)
-{
-    GByteArray *u;
-
-    for (unsigned i = 0; i < EP_OUTS; i++) {
-        g_byte_array_set_size(s->out[i], 0);
-    }
-    for (unsigned i = 0; i < 2; i++) {
-        g_clear_pointer(&s->in[i], g_byte_array_unref);
-    }
-    while ((u = g_queue_pop_head(&s->rx))) {
-        g_byte_array_unref(u);
-    }
-    while ((u = g_queue_pop_head(&s->rsp))) {
-        g_byte_array_unref(u);
-    }
-}
-
 /* Power on: registers cleared, the MCU waiting for its firmware */
 static void mt_handle_reset(USBDevice *dev)
 {
     Mt7601uState *s = MT7601U(dev);
 
-    mt_flush(s);
+    wifi_usb_reset(&s->wu);
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->bbp, 0, sizeof(s->bbp));
     memset(s->rf, 0, sizeof(s->rf));
     mt_set_reg(s, MT_ASIC_VERSION, MT7601_ASIC_VERSION);
     mt_set_reg(s, MT_MAC_CSR0, MT7601_MAC_VERSION);
     mt_set_reg(s, MT_EFUSE_CTRL, EFUSE_CTRL_SEL);
-    s->channel = 1;
-    s->ptk_pn = s->gtk_pn = 0;
-    if (s->bcn) {
-        s->bcn = false;
-        wifi_client_bss(&s->client, NULL, NULL, 0, NULL);
-    }
 }
-
-static bool mt_can_receive(NetClientState *nc)
-{
-    Mt7601uState *s = qemu_get_nic_opaque(nc);
-
-    return g_queue_get_length(&s->rx) < RX_QUEUE_MAX;
-}
-
-static ssize_t mt_receive(NetClientState *nc, const uint8_t *buf,
-                          size_t size)
-{
-    Mt7601uState *s = qemu_get_nic_opaque(nc);
-
-    wifi_ap_net_receive(&s->ap, buf, size);
-    return size;
-}
-
-static NetClientInfo mt_net_info = {
-    .type = NET_CLIENT_DRIVER_NIC,
-    .size = sizeof(NICState),
-    .can_receive = mt_can_receive,
-    .receive = mt_receive,
-};
-
-static bool mt_client_can_receive(NetClientState *nc)
-{
-    Mt7601uState *s = qemu_get_nic_opaque(nc);
-
-    return wifi_client_can_receive(&s->client) &&
-           g_queue_get_length(&s->rx) < RX_QUEUE_MAX;
-}
-
-static ssize_t mt_client_receive(NetClientState *nc, const uint8_t *buf,
-                                 size_t size)
-{
-    Mt7601uState *s = qemu_get_nic_opaque(nc);
-
-    wifi_client_net_receive(&s->client, buf, size);
-    return size;
-}
-
-static NetClientInfo mt_client_net_info = {
-    .type = NET_CLIENT_DRIVER_NIC,
-    .size = sizeof(NICState),
-    .can_receive = mt_client_can_receive,
-    .receive = mt_client_receive,
-};
 
 static void mt_realize(USBDevice *dev, Error **errp)
 {
     Mt7601uState *s = MT7601U(dev);
-    DeviceState *d = DEVICE(dev);
 
     usb_desc_create_serial(dev);
     usb_desc_init(dev);
-    qemu_macaddr_default_if_unset(&s->conf.macaddr);
-    mt_efuse_program(s);
-    s->nic = qemu_new_nic(&mt_net_info, &s->conf,
-                          object_get_typename(OBJECT(d)), d->id,
-                          &d->mem_reentrancy_guard, s);
-    if (!wifi_ap_realize(&s->ap, s->nic, mt_deliver, s, errp)) {
-        qemu_del_nic(s->nic);
-        s->nic = NULL;
+    if (!wifi_usb_realize(&s->wu, DEVICE(dev), errp)) {
         return;
     }
-    if (s->client_conf.peers.ncs[0]) {
-        qemu_macaddr_default_if_unset(&s->client_conf.macaddr);
-        s->client_nic = qemu_new_nic(&mt_client_net_info, &s->client_conf,
-                                     object_get_typename(OBJECT(d)), NULL,
-                                     &d->mem_reentrancy_guard, s);
-        wifi_client_init(&s->client, s->client_nic,
-                         &s->client_conf.macaddr, mt_client_deliver, s);
-    }
+    mt_efuse_program(s);
     mt_handle_reset(dev);
-    timer_mod(s->beacon, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + BEACON_MS);
 }
 
 static void mt_unrealize(USBDevice *dev)
 {
-    Mt7601uState *s = MT7601U(dev);
-
-    timer_del(s->beacon);
-    if (s->client_nic) {
-        wifi_client_cleanup(&s->client);
-        qemu_del_nic(s->client_nic);
-        s->client_nic = NULL;
-    }
-    wifi_ap_unrealize(&s->ap);
-    qemu_del_nic(s->nic);
+    wifi_usb_unrealize(&MT7601U(dev)->wu);
 }
 
 static void mt_init(Object *obj)
 {
     Mt7601uState *s = MT7601U(obj);
 
-    for (unsigned i = 0; i < EP_OUTS; i++) {
-        s->out[i] = g_byte_array_new();
-    }
-    g_queue_init(&s->rx);
-    g_queue_init(&s->rsp);
-    s->beacon = timer_new_ms(QEMU_CLOCK_VIRTUAL, mt_beacon_tick, s);
+    wifi_usb_init(&s->wu, &mt_ops, s);
 }
 
 static void mt_finalize(Object *obj)
 {
-    Mt7601uState *s = MT7601U(obj);
-
-    mt_flush(s);
-    for (unsigned i = 0; i < EP_OUTS; i++) {
-        g_byte_array_unref(s->out[i]);
-    }
-    timer_free(s->beacon);
+    wifi_usb_finalize(&MT7601U(obj)->wu);
 }
 
 static const Property mt_props[] = {
-    DEFINE_NIC_PROPERTIES(Mt7601uState, conf),
-    DEFINE_PROP_STRING("ssid", Mt7601uState, ap.ssid),
-    DEFINE_PROP_STRING("psk", Mt7601uState, ap.psk),
-    DEFINE_PROP_UINT8("channel", Mt7601uState, ap.channel, 6),
-    DEFINE_PROP_MACADDR("bssid", Mt7601uState, ap.bssid),
-    DEFINE_PROP_NETDEV("client-netdev", Mt7601uState, client_conf.peers),
-    DEFINE_PROP_MACADDR("client-mac", Mt7601uState, client_conf.macaddr),
-    /* its portal takes a passphrase: the driver runs no open AP */
-    DEFINE_PROP_STRING("client-psk", Mt7601uState, client.psk),
+    DEFINE_NIC_PROPERTIES(Mt7601uState, wu.conf),
+    DEFINE_PROP_STRING("ssid", Mt7601uState, wu.ap.ssid),
+    DEFINE_PROP_STRING("psk", Mt7601uState, wu.ap.psk),
+    DEFINE_PROP_UINT8("channel", Mt7601uState, wu.ap.channel, 6),
+    DEFINE_PROP_MACADDR("bssid", Mt7601uState, wu.ap.bssid),
+    DEFINE_PROP_NETDEV("client-netdev", Mt7601uState, wu.client_conf.peers),
+    DEFINE_PROP_MACADDR("client-mac", Mt7601uState, wu.client_conf.macaddr),
+    DEFINE_PROP_STRING("client-psk", Mt7601uState, wu.client.psk),
 };
-
 
 static bool mt_client_needed(void *opaque)
 {
-    return ((Mt7601uState *)opaque)->client_nic != NULL;
+    return ((Mt7601uState *)opaque)->wu.client_nic != NULL;
 }
 
 static const VMStateDescription mt_client_vmstate = {
@@ -1109,37 +875,20 @@ static const VMStateDescription mt_client_vmstate = {
     .minimum_version_id = 1,
     .needed = mt_client_needed,
     .fields = (const VMStateField[]) {
-        VMSTATE_WIFI_CLIENT(client, Mt7601uState),
+        VMSTATE_WIFI_CLIENT(wu.client, Mt7601uState),
         VMSTATE_END_OF_LIST()
     },
 };
 
 static int mt_post_load(void *opaque, int version_id)
 {
-    Mt7601uState *s = opaque;
-
-    if (s->bcn_ssid_len > sizeof(s->bcn_ssid)) {
-        return -EINVAL;
-    }
-    for (int i = 0; i < 2; i++) {
-        if (s->in[i] && s->in_off[i] > s->in[i]->len) {
-            return -EINVAL;
-        }
-    }
-    /* frames the backend held for the old process are gone: let it flow */
-    qemu_flush_queued_packets(qemu_get_queue(s->nic));
-    if (s->client_nic) {
-        qemu_flush_queued_packets(qemu_get_queue(s->client_nic));
-    }
-    return 0;
+    return wifi_usb_post_load(&((Mt7601uState *)opaque)->wu);
 }
 
 /*
- * The register, BBP, RF and efuse files, the units queued for both IN
- * endpoints and the transfers part way through, the beacon timer, the
- * BSS the driver named, packet numbers, and the access point and client
- * state. Frames queued in the network backends are dropped, as a radio
- * drops what it cannot take.
+ * The register, BBP, RF and efuse files and the shared USB Wi-Fi state,
+ * flat and in the order the model had them before that state moved to
+ * wifi-usb.c, so a saved machine still loads
  */
 static const VMStateDescription mt_vmstate = {
     .name = TYPE_MT7601U,
@@ -1148,26 +897,26 @@ static const VMStateDescription mt_vmstate = {
     .post_load = mt_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_USB_DEVICE(parent_obj, Mt7601uState),
-        VMSTATE_TIMER_PTR(beacon, Mt7601uState),
+        VMSTATE_TIMER_PTR(wu.beacon, Mt7601uState),
         VMSTATE_UINT8_ARRAY(regs, Mt7601uState, MT_REG_SIZE),
         VMSTATE_UINT8_ARRAY(bbp, Mt7601uState, 256),
         VMSTATE_BUFFER_UNSAFE(rf, Mt7601uState, 0, RF_BANKS * RF_REGS),
         VMSTATE_UINT8_ARRAY(efuse, Mt7601uState, MT_EFUSE_SIZE),
-        VMSTATE_UINT8(channel, Mt7601uState),
-        VMSTATE_UINT64(ptk_pn, Mt7601uState),
-        VMSTATE_UINT64(gtk_pn, Mt7601uState),
-        VMSTATE_BOOL(bcn, Mt7601uState),
-        VMSTATE_UINT8_ARRAY(bcn_bssid.a, Mt7601uState, 6),
-        VMSTATE_UINT8_ARRAY(bcn_ssid, Mt7601uState, 32),
-        VMSTATE_UINT8(bcn_ssid_len, Mt7601uState),
-        VMSTATE_ARRAY(out, Mt7601uState, EP_OUTS, 0, vmstate_info_wifi_bytes,
+        VMSTATE_UINT8(wu.channel, Mt7601uState),
+        VMSTATE_UINT64(wu.ptk_pn, Mt7601uState),
+        VMSTATE_UINT64(wu.gtk_pn, Mt7601uState),
+        VMSTATE_BOOL(wu.bcn, Mt7601uState),
+        VMSTATE_UINT8_ARRAY(wu.bcn_bssid.a, Mt7601uState, 6),
+        VMSTATE_UINT8_ARRAY(wu.bcn_ssid, Mt7601uState, 32),
+        VMSTATE_UINT8(wu.bcn_ssid_len, Mt7601uState),
+        VMSTATE_ARRAY(wu.out, Mt7601uState, EP_OUTS, 0,
+                      vmstate_info_wifi_bytes, GByteArray *),
+        VMSTATE_WIFI_MSGQ(wu.rx, Mt7601uState),
+        VMSTATE_WIFI_MSGQ(wu.rsp, Mt7601uState),
+        VMSTATE_ARRAY(wu.in, Mt7601uState, 2, 0, vmstate_info_wifi_bytes,
                       GByteArray *),
-        VMSTATE_WIFI_MSGQ(rx, Mt7601uState),
-        VMSTATE_WIFI_MSGQ(rsp, Mt7601uState),
-        VMSTATE_ARRAY(in, Mt7601uState, 2, 0, vmstate_info_wifi_bytes,
-                      GByteArray *),
-        VMSTATE_UINT32_ARRAY(in_off, Mt7601uState, 2),
-        VMSTATE_WIFI_AP(ap, Mt7601uState),
+        VMSTATE_UINT32_ARRAY(wu.in_off, Mt7601uState, 2),
+        VMSTATE_WIFI_AP(wu.ap, Mt7601uState),
         VMSTATE_END_OF_LIST()
     },
     .subsections = (const VMStateDescription * const []) {
