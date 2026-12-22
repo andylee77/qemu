@@ -645,14 +645,33 @@ static void fsp_run(SStarFspState *s, int c0, int b0)
     fsp_update_irq(s);
 }
 
+/*
+ * End a fire that still waits for its outside bytes, with no done bit
+ * (not confirmed on silicon). The part is let go of, as at the end of a
+ * fire, unless software holds its chip select.
+ */
+static void fsp_abandon(SStarFspState *s)
+{
+    if (!s->outside_wait) {
+        return;
+    }
+    qemu_log_mask(LOG_GUEST_ERROR, "%s: fire given up, %u outside bytes "
+                  "short\n", TYPE_SSTAR_FSP, s->outside_left);
+    s->outside_wait = false;
+    s->outside_left = 0;
+    if (!sw_cs(s)) {
+        flash_select(s, false);
+    }
+}
+
 static void fsp_trigger(SStarFspState *s)
 {
     uint32_t osize = extract32(s->fsp[FSP_OUTSIDE_SIZE], 0, 12);
 
+    fsp_abandon(s);
     /* The register holds the byte count plus one */
     s->outside_left = (s->fsp[FSP_OUTSIDE_CTRL] & OUTSIDE_EN) && osize ?
                       osize - 1 : 0;
-    s->outside_wait = false;
     s->fsp[FSP_DONE] &= ~DONE_DONE;
     fsp_update_irq(s);
     /* not confirmed on silicon: a fire runs whatever CTRL bit 0 holds */
@@ -740,13 +759,22 @@ static void sstar_fsp_write_reg(void *opaque, hwaddr addr, uint64_t value,
         if (v & CTRL_RESET) {
             /*
              * Every known driver writes this bit before each program, and
-             * before it starts the BDMA channel that feeds it. So a channel
-             * held by now is left from a program given up. Not confirmed
-             * on silicon: that the write voids its bytes.
+             * before it starts the BDMA channel that feeds it. So a fire
+             * still waiting by now, or a channel still held, is left from
+             * a program given up. Not confirmed on silicon: that the
+             * write ends the fire and voids the channel's bytes.
              */
+            fsp_abandon(s);
             sstar_fsp_outside_claim(s);
         }
         fsp_update_irq(s);
+        return;
+    case FSP_OUTSIDE_CTRL:
+        s->fsp[r] = v;
+        if (!(v & OUTSIDE_EN)) {
+            /* The SDK's drivers do this last, after a failed program too */
+            fsp_abandon(s);
+        }
         return;
     default:
         s->fsp[r] = v;
