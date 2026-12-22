@@ -945,13 +945,16 @@ static void tcu_write(void *opaque, hwaddr offset, uint64_t val,
         tcu_update_all(s);
         return;
     case TCU_TFR:
+        if (s->flags_set_only) {
+            return;
+        }
         tcu_account_all(s, now);
         s->tfr = v & s->flags;
         tcu_update_all(s);
         return;
     case TCU_TFSR:
         tcu_account_all(s, now);
-        s->tfr |= v & s->flags;
+        s->tfr |= v & s->flags & ~(s->flags_set_only ? TCU_HFLAGW : 0);
         tcu_update_all(s);
         return;
     case TCU_TFCR:
@@ -960,6 +963,9 @@ static void tcu_write(void *opaque, hwaddr offset, uint64_t val,
         tcu_update_all(s);
         return;
     case TCU_TMR:
+        if (s->flags_set_only) {
+            return;
+        }
         tcu_account_all(s, now);
         s->tmr = v & s->flags;
         tcu_update_all(s);
@@ -1201,6 +1207,8 @@ static const VMStateDescription vmstate_tcu = {
  */
 static const Property tcu_properties[] = {
     DEFINE_PROP_UINT32("flags", IngenicTcuState, flags, 0x00ff80ff),
+    DEFINE_PROP_UINT32("channels", IngenicTcuState, channels_cfg, 0),
+    DEFINE_PROP_BOOL("flags-set-only", IngenicTcuState, flags_set_only, false),
     DEFINE_PROP_UINT32("tdfr-reset", IngenicTcuState, tdfr_reset, 0xffff),
     DEFINE_PROP_UINT32("tsr-reset", IngenicTcuState, tsr_reset, 0),
     DEFINE_PROP_UINT32("tcsr-mask", IngenicTcuState, tcsr_mask, 0xffff),
@@ -1228,7 +1236,14 @@ static void tcu_realize(DeviceState *dev, Error **errp)
     IngenicTcuState *s = INGENIC_TCU(dev);
 
     s->channels = ctz32(~s->flags);
-    if (!s->channels || s->channels > INGENIC_TCU_NUM_CHANNELS ||
+    if (s->channels_cfg) {
+        if (s->channels_cfg > s->channels) {
+            error_setg(errp, "channels %u: flags 0x%08" PRIx32 " has %u",
+                       s->channels_cfg, s->flags, s->channels);
+            return;
+        }
+        s->channels = s->channels_cfg;
+    } else if (!s->channels || s->channels > INGENIC_TCU_NUM_CHANNELS ||
         (s->flags & TCU_CHN_FLAGS) != (MAKE_64BIT_MASK(0, s->channels) *
                                        0x10001)) {
         error_setg(errp, "flags 0x%08" PRIx32 ": not 1 to %d channels",

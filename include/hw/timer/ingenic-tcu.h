@@ -92,7 +92,9 @@ struct IngenicTcuState {
     bool tcsr_bit11_stops;  /* a TCSR with bit 11 set does not count */
     bool tcsr_gated;        /* counts only with the extra enables set */
     bool chn_hold;          /* TCSR bit 23: no wrap, it stands at 0xffff */
-    unsigned channels;      /* those of its channels, from flags */
+    unsigned channels;      /* those of its channels, from flags or below */
+    uint32_t channels_cfg;  /* how many it has, 0: as many as flags has */
+    bool flags_set_only;    /* TFR and TMR take no write, TFSR not HFLAGW */
 
     CharFrontend trace;
     IngenicTcuChannel chn[INGENIC_TCU_NUM_CHANNELS];

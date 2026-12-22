@@ -47,6 +47,7 @@
 #define TCU_TFR         0x20
 #define TCU_OST_CNTL    0xe4
 #define TCU_OST_CSR     0xec
+#define TCU_TFSR        0x24
 #define TCU_TFCR        0x28
 #define TCU_TMR         0x30
 #define TCU_TMSR        0x34
@@ -77,6 +78,8 @@ typedef struct {
     const char *machine;
     const char *soc;            /* the device with the soc-variant property */
     uint32_t tmr;
+    unsigned channels;          /* 0: as many as tmr has */
+    bool set_only;              /* TFR and TMR take no direct write */
 } TcuCase;
 
 static const TcuCase cases[] = {
@@ -86,8 +89,9 @@ static const TcuCase cases[] = {
     { "t23n", "ingenic-t23", "ingenic-t31", 0x000f800f },
     { "t30x", "ingenic-t30", "ingenic-t31", 0x00ff80ff },
     { "t31x", "ingenic-t31", "ingenic-t31", 0x000f800f },
-    { "t32lq", "ingenic-t32", "ingenic-t31", 0x010f800f },
-    { "t32nq", "ingenic-t32", "ingenic-t31", 0x010f800f },
+    /* a T32LQ's TMR has the bits of eight channels, four of them there */
+    { "t32lq", "ingenic-t32", "ingenic-t31", 0x01ff80ff, 4, true },
+    { "t32nq", "ingenic-t32", "ingenic-t31", 0x01ff80ff, 4, true },
     /* the Pro is not measured: it keeps the model's eight */
     { "t32prozl", "ingenic-t32", "ingenic-t31", 0x01ff80ff },
     { "t40n", "ingenic-t40", "ingenic-t40", 0x00ff80ff },
@@ -100,7 +104,7 @@ static void test_case(const void *data)
     const TcuCase *c = data;
     QTestState *qts = qtest_initf("-machine %s -global %s.soc-variant=%s",
                                   c->machine, c->soc, c->part);
-    unsigned channels = ctz32(~c->tmr);
+    unsigned channels = c->channels ? c->channels : ctz32(~c->tmr);
 
     g_assert_cmphex(qtest_readl(qts, TCU + TCU_TMR), ==, c->tmr);
     qtest_writel(qts, TCU + TCU_TMCR, 0xffffffff);
@@ -130,6 +134,21 @@ static void test_case(const void *data)
     qtest_writel(qts, TCU + TCU_TSCR, 0xff);
     g_assert_cmphex(qtest_readl(qts, TCU + TCU_TSR) & 0xff, ==, 0);
 
+    if (c->set_only) {
+        /* read at a U-Boot prompt: only TMSR moves TMR, only TFSR sets TFR */
+        qtest_writel(qts, TCU + TCU_TMR, 0);
+        g_assert_cmphex(qtest_readl(qts, TCU + TCU_TMR), ==, c->tmr);
+        qtest_writel(qts, TCU + TCU_TMCR, 0xffffffff);
+        qtest_writel(qts, TCU + TCU_TMR, 0xffffffff);
+        g_assert_cmphex(qtest_readl(qts, TCU + TCU_TMR), ==, 0);
+        qtest_writel(qts, TCU + TCU_TMSR, 0xffffffff);
+        qtest_writel(qts, TCU + TCU_TFSR, 0xffffffff);
+        g_assert_cmphex(qtest_readl(qts, TCU + TCU_TFR), ==,
+                        c->tmr & ~(1u << 24));
+        qtest_writel(qts, TCU + TCU_TFR, 0);
+        g_assert_cmphex(qtest_readl(qts, TCU + TCU_TFR), ==,
+                        c->tmr & ~(1u << 24));
+    }
     qtest_writel(qts, TCU + TCU_TFCR, 0xffffffff);
     qtest_writel(qts, TCU + TCU_TSCR, 1u << 16);
     qtest_writel(qts, TCU + 0x0c, 0x1a | 1 << 10);     /* WDT TCSR */

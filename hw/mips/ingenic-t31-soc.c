@@ -1872,8 +1872,9 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
      * the low 16 bytes at higher priority.
      */
     /*
-     * TMR's reset as a T10L, T20X, T23N, T31X and T32LQ read it: all five
-     * have channels 0 to 3 only. The T33's is unmeasured.
+     * TMR's reset as a T10L, T20X, T23N, T31X and T32LQ read it: the first
+     * four have channels 0 to 3 only and TMR has no bits for the rest. The
+     * T33's is unmeasured.
      */
     switch (extract32(s->harb0_cpuid, 12, 16)) {
     case 0x0005:        /* T10 */
@@ -1892,13 +1893,18 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
     case 0x0032:
         /*
          * A T32LQ has channels 0 to 3 only: 4 to 7 read 0, drop writes and
-         * their TSR bits cannot be set. The other revision 4 grades are
-         * taken to share its die; the T32 Pro (revision 5) is unmeasured
-         * and keeps eight
+         * their TSR bits cannot be set. Its TMR still reads 0x01ff80ff
+         * out of reset and TMSR/TMCR move all eight channels' bits and
+         * bit 24, TFSR sets the eight channels' flags, but TFR and TMR
+         * take no direct write and TFSR does not set bit 24 (read at a
+         * U-Boot prompt). The other revision 4 grades are taken to share
+         * its die; the T32 Pro (revision 5) is unmeasured and keeps eight
          */
-        qdev_prop_set_uint32(DEVICE(&s->tcu), "flags",
-                             (s->harb0_cpuid & 0xf) == 5 ? 0x01ff80ff :
-                                                           0x010f800f);
+        qdev_prop_set_uint32(DEVICE(&s->tcu), "flags", 0x01ff80ff);
+        if ((s->harb0_cpuid & 0xf) != 5) {
+            qdev_prop_set_uint32(DEVICE(&s->tcu), "channels", 4);
+            qdev_prop_set_bit(DEVICE(&s->tcu), "flags-set-only", true);
+        }
         qdev_prop_set_uint32(DEVICE(&s->tcu), "tdfr-reset", 0);
         /* a T32LQ's channels count only with TCSR's extra enable bits */
         qdev_prop_set_uint32(DEVICE(&s->tcu), "tcsr-mask", 0x00fffffc);
