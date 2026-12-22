@@ -2604,9 +2604,10 @@ static bool inter_zero(const H264Enc *e, int mbx, int mby, int qp)
                               _mm_unpacklo_epi64(
                                   _mm_shuffle_epi32(lo, 0xdd),
                                   _mm_shuffle_epi32(hi, 0xdd)));
-            for (int bx = 0; bx < 4; bx++) {
-                col[4 * bx] = _mm_cvtsi128_si32(_mm_srli_si128(q, 4 * bx));
-            }
+            col[0] = _mm_cvtsi128_si32(q);
+            col[4] = _mm_cvtsi128_si32(_mm_srli_si128(q, 4));
+            col[8] = _mm_cvtsi128_si32(_mm_srli_si128(q, 8));
+            col[12] = _mm_cvtsi128_si32(_mm_srli_si128(q, 12));
         }
 #else
         for (int y = 0; y < 4; y++, s += e->w, r += e->w) {
