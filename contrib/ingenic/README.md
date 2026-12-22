@@ -1376,7 +1376,7 @@ OTG port, with `port=1` so no hub comes between:
 | `atbm6012b`, `atbm6012bx`, `atbm6032`, `atbm6132u` | USB | same names |
 | `atbm6062u`, `atbm6062cu`, `atbm6132cu`, `atbm6132cu-6162` | USB | same names (Wi-Fi 6 driver) |
 | `mt7601u` | USB | mt7601u, mt7601sta (MediaTek's STA driver; cameras named mt7601, mt7601u, mt7601sta) |
-| `rt5370` | USB | rt2800usb (the in-tree rt2x00 driver, thingino's wifi-rt5370; cameras named rt5370), station mode with the chip's hardware CCMP keys |
+| `rt5370` | USB | rt2800usb (the in-tree rt2x00 driver, thingino's wifi-rt5370; cameras named rt5370), station mode with the chip's hardware CCMP keys; the 3.10 driver's "TX status timeout" lines under load are its 100 ms limit on a busy CPU, no frame is lost |
 | `rtl8189fs`, `rtl8189es`, `rtl8192fs` | SDIO | rtl8189fs, rtl8189es, rtl8192fs (cameras named rtl8189ftv, rtl8189etv) |
 | `rtl8188fu` | USB | rtl8188fu (cameras named rtl8188ftv) |
 | `rtl8188eu` | USB | rtl8188eus (cameras named rtl8188eu, rtl8188eus) |

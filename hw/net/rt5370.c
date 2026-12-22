@@ -183,9 +183,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(Rt5370State, RT5370)
 /*
  * TX_STA_FIFO "is implemented as FIFO with 16 entries in the HW" and drops
  * further results when full (rt2800.h), which the driver reports as a TX
- * status timeout after two seconds. The chip's air time keeps the host
- * from getting that far ahead; nothing paces this model, so a full FIFO
- * holds the host's bulk OUT back (a NAK) until the driver has read a result
+ * status timeout. The chip's air time keeps the host from getting that far
+ * ahead; nothing paces this model, so a full FIFO holds the host's bulk OUT
+ * back (a NAK) until the driver has read a result.
+ *
+ * The 3.10 driver also prints "TX status timeout" with nothing lost: it
+ * looks at the oldest frame on every empty read and gives it 100 ms, even
+ * when that frame's result is already in its own queue behind a work item
+ * the busy CPU has not got to. Mainline waits 2 s (adf26a356f13).
  */
 #define TXSTA_MAX               16
 
