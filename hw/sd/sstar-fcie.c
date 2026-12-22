@@ -29,7 +29,7 @@
  *   0x3F  FCIE_RST: bit 0 soft reset, active low; bits 3:1 read 1 while
  *         it is held
  *
- * Setting JOB_START runs the job at once. With CMD_EN the token's
+ * Setting JOB_START runs the job. With CMD_EN the token's
  * command (byte 0 & 0x3F, the argument in bytes 1-4, MSB first) goes to
  * the card; its response comes back in the CFIFO from byte 1, with the
  * command index (R1) or 0x3F (R2) in byte 0, and CMD_END sets; no
@@ -40,10 +40,30 @@
  * DATA_END sets. JOB_START then reads 0 again. The interrupt is high
  * while an event and its enable are both set.
  *
+ * The first JOB_SLICE bytes move in the write that starts the job, the
+ * rest a slice at a time from a timer, JOB_START reading 1 until the last.
+ * So a short job is over at once and a long one never holds the machine.
+ * Two bounds on a job:
+ *  - JOB_MAX, the bytes: JOB_BLK_CNT is 16 bits, and no driver's block is
+ *    over 512 bytes. Linux and U-Boot ask for 1024 blocks at most.
+ *  - ADMA_MAX, the table's entries: the 128 the vendor's Linux driver
+ *    allocates and gives the MMC core as its segment limit.
+ * A job past either, one the card has no more data or room for (its end
+ * passed, the card taken out), and a table with no last entry end with the
+ * data timeout of their direction, ERR_STS and DATA_END. What the chip does
+ * past the two bounds is not confirmed on silicon.
+ *
+ * The job keeps the address and length it started with. It is given up,
+ * with no DATA_END, by a write of SD_CTL with JOB_START clear or by the
+ * soft reset, the two steps of the vendor driver's error path (not
+ * confirmed on silicon). A write that leaves JOB_START set lets it run.
+ *
  * BUSY_DET_ON watches DAT0 and sets BUSY_END once the card is not busy.
- * It works with a job, or set on its own after one: a driver sends an
- * R1b command, takes its CMD_END, and only then sets BUSY_DET_ON to wait
- * for the card. The card here is never busy, so BUSY_END sets at once.
+ * It works with a job, or set on its own after one: a driver sends
+ * an R1b command, takes its CMD_END, and only then sets BUSY_DET_ON to wait
+ * for the card. The card here is never busy, so
+ * BUSY_END sets as the job ends, or at once with none running. A command
+ * with no response does not set it.
  *
  * The CIFD path is not modelled. Card detect is the cdz output, low
  * while a card is in. Bus addresses are CPU addresses less 0x20000000.
@@ -51,6 +71,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/units.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
 #include "hw/core/irq.h"
@@ -59,6 +80,7 @@
 #include "hw/sd/sstar-fcie.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
+#include "system/block-backend.h"
 #include "system/dma.h"
 
 #define R_MIE_EVENT     0x00
@@ -109,7 +131,16 @@
 
 #define ADMA_ENTRY      16
 #define ADMA_END        BIT(0)
-#define ADMA_MAX        1024
+#define ADMA_MAX        128
+
+#define BLOCK           512
+#define JOB_MAX         (0xffff * BLOCK)
+/* A slice takes a few milliseconds at most; the pause lets the CPU in */
+#define JOB_SLICE       (16 * KiB)
+#define JOB_PAUSE_NS    (50 * SCALE_US)
+
+#define SDSC_MAX        (2 * GiB)       /* above it, commands address blocks */
+#define NO_CARD_END     UINT64_MAX
 
 static void fcie_update_irq(SStarFcieState *s)
 {
@@ -128,6 +159,39 @@ static void cfifo_put(SStarFcieState *s, int i, uint8_t v)
     *r = deposit32(*r, (i & 1) * 8, 8, v);
 }
 
+/*
+ * The card's bytes from where a read or write command starts to its end.
+ * The SD bus does not say when a transfer of several blocks runs past the
+ * end: the card model goes on taking bytes and giving zeroes. The real card
+ * stops, and the host times out.
+ */
+static uint64_t fcie_card_left(SStarFcieState *s, const SDRequest *req)
+{
+    BusChild *kid = QTAILQ_FIRST(&BUS(&s->sdbus)->children);
+    BlockBackend *blk = kid ? blk_by_dev(kid->child) : NULL;
+    int64_t size = blk ? blk_getlength(blk) : -1;
+    uint64_t start = req->arg;
+
+    switch (req->cmd) {
+    case 13:    /* SEND_STATUS, which leaves a transfer as it is */
+        return s->card_left;
+    case 17:    /* READ_SINGLE_BLOCK */
+    case 18:    /* READ_MULTIPLE_BLOCK */
+    case 24:    /* WRITE_BLOCK */
+    case 25:    /* WRITE_MULTIPLE_BLOCK */
+        break;
+    default:
+        return NO_CARD_END;
+    }
+    if (size < 0) {
+        return NO_CARD_END;
+    }
+    if (size > SDSC_MAX) {
+        start *= BLOCK;
+    }
+    return start < size ? size - start : 0;
+}
+
 /* Returns false if the card did not answer */
 static bool fcie_command(SStarFcieState *s)
 {
@@ -140,6 +204,7 @@ static bool fcie_command(SStarFcieState *s)
     };
     size_t len = sdbus_do_command(&s->sdbus, &req, resp, sizeof(resp));
 
+    s->card_left = fcie_card_left(s, &req);
     if (!len && (want || (s->regs[R_SD_CTL] & CTL_RSP_EN))) {
         s->regs[R_SD_STS] |= STS_CMD_NORSP;
         return false;
@@ -151,103 +216,164 @@ static bool fcie_command(SStarFcieState *s)
     return true;
 }
 
-/* One segment between the card and DRAM; false on an error */
-static bool fcie_segment(SStarFcieState *s, uint64_t addr, uint32_t len,
-                         bool to_card)
+static void fcie_data_error(SStarFcieState *s)
 {
-    uint8_t buf[512];
+    s->regs[R_SD_STS] |= s->to_card ? STS_DAT_WR_TOUT : STS_DAT_RD_TOUT;
+}
 
-    addr += s->dram_base;
-    while (len) {
-        uint32_t n = MIN(len, sizeof(buf));
+/* The job is over: its last events, and JOB_START reads 0 */
+static void fcie_job_end(SStarFcieState *s, uint16_t ev)
+{
+    s->running = false;
+    timer_del(&s->timer);
+    if ((s->regs[R_SD_CTL] & CTL_CMD_EN) &&
+        (s->regs[R_SD_CTL] & CTL_BUSY_DET_ON)) {
+        /* The card is never busy: not confirmed on silicon */
+        ev |= EV_BUSY_END;
+    }
+    if (s->regs[R_SD_STS] & STS_ERRORS) {
+        ev |= EV_ERR_STS;
+    }
+    s->regs[R_SD_CTL] &= ~CTL_JOB_START;
+    s->regs[R_MIE_EVENT] |= ev;
+    fcie_update_irq(s);
+}
 
-        if (to_card) {
-            if (!sdbus_receive_ready(&s->sdbus)) {
-                s->regs[R_SD_STS] |= STS_DAT_WR_TOUT;
-                return false;
-            }
-            dma_memory_read(&address_space_memory, addr, buf, n,
-                            MEMTXATTRS_UNSPECIFIED);
-            sdbus_write_data(&s->sdbus, buf, n);
-        } else {
-            if (!sdbus_data_ready(&s->sdbus)) {
-                s->regs[R_SD_STS] |= STS_DAT_RD_TOUT;
-                return false;
-            }
-            sdbus_read_data(&s->sdbus, buf, n);
-            dma_memory_write(&address_space_memory, addr, buf, n,
-                             MEMTXATTRS_UNSPECIFIED);
-        }
-        addr += n;
-        len -= n;
+static void fcie_job_drop(SStarFcieState *s)
+{
+    s->running = false;
+    timer_del(&s->timer);
+}
+
+/* On to the next segment of the table; false when there is none */
+static bool fcie_adma_next(SStarFcieState *s)
+{
+    uint32_t e[4];
+
+    if (s->adma_last) {
+        return false;
+    }
+    if (s->adma_entry == ADMA_MAX) {
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: ADMA table with no last entry\n",
+                      TYPE_SSTAR_FCIE);
+        fcie_data_error(s);
+        return false;
+    }
+    dma_memory_read(&address_space_memory,
+                    s->dram_base + s->adma_table +
+                    s->adma_entry * ADMA_ENTRY, e, sizeof(e),
+                    MEMTXATTRS_UNSPECIFIED);
+    s->adma_entry++;
+    s->adma_last = le32_to_cpu(e[0]) & ADMA_END;
+    s->seg_addr = le32_to_cpu(e[1]);
+    s->seg_len = le32_to_cpu(e[2]);
+    return true;
+}
+
+/* Up to a block between the card and DRAM; false on an error */
+static bool fcie_block(SStarFcieState *s, uint32_t *moved)
+{
+    uint8_t buf[BLOCK];
+    uint64_t addr = s->dram_base + s->seg_addr;
+    uint32_t n = MIN(s->seg_len, BLOCK);
+
+    if (s->job_left < n) {
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: a job of over %u bytes\n",
+                      TYPE_SSTAR_FCIE, JOB_MAX);
+        return false;
+    }
+    n = MIN(n, s->card_left);
+    if (!n || !(s->to_card ? sdbus_receive_ready(&s->sdbus) :
+                             sdbus_data_ready(&s->sdbus))) {
+        return false;
+    }
+    s->seg_addr += n;
+    s->seg_len -= n;
+    s->job_left -= n;
+    if (s->card_left != NO_CARD_END) {
+        s->card_left -= n;
+    }
+    *moved = n;
+    if (s->to_card) {
+        dma_memory_read(&address_space_memory, addr, buf, n,
+                        MEMTXATTRS_UNSPECIFIED);
+        sdbus_write_data(&s->sdbus, buf, n);
+    } else {
+        sdbus_read_data(&s->sdbus, buf, n);
+        dma_memory_write(&address_space_memory, addr, buf, n,
+                         MEMTXATTRS_UNSPECIFIED);
     }
     return true;
 }
 
-static void fcie_data(SStarFcieState *s)
+/* The job's next slice, and the timer for the one after it */
+static void fcie_data_run(void *opaque)
 {
-    bool to_card = s->regs[R_SD_CTL] & CTL_JOB_DIR;
-    uint64_t addr = s->regs[R_DMA_ADDR_L] |
+    SStarFcieState *s = opaque;
+
+    for (uint32_t done = 0, n = 0; s->running; done += n) {
+        n = 0;
+        if (!s->seg_len) {
+            if (!s->adma || !fcie_adma_next(s)) {
+                fcie_job_end(s, EV_DATA_END);
+            }
+        } else if (done >= JOB_SLICE) {
+            timer_mod(&s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      JOB_PAUSE_NS);
+            return;
+        } else if (!fcie_block(s, &n)) {
+            fcie_data_error(s);
+            fcie_job_end(s, EV_DATA_END);
+        }
+    }
+}
+
+static void fcie_data_start(SStarFcieState *s)
+{
+    uint32_t addr = s->regs[R_DMA_ADDR_L] |
                     (uint32_t)s->regs[R_DMA_ADDR_H] << 16;
     uint32_t len = s->regs[R_DMA_LEN_L] |
                    (uint32_t)s->regs[R_DMA_LEN_H] << 16;
 
+    s->to_card = s->regs[R_SD_CTL] & CTL_JOB_DIR;
     if (s->regs[R_SD_MODE] & MODE_DEST_R2N) {
         qemu_log_mask(LOG_UNIMP, "%s: data through the CIFD buffer\n",
                       TYPE_SSTAR_FCIE);
-        s->regs[R_SD_STS] |= to_card ? STS_DAT_WR_TOUT : STS_DAT_RD_TOUT;
+        fcie_data_error(s);
+        fcie_job_end(s, EV_DATA_END);
         return;
     }
-    if (!(s->regs[R_SD_CTL] & CTL_ADMA_EN)) {
-        if (!len) {
-            len = s->regs[R_JOB_BLK_CNT] * s->regs[R_BLK_SIZE];
-        }
-        fcie_segment(s, addr, len, to_card);
-        return;
+    s->adma = s->regs[R_SD_CTL] & CTL_ADMA_EN;
+    s->adma_table = addr;
+    s->adma_entry = 0;
+    s->adma_last = false;
+    s->seg_addr = addr;
+    s->seg_len = 0;
+    if (!s->adma) {
+        s->seg_len = len ?: s->regs[R_JOB_BLK_CNT] * s->regs[R_BLK_SIZE];
     }
-    for (int i = 0; i < ADMA_MAX; i++) {
-        uint32_t e[4];
-
-        dma_memory_read(&address_space_memory,
-                        addr + i * ADMA_ENTRY + s->dram_base, e, sizeof(e),
-                        MEMTXATTRS_UNSPECIFIED);
-        if (!fcie_segment(s, le32_to_cpu(e[1]), le32_to_cpu(e[2]),
-                          to_card) ||
-            (le32_to_cpu(e[0]) & ADMA_END)) {
-            return;
-        }
-    }
-    qemu_log_mask(LOG_GUEST_ERROR, "%s: ADMA table with no last entry\n",
-                  TYPE_SSTAR_FCIE);
+    s->job_left = JOB_MAX;
+    s->running = true;
+    fcie_data_run(s);
 }
 
 static void fcie_job(SStarFcieState *s)
 {
     uint16_t ctl = s->regs[R_SD_CTL];
-    uint16_t ev = 0;
 
     if (ctl & CTL_CMD_EN) {
+        s->regs[R_MIE_EVENT] |= EV_CMD_END;
         if (!fcie_command(s)) {
-            ev = EV_CMD_END | EV_ERR_STS;
-            goto done;
-        }
-        ev |= EV_CMD_END;
-        /* The card is never busy: not confirmed on silicon */
-        if (ctl & CTL_BUSY_DET_ON) {
-            ev |= EV_BUSY_END;
+            s->regs[R_MIE_EVENT] |= EV_ERR_STS;
+            s->regs[R_SD_CTL] &= ~CTL_JOB_START;
+            return;
         }
     }
     if (ctl & CTL_DTRX_EN) {
-        fcie_data(s);
-        ev |= EV_DATA_END;
+        fcie_data_start(s);
+    } else {
+        fcie_job_end(s, 0);
     }
-    if (s->regs[R_SD_STS] & STS_ERRORS) {
-        ev |= EV_ERR_STS;
-    }
-done:
-    s->regs[R_SD_CTL] &= ~CTL_JOB_START;
-    s->regs[R_MIE_EVENT] |= ev;
-    fcie_update_irq(s);
 }
 
 static uint64_t fcie_read(void *opaque, hwaddr addr, unsigned size)
@@ -286,10 +412,22 @@ static void fcie_write(void *opaque, hwaddr addr, uint64_t value,
     case R_SD_CTL:
         s->regs[r] = v;
         if (v & CTL_JOB_START) {
-            fcie_job(s);
-        } else if (set & CTL_BUSY_DET_ON) {
+            if (!s->running) {
+                fcie_job(s);
+            }
+            break;
+        }
+        fcie_job_drop(s);
+        if (set & CTL_BUSY_DET_ON) {
             /* The card is never busy: not confirmed on silicon */
             s->regs[R_MIE_EVENT] |= EV_BUSY_END;
+        }
+        break;
+    case R_FCIE_RST:
+        s->regs[r] = v;
+        if (!(v & RST_SOFT) && s->running) {
+            fcie_job_drop(s);
+            s->regs[R_SD_CTL] &= ~CTL_JOB_START;
         }
         break;
     default:
@@ -322,6 +460,8 @@ static void sstar_fcie_reset_hold(Object *obj, ResetType type)
 
     /* not confirmed on silicon: every register resets to 0 */
     memset(s->regs, 0, sizeof(s->regs));
+    fcie_job_drop(s);
+    s->card_left = NO_CARD_END;
     qemu_irq_lower(s->irq);
 }
 
@@ -350,14 +490,43 @@ static void sstar_fcie_init(Object *obj)
     sysbus_init_mmio(sbd, &s->iomem);
     sysbus_init_irq(sbd, &s->irq);
     qdev_init_gpio_out_named(DEVICE(obj), &s->cdz, "cdz", 1);
+    timer_init_ns(&s->timer, QEMU_CLOCK_VIRTUAL, fcie_data_run, s);
+}
+
+static void sstar_fcie_finalize(Object *obj)
+{
+    timer_del(&SSTAR_FCIE(obj)->timer);
+}
+
+static int sstar_fcie_post_load(void *opaque, int version_id)
+{
+    SStarFcieState *s = opaque;
+
+    if (s->adma_entry > ADMA_MAX || s->job_left > JOB_MAX ||
+        s->running != timer_pending(&s->timer)) {
+        return -EINVAL;
+    }
+    return 0;
 }
 
 static const VMStateDescription vmstate_sstar_fcie = {
     .name = TYPE_SSTAR_FCIE,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
+    .post_load = sstar_fcie_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(regs, SStarFcieState, SSTAR_FCIE_NUM_REGS),
+        VMSTATE_UINT64(card_left, SStarFcieState),
+        VMSTATE_TIMER(timer, SStarFcieState),
+        VMSTATE_BOOL(running, SStarFcieState),
+        VMSTATE_BOOL(to_card, SStarFcieState),
+        VMSTATE_BOOL(adma, SStarFcieState),
+        VMSTATE_BOOL(adma_last, SStarFcieState),
+        VMSTATE_UINT32(adma_table, SStarFcieState),
+        VMSTATE_UINT32(adma_entry, SStarFcieState),
+        VMSTATE_UINT32(seg_addr, SStarFcieState),
+        VMSTATE_UINT32(seg_len, SStarFcieState),
+        VMSTATE_UINT32(job_left, SStarFcieState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -392,6 +561,7 @@ static const TypeInfo sstar_fcie_types[] = {
         .parent = TYPE_SYS_BUS_DEVICE,
         .instance_size = sizeof(SStarFcieState),
         .instance_init = sstar_fcie_init,
+        .instance_finalize = sstar_fcie_finalize,
         .class_init = sstar_fcie_class_init,
     }, {
         .name = TYPE_SSTAR_FCIE_BUS,

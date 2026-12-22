@@ -1,0 +1,62 @@
+/*
+ * Saving a SigmaStar Infinity6C machine under qtest and loading it again
+ *
+ * Copyright (c) 2026 andylee77 <andylee77@users.noreply.github.com>
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#ifndef SIGMASTAR_I6C_MIGRATE_H
+#define SIGMASTAR_I6C_MIGRATE_H
+
+#include "libqtest.h"
+#include "qobject/qdict.h"
+
+static inline void i6c_wait_status(QTestState *qts, const char *cmd,
+                                   const char *want)
+{
+    for (int i = 0; i < 6000; i++) {
+        QDict *rsp = qtest_qmp(qts, "{ 'execute': %s }", cmd);
+        const char *st = qdict_get_try_str(qdict_get_qdict(rsp, "return"),
+                                           "status");
+        bool done = st && !strcmp(st, want);
+
+        g_assert_false(st && !strcmp(st, "failed"));
+        qobject_unref(rsp);
+        if (done) {
+            return;
+        }
+        g_usleep(10000);
+    }
+    g_assert_not_reached();
+}
+
+/*
+ * Save @src, end it, and start a machine with @args that loads what it
+ * saved. qtest's virtual clock starts at 0 in the new one: a timer the old
+ * one had set at t comes when the new one is stepped to t.
+ */
+static inline QTestState *i6c_migrate(QTestState *src, const char *args)
+{
+    g_autofree char *path = NULL;
+    g_autofree char *uri = NULL;
+    QTestState *dst;
+    int fd = g_file_open_tmp("sigmastar-i6c-XXXXXX", &path, NULL);
+
+    g_assert(fd >= 0);
+    close(fd);
+    uri = g_strdup_printf("file:%s", path);
+    qtest_qmp_assert_success(src, "{ 'execute': 'stop' }");
+    qtest_qmp_assert_success(src, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': %s } }", uri);
+    i6c_wait_status(src, "query-migrate", "completed");
+    qtest_quit(src);
+
+    dst = qtest_initf("%s -incoming %s", args, uri);
+    i6c_wait_status(dst, "query-status", "paused");
+    qtest_qmp_assert_success(dst, "{ 'execute': 'cont' }");
+    unlink(path);
+    return dst;
+}
+
+#endif /* SIGMASTAR_I6C_MIGRATE_H */

@@ -16,10 +16,16 @@
  * ends as the vendor driver ends it: CMD12 by itself, then the busy
  * detection turned on, which raises BUSY_END. With no card, the pad
  * reads high and a command ends with CMD_NORSP and ERR_STS.
+ *
+ * A long job goes on after the write that starts it, up to its DATA_END;
+ * a reset, a new job and a migration may come in the middle. One that runs
+ * past the card's end, an ADMA table with no last entry in its 128 and a
+ * job of over 65535 blocks end with the data timeout.
  */
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "sigmastar-i6c-migrate.h"
 
 #define RIU                 0x1F000000
 #define REG(bank, r)        (RIU + (bank) * 0x200 + (r) * 4)
@@ -55,12 +61,15 @@
 #define CTL_ADMA_EN         0x0020
 #define CTL_JOB_START       0x0040
 #define CTL_BUSY_DET_ON     0x0100
+#define STS_DAT_WR_TOUT     0x0004
 #define STS_CMD_NORSP       0x0008
+#define STS_DAT_RD_TOUT     0x0020
+#define STS_ERRORS          0x003f
 #define STS_DAT0            0x0100
 
 #define DRAM                0x20000000
 #define BUF                 0x00400000      /* bus addresses */
-#define ADMA_TABLE          0x00410000
+#define ADMA_TABLE          0x00600000
 #define CARD_SIZE           (1 * 1024 * 1024)
 #define BLK                 512
 
@@ -82,13 +91,33 @@ static QTestState *sd_start(bool card)
     return qts;
 }
 
+static void sd_dma(QTestState *qts, uint32_t addr, uint32_t len,
+                   uint16_t blocks)
+{
+    qtest_writew(qts, FCIE(DMA_ADDR_L), addr & 0xffff);
+    qtest_writew(qts, FCIE(DMA_ADDR_H), addr >> 16);
+    qtest_writew(qts, FCIE(DMA_LEN_L), len & 0xffff);
+    qtest_writew(qts, FCIE(DMA_LEN_H), len >> 16);
+    qtest_writew(qts, FCIE(JOB_BLK_CNT), blocks);
+    qtest_writew(qts, FCIE(BLK_SIZE), BLK);
+}
+
+static void adma_entry(QTestState *qts, int i, uint32_t addr, uint32_t len,
+                       bool last)
+{
+    qtest_writel(qts, DRAM + ADMA_TABLE + i * 16, last);
+    qtest_writel(qts, DRAM + ADMA_TABLE + i * 16 + 4, addr);
+    qtest_writel(qts, DRAM + ADMA_TABLE + i * 16 + 8, len);
+    qtest_writel(qts, DRAM + ADMA_TABLE + i * 16 + 12, 0);
+}
+
 static uint8_t cfifo_byte(QTestState *qts, int i)
 {
     return qtest_readw(qts, FCIE(CFIFO + i / 2)) >> ((i & 1) * 8);
 }
 
-/* One job; returns MIE_EVENT, then clears it */
-static uint16_t sd_job(QTestState *qts, int cmd, uint32_t arg, int rsp,
+/* One job, which may go on after this; returns MIE_EVENT, then clears it */
+static uint16_t sd_job_start(QTestState *qts, int cmd, uint32_t arg, int rsp,
                        uint16_t ctl)
 {
     uint16_t ev;
@@ -101,7 +130,36 @@ static uint16_t sd_job(QTestState *qts, int cmd, uint32_t arg, int rsp,
                  (rsp ? CTL_RSP_EN : 0));
     qtest_writew(qts, FCIE(SD_CTL), ctl | CTL_CMD_EN |
                  (rsp ? CTL_RSP_EN : 0) | CTL_JOB_START);
-    g_assert_cmphex(qtest_readw(qts, FCIE(SD_CTL)) & CTL_JOB_START, ==, 0);
+    ev = qtest_readw(qts, FCIE(MIE_EVENT));
+    qtest_writew(qts, FCIE(MIE_EVENT), ev);
+    return ev;
+}
+
+static bool sd_running(QTestState *qts)
+{
+    return qtest_readw(qts, FCIE(SD_CTL)) & CTL_JOB_START;
+}
+
+/* One job, over at once */
+static uint16_t sd_job(QTestState *qts, int cmd, uint32_t arg, int rsp,
+                       uint16_t ctl)
+{
+    uint16_t ev = sd_job_start(qts, cmd, arg, rsp, ctl);
+
+    g_assert_false(sd_running(qts));
+    return ev;
+}
+
+/* The rest of a long job; returns MIE_EVENT, then clears it */
+static uint16_t sd_job_wait(QTestState *qts)
+{
+    uint16_t ev;
+
+    for (int i = 0; sd_running(qts); i++) {
+        g_assert_cmphex(qtest_readw(qts, FCIE(MIE_EVENT)), ==, 0);
+        g_assert_cmpint(i, <, 100);
+        qtest_clock_step(qts, 100 * 1000 * 1000);
+    }
     ev = qtest_readw(qts, FCIE(MIE_EVENT));
     qtest_writew(qts, FCIE(MIE_EVENT), ev);
     return ev;
@@ -285,6 +343,221 @@ static void test_write_stop(void)
     qtest_quit(qts);
 }
 
+/* CMD18 of the card's second 512 KiB, the most the vendor's driver asks */
+#define LONG_LEN            (512 * 1024)
+#define LONG_BLOCKS         (LONG_LEN / BLK)
+#define LONG_FIRST          1024
+
+static void long_read_start(QTestState *qts)
+{
+    qtest_memset(qts, DRAM + BUF, 0xee, LONG_LEN);
+    sd_dma(qts, BUF, LONG_LEN, LONG_BLOCKS);
+    g_assert_cmphex(sd_job_start(qts, 18, LONG_FIRST * BLK, 5, CTL_DTRX_EN),
+                    ==, EV_CMD_END);
+    g_assert_true(sd_running(qts));
+    /* The start and no more */
+    check_blocks(qts, LONG_FIRST, 1);
+    g_assert_cmphex(qtest_readb(qts, DRAM + BUF + LONG_LEN / 8), ==, 0xee);
+}
+
+static void check_dropped(QTestState *qts)
+{
+    qtest_clock_step(qts, 1000 * 1000 * 1000);
+    g_assert_false(sd_running(qts));
+    g_assert_cmphex(qtest_readw(qts, FCIE(MIE_EVENT)), ==, 0);
+    g_assert_cmphex(qtest_readb(qts, DRAM + BUF + LONG_LEN - 1), ==, 0xee);
+}
+
+static void test_long(void)
+{
+    QTestState *qts = sd_start(true);
+    uint16_t ctl;
+
+    sd_card_up(qts);
+    qtest_writew(qts, FCIE(MIE_INT_EN), EV_DATA_END);
+    long_read_start(qts);
+    g_assert_false(qtest_get_irq(qts, SPI_IRQ(FCIE_LINE)));
+    /* The job has its address and length; JOB_START set again is no new one */
+    sd_dma(qts, 0x00800000, BLK, 1);
+    ctl = qtest_readw(qts, FCIE(SD_CTL));
+    qtest_writew(qts, FCIE(SD_CTL), ctl);
+    qtest_clock_step(qts, 1000 * 1000 * 1000);
+    g_assert_true(qtest_get_irq(qts, SPI_IRQ(FCIE_LINE)));
+    g_assert_cmphex(sd_job_wait(qts), ==, EV_DATA_END);
+    g_assert_false(qtest_get_irq(qts, SPI_IRQ(FCIE_LINE)));
+    check_blocks(qts, LONG_FIRST, LONG_BLOCKS);
+    sd_job(qts, 12, 0, 5, 0);
+    qtest_writew(qts, FCIE(MIE_INT_EN), 0);
+
+    /* JOB_START cleared: the job is given up, and the next one runs */
+    long_read_start(qts);
+    qtest_writew(qts, FCIE(SD_CTL), 0);
+    check_dropped(qts);
+    sd_job(qts, 12, 0, 5, 0);
+    sd_dma(qts, BUF, BLK, 1);
+    g_assert_cmphex(sd_job(qts, 17, 7 * BLK, 5, CTL_DTRX_EN), ==,
+                    EV_CMD_END | EV_DATA_END);
+    check_blocks(qts, 7, 1);
+
+    /* A new job on the heels of one that runs */
+    long_read_start(qts);
+    g_assert_cmphex(sd_job(qts, 12, 0, 5, 0), ==, EV_CMD_END);
+    check_dropped(qts);
+
+    /* The host's own reset, then the machine's */
+    long_read_start(qts);
+    qtest_writew(qts, FCIE(FCIE_RST), 0);
+    qtest_writew(qts, FCIE(FCIE_RST), 1);
+    check_dropped(qts);
+    sd_job(qts, 12, 0, 5, 0);
+    long_read_start(qts);
+    qtest_system_reset(qts);
+    check_dropped(qts);
+    qtest_quit(qts);
+}
+
+static void test_migrate(void)
+{
+    g_autofree char *args = g_strdup_printf(
+        "-machine ssc377d -drive if=sd,format=raw,file=%s", card_path);
+    QTestState *qts = sd_start(true);
+
+    sd_card_up(qts);
+    long_read_start(qts);
+    qts = i6c_migrate(qts, args);
+    g_assert_true(sd_running(qts));
+    g_assert_cmphex(sd_job_wait(qts), ==, EV_DATA_END);
+    check_blocks(qts, LONG_FIRST, LONG_BLOCKS);
+    qtest_quit(qts);
+}
+
+/* The error a job ended with, cleared */
+static uint16_t sd_error(QTestState *qts)
+{
+    uint16_t sts = qtest_readw(qts, FCIE(SD_STS)) & STS_ERRORS;
+
+    qtest_writew(qts, FCIE(SD_STS), sts);
+    return sts;
+}
+
+static void test_card_end(void)
+{
+    const uint32_t first = CARD_SIZE / BLK - 8;
+    QTestState *qts = sd_start(true);
+    uint8_t got[BLK];
+
+    sd_card_up(qts);
+    /* The card's last eight blocks, in one job */
+    sd_dma(qts, BUF, 8 * BLK, 8);
+    g_assert_cmphex(sd_job(qts, 18, first * BLK, 5, CTL_DTRX_EN), ==,
+                    EV_CMD_END | EV_DATA_END);
+    check_blocks(qts, first, 8);
+    sd_job(qts, 12, 0, 5, 0);
+
+    /* Eight more than it has: they come, then the read times out */
+    qtest_memset(qts, DRAM + BUF, 0xee, 16 * BLK);
+    sd_dma(qts, BUF, 16 * BLK, 16);
+    g_assert_cmphex(sd_job(qts, 18, first * BLK, 5, CTL_DTRX_EN), ==,
+                    EV_CMD_END | EV_DATA_END | EV_ERR_STS);
+    g_assert_cmphex(sd_error(qts), ==, STS_DAT_RD_TOUT);
+    check_blocks(qts, first, 8);
+    qtest_memread(qts, DRAM + BUF + 8 * BLK, got, BLK);
+    for (int i = 0; i < BLK; i++) {
+        g_assert_cmphex(got[i], ==, 0xee);
+    }
+    sd_job(qts, 12, 0, 5, 0);
+
+    /* The same to the card, as the driver does it, in two jobs */
+    sd_dma(qts, BUF, 16 * BLK, 16);
+    g_assert_cmphex(sd_job(qts, 25, first * BLK, 5, CTL_JOB_DIR), ==,
+                    EV_CMD_END);
+    qtest_writew(qts, FCIE(SD_CTL), CTL_DTRX_EN | CTL_JOB_DIR |
+                 CTL_JOB_START);
+    g_assert_cmphex(sd_job_wait(qts), ==, EV_DATA_END | EV_ERR_STS);
+    g_assert_cmphex(sd_error(qts), ==, STS_DAT_WR_TOUT);
+    sd_job(qts, 12, 0, 5, 0);
+
+    /* The card is fit for use after it */
+    sd_dma(qts, BUF, BLK, 1);
+    g_assert_cmphex(sd_job(qts, 17, 3 * BLK, 5, CTL_DTRX_EN), ==,
+                    EV_CMD_END | EV_DATA_END);
+    check_blocks(qts, 3, 1);
+    qtest_quit(qts);
+}
+
+/* DMA_LEN 0 takes the length from the blocks; a table ends at its last */
+static void test_lengths(void)
+{
+    QTestState *qts = sd_start(true);
+
+    sd_card_up(qts);
+    qtest_memset(qts, DRAM + BUF, 0xee, 4 * BLK);
+    sd_dma(qts, BUF, 0, 3);
+    g_assert_cmphex(sd_job(qts, 18, 5 * BLK, 5, CTL_DTRX_EN), ==,
+                    EV_CMD_END | EV_DATA_END);
+    check_blocks(qts, 5, 3);
+    g_assert_cmphex(qtest_readb(qts, DRAM + BUF + 3 * BLK), ==, 0xee);
+    sd_job(qts, 12, 0, 5, 0);
+
+    qtest_memset(qts, DRAM + BUF, 0xee, 4 * BLK);
+    adma_entry(qts, 0, BUF, BLK, false);
+    adma_entry(qts, 1, BUF + BLK, BLK, true);
+    adma_entry(qts, 2, BUF + 2 * BLK, BLK, true);
+    sd_dma(qts, ADMA_TABLE, 0x10, 1);
+    g_assert_cmphex(sd_job(qts, 18, 5 * BLK, 5, CTL_DTRX_EN | CTL_ADMA_EN),
+                    ==, EV_CMD_END | EV_DATA_END);
+    check_blocks(qts, 5, 2);
+    g_assert_cmphex(qtest_readb(qts, DRAM + BUF + 2 * BLK), ==, 0xee);
+    sd_job(qts, 12, 0, 5, 0);
+
+    /* No last entry: the table's 128 are done, then the data times out */
+    qtest_memset(qts, DRAM + BUF, 0xee, 130 * BLK);
+    for (int i = 0; i < 129; i++) {
+        adma_entry(qts, i, BUF + i * BLK, BLK, false);
+    }
+    g_assert_cmphex(sd_job_start(qts, 18, 100 * BLK, 5,
+                                 CTL_DTRX_EN | CTL_ADMA_EN), ==, EV_CMD_END);
+    g_assert_cmphex(sd_job_wait(qts), ==, EV_DATA_END | EV_ERR_STS);
+    g_assert_cmphex(sd_error(qts), ==, STS_DAT_RD_TOUT);
+    check_blocks(qts, 100, 128);
+    g_assert_cmphex(qtest_readb(qts, DRAM + BUF + 128 * BLK), ==, 0xee);
+    sd_job(qts, 12, 0, 5, 0);
+
+    /* 128 entries with nothing in them end the same way, at once */
+    for (int i = 0; i < 128; i++) {
+        adma_entry(qts, i, BUF, 0, false);
+    }
+    g_assert_cmphex(sd_job(qts, 18, 0, 5, CTL_DTRX_EN | CTL_ADMA_EN), ==,
+                    EV_CMD_END | EV_DATA_END | EV_ERR_STS);
+    g_assert_cmphex(sd_error(qts), ==, STS_DAT_RD_TOUT);
+    qtest_quit(qts);
+}
+
+/* 65535 blocks are the most a job moves, whatever its length says */
+static void test_job_max(void)
+{
+    g_autofree char *path = NULL;
+    int fd = g_file_open_tmp("sigmastar-i6c-sd-XXXXXX", &path, NULL);
+    QTestState *qts;
+
+    g_assert(fd >= 0);
+    g_assert_cmpint(ftruncate(fd, 64 * 1024 * 1024), ==, 0);
+    close(fd);
+    qts = qtest_initf("-machine ssc377d -drive if=sd,format=raw,file=%s",
+                      path);
+    sd_card_up(qts);
+    qtest_memset(qts, DRAM + BUF, 0xee, 0xffff * BLK + 1);
+    sd_dma(qts, BUF, 48 * 1024 * 1024, 1);
+    g_assert_cmphex(sd_job_start(qts, 18, 0, 5, CTL_DTRX_EN), ==,
+                    EV_CMD_END);
+    g_assert_cmphex(sd_job_wait(qts), ==, EV_DATA_END | EV_ERR_STS);
+    g_assert_cmphex(sd_error(qts), ==, STS_DAT_RD_TOUT);
+    g_assert_cmphex(qtest_readb(qts, DRAM + BUF + 0xffff * BLK - 1), ==, 0);
+    g_assert_cmphex(qtest_readb(qts, DRAM + BUF + 0xffff * BLK), ==, 0xee);
+    qtest_quit(qts);
+    unlink(path);
+}
+
 static void test_no_card(void)
 {
     QTestState *qts = sd_start(false);
@@ -316,6 +589,11 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("sigmastar-i6c/sd/card", test_card);
     qtest_add_func("sigmastar-i6c/sd/write-stop", test_write_stop);
+    qtest_add_func("sigmastar-i6c/sd/long", test_long);
+    qtest_add_func("sigmastar-i6c/sd/migrate", test_migrate);
+    qtest_add_func("sigmastar-i6c/sd/card-end", test_card_end);
+    qtest_add_func("sigmastar-i6c/sd/lengths", test_lengths);
+    qtest_add_func("sigmastar-i6c/sd/job-max", test_job_max);
     qtest_add_func("sigmastar-i6c/sd/no-card", test_no_card);
     ret = g_test_run();
 

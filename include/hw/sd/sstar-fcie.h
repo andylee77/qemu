@@ -11,6 +11,7 @@
 
 #include "hw/core/sysbus.h"
 #include "hw/sd/sd.h"
+#include "qemu/timer.h"
 #include "qom/object.h"
 
 #define TYPE_SSTAR_FCIE "sstar-fcie"
@@ -36,6 +37,19 @@ struct SStarFcieState {
     uint64_t dram_base;         /* CPU address of bus address 0 */
 
     uint16_t regs[SSTAR_FCIE_NUM_REGS];
+    uint64_t card_left;         /* bytes from the last command to its end */
+
+    /* The data of the job that runs */
+    QEMUTimer timer;            /* its next slice */
+    bool running;
+    bool to_card;
+    bool adma;
+    bool adma_last;             /* the segment is the table's last */
+    uint32_t adma_table;        /* bus addresses */
+    uint32_t adma_entry;        /* the entries read so far */
+    uint32_t seg_addr;          /* what is left of the segment */
+    uint32_t seg_len;
+    uint32_t job_left;          /* the bytes the job may still move */
 };
 
 #endif /* HW_SD_SSTAR_FCIE_H */
