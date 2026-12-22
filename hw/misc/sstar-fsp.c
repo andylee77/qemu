@@ -65,6 +65,10 @@
 #define DONE_DONE           BIT(0)
 #define OUTSIDE_EN          BIT(12)
 
+#define FSP_MAX_CMDS        3
+#define FSP_MAX_WSIZE       0xf         /* a command's 4-bit write size */
+#define FSP_MAX_OUTSIDE     0xfff       /* FSP_OUTSIDE_SIZE's 12 bits */
+
 /* QSPI bank */
 #define QSPI_CS             0x0a
 #define CS_SW_EN            BIT(0)
@@ -587,7 +591,8 @@ static int fsp_num_cmds(SStarFspState *s)
 {
     uint16_t ctrl = s->fsp[FSP_CTRL];
 
-    return ctrl & CTRL_THIRD_CMD ? 3 : ctrl & CTRL_SECOND_CMD ? 2 : 1;
+    return ctrl & CTRL_THIRD_CMD ? FSP_MAX_CMDS :
+           ctrl & CTRL_SECOND_CMD ? 2 : 1;
 }
 
 /*
@@ -666,7 +671,7 @@ static void fsp_abandon(SStarFspState *s)
 
 static void fsp_trigger(SStarFspState *s)
 {
-    uint32_t osize = extract32(s->fsp[FSP_OUTSIDE_SIZE], 0, 12);
+    uint32_t osize = s->fsp[FSP_OUTSIDE_SIZE] & FSP_MAX_OUTSIDE;
 
     fsp_abandon(s);
     /* The register holds the byte count plus one */
@@ -1020,10 +1025,28 @@ static void sstar_fsp_reset_hold(Object *obj, ResetType type)
     memset(s->feature, 0, sizeof(s->feature));
 }
 
+/*
+ * Where a waiting fire goes on is an index into its commands and the WBF,
+ * and what it waits for came from a 12-bit register. The rest of the state
+ * is masked or checked where it is used.
+ */
+static int sstar_fsp_post_load(void *opaque, int version_id)
+{
+    SStarFspState *s = opaque;
+
+    if (s->resume_cmd < 0 || s->resume_cmd >= FSP_MAX_CMDS ||
+        s->resume_byte < 0 || s->resume_byte > FSP_MAX_WSIZE + 1 ||
+        s->outside_left >= FSP_MAX_OUTSIDE) {
+        return -EINVAL;
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_sstar_fsp = {
     .name = TYPE_SSTAR_FSP,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = sstar_fsp_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(fsp, SStarFspState, SSTAR_FSP_BANK_REGS),
         VMSTATE_UINT16_ARRAY(qspi, SStarFspState, SSTAR_FSP_BANK_REGS),

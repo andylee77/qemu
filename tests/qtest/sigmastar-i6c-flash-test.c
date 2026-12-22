@@ -32,6 +32,7 @@
 #define FSP_WSIZE           0x6a
 #define FSP_RSIZE           0x6b
 #define FSP_CTRL            0x6c
+#define CTRL_SECOND_CMD     0x8000
 #define FSP_TRIGGER         0x6d
 #define FSP_DONE            0x6e
 #define FSP_CLEAR_DONE      0x6f
@@ -697,11 +698,12 @@ static void program_end(QTestState *qts)
 /* The fire has finished, and the page holds NEW_DATA */
 static void program_check(QTestState *qts)
 {
-    uint8_t want[PROG_LEN], buf[PROG_LEN];
+    uint8_t want[PROG_LEN + 1], buf[PROG_LEN + 1];
 
     g_assert_true(fsp_done(qts));
     program_end(qts);
-    qtest_memread(qts, DRAM + NEW_DATA, want, sizeof(want));
+    qtest_memread(qts, DRAM + NEW_DATA, want, PROG_LEN);
+    want[PROG_LEN] = 0xff;      /* erased, and no byte more sent */
     nor_read(qts, PROG_ADDR, buf, sizeof(buf));
     g_assert_cmpmem(buf, sizeof(buf), want, sizeof(want));
 }
@@ -910,6 +912,108 @@ static void test_fire_given_up(void)
     unlink(path);
 }
 
+/* A fire held for its outside bytes is saved, and ends after the load */
+static void test_fire_migrate(void)
+{
+    g_autofree char *path = make_nor_image(NULL, 0);
+    g_autofree char *args = g_strdup_printf(
+        "-machine ssc377d -drive if=mtd,format=raw,file=%s", path);
+    QTestState *qts = start_program(path, NULL);
+
+    program_prepare(qts);
+    program_fire(qts);
+    /* A quarter of its bytes come before, the rest after */
+    bdma_start_fsp(qts, 0, NEW_DATA, PROG_LEN / 4);
+    check_bdma_status(qts, 0, BDMA_DONE);
+    g_assert_false(fsp_done(qts));
+    qts = i6c_migrate(qts, args);
+    g_assert_false(fsp_done(qts));
+    bdma_start_fsp(qts, 0, NEW_DATA + PROG_LEN / 4, PROG_LEN * 3 / 4);
+    check_bdma_status(qts, 0, BDMA_DONE);
+    program_check(qts);
+
+    /* And with the channel started first and held */
+    program_prepare(qts);
+    bdma_start_fsp(qts, 0, NEW_DATA, PROG_LEN);
+    check_bdma_status(qts, 0, BDMA_BUSY);
+    qts = i6c_migrate(qts, args);
+    check_bdma_status(qts, 0, BDMA_BUSY);
+    program_fire(qts);
+    check_bdma_status(qts, 0, BDMA_DONE);
+    program_check(qts);
+
+    /* Two commands, held in the second: the first, RDSR, is not run again */
+    program_prepare(qts);
+    qtest_writew(qts, FSP(FSP_WBF0), 0x0205);
+    qtest_writew(qts, FSP(FSP_WBF0 + 1), PROG_ADDR >> 16);
+    qtest_writew(qts, FSP(FSP_WBF0 + 2), 0);
+    qtest_writew(qts, FSP(FSP_CTRL), 0x0007 | CTRL_SECOND_CMD);
+    qtest_writew(qts, FSP(FSP_OUTSIDE_CTRL), 0x1104);
+    qtest_writew(qts, FSP(FSP_OUTSIDE_SIZE), PROG_LEN + 1);
+    qtest_writew(qts, FSP(FSP_WSIZE), 0x0041);
+    qtest_writew(qts, FSP(FSP_RSIZE), 0x0001);
+    qtest_writew(qts, FSP(FSP_TRIGGER), 1);
+    g_assert_cmphex(qtest_readb(qts, FSP(FSP_RBF0)), ==, 0x02);
+    g_assert_false(fsp_done(qts));
+    qts = i6c_migrate(qts, args);
+    bdma_start_fsp(qts, 0, NEW_DATA, PROG_LEN);
+    check_bdma_status(qts, 0, BDMA_DONE);
+    g_assert_cmphex(qtest_readb(qts, FSP(FSP_RBF0)), ==, 0x02);
+    program_check(qts);
+    qtest_quit(qts);
+    unlink(path);
+}
+
+/* A saved state whose held fire points outside its buffers is refused */
+static void test_fire_bad_state(void)
+{
+    /* Its fields after the two register banks */
+    static const struct {
+        int off;
+        uint32_t good, bad;
+    } f[] = {
+        { 0, PROG_LEN, 0x1000 },        /* the outside bytes due */
+        { 5, 0, 3 },                    /* the command it goes on in */
+        { 5, 0, 0xffffffff },
+        { 9, 5, 17 },                   /* the byte */
+        { 9, 5, 0x80000000 },
+        { 9, 5, 5 },                    /* as saved: it loads */
+    };
+    static const char name[] = "\x09sstar-fsp";
+    g_autofree char *path = make_nor_image(NULL, 0);
+    g_autofree char *state = NULL, *data = NULL, *uri = NULL;
+    QTestState *qts = start_program(path, NULL);
+    char *p;
+    gsize len;
+
+    program_prepare(qts);
+    program_fire(qts);
+    state = i6c_save(qts);
+    uri = g_strdup_printf("file:%s", state);
+    g_assert_true(g_file_get_contents(state, &data, &len, NULL));
+    p = memmem(data, len, name, strlen(name));
+    g_assert_nonnull(p);
+    /* The name, the instance and version, then two banks of 0x80 */
+    p += strlen(name) + 8 + 2 * 0x100;
+
+    for (int i = 0; i < ARRAY_SIZE(f); i++) {
+        g_assert_cmphex(ldl_be_p(p + f[i].off), ==, f[i].good);
+        stl_be_p(p + f[i].off, f[i].bad);
+        g_assert_true(g_file_set_contents(state, data, len, NULL));
+        qts = qtest_initf("-machine ssc377d -incoming defer "
+                          "-drive if=mtd,format=raw,file=%s", path);
+        qtest_qmp_assert_success(qts, "{ 'execute': 'migrate-incoming', "
+                                 "'arguments': { 'uri': %s, "
+                                 "'exit-on-error': false } }", uri);
+        i6c_wait_status(qts, "query-migrate",
+                        f[i].good == f[i].bad ? "completed" : "failed");
+        qtest_quit(qts);
+        stl_be_p(p + f[i].off, f[i].good);
+    }
+    unlink(state);
+    unlink(path);
+}
+
 static void nand_page_read(QTestState *qts, uint32_t page)
 {
     uint8_t cmd[] = { 0x13, page >> 16, page >> 8, page };
@@ -1067,6 +1171,8 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/bdma/fsp-reset", test_bdma_fsp_reset);
     qtest_add_func("sigmastar-i6c/bdma/leftover", test_bdma_leftover);
     qtest_add_func("sigmastar-i6c/bdma/fire-given-up", test_fire_given_up);
+    qtest_add_func("sigmastar-i6c/bdma/fire-migrate", test_fire_migrate);
+    qtest_add_func("sigmastar-i6c/bdma/fire-bad-state", test_fire_bad_state);
     qtest_add_func("sigmastar-i6c/nand/read", test_nand_read);
     qtest_add_func("sigmastar-i6c/nand/program-erase",
                    test_nand_program_erase);

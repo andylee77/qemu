@@ -21,7 +21,7 @@ static inline void i6c_wait_status(QTestState *qts, const char *cmd,
                                            "status");
         bool done = st && !strcmp(st, want);
 
-        g_assert_false(st && !strcmp(st, "failed"));
+        g_assert_false(st && !done && !strcmp(st, "failed"));
         qobject_unref(rsp);
         if (done) {
             return;
@@ -31,16 +31,11 @@ static inline void i6c_wait_status(QTestState *qts, const char *cmd,
     g_assert_not_reached();
 }
 
-/*
- * Save @src, end it, and start a machine with @args that loads what it
- * saved. qtest's virtual clock starts at 0 in the new one: a timer the old
- * one had set at t comes when the new one is stepped to t.
- */
-static inline QTestState *i6c_migrate(QTestState *src, const char *args)
+/* Save @src in a new file, and end it */
+static inline char *i6c_save(QTestState *src)
 {
-    g_autofree char *path = NULL;
     g_autofree char *uri = NULL;
-    QTestState *dst;
+    char *path;
     int fd = g_file_open_tmp("sigmastar-i6c-XXXXXX", &path, NULL);
 
     g_assert(fd >= 0);
@@ -51,6 +46,19 @@ static inline QTestState *i6c_migrate(QTestState *src, const char *args)
                              "{ 'uri': %s } }", uri);
     i6c_wait_status(src, "query-migrate", "completed");
     qtest_quit(src);
+    return path;
+}
+
+/*
+ * Save @src, end it, and start a machine with @args that loads what it
+ * saved. qtest's virtual clock starts at 0 in the new one: a timer the old
+ * one had set at t comes when the new one is stepped to t.
+ */
+static inline QTestState *i6c_migrate(QTestState *src, const char *args)
+{
+    g_autofree char *path = i6c_save(src);
+    g_autofree char *uri = g_strdup_printf("file:%s", path);
+    QTestState *dst;
 
     dst = qtest_initf("%s -incoming %s", args, uri);
     i6c_wait_status(dst, "query-status", "paused");
