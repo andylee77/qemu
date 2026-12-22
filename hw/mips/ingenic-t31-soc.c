@@ -944,6 +944,7 @@ typedef struct {
     uint8_t words;          /* the array's size, mirrored from 0x200 */
     uint8_t period;         /* the array repeats every this many words */
     bool blank;             /* no fuse is blown */
+    bool tail;              /* 0x200 + 4 * words up to 0x2ff reads word 4 */
     uint32_t word[16];      /* the fuses no property or variant sets */
 } IngenicT31Efuse;
 
@@ -973,7 +974,7 @@ static const IngenicT31Efuse ingenic_t20_efuse = {
 /* From the T21 on, the address is a word index */
 static const IngenicT31Efuse ingenic_t21_efuse = {
     .ctrl_mask = 0x07e00000, .addr_bits = 6,
-    .mirror = 0x200, .words = 24,
+    .mirror = 0x200, .words = 32, .tail = true,
     .word = { [4] = 0x01000000, [15] = EFUSE_MXU_LICENCE ^ BIT(24) },
 };
 
@@ -983,13 +984,29 @@ static const IngenicT31Efuse ingenic_t21_efuse = {
  */
 static const IngenicT31Efuse ingenic_t23_efuse = {
     .ctrl_mask = 0x03e00000, .addr_bits = 5,
-    .mirror = 0x200, .words = 24,
+    .mirror = 0x200, .words = 32, .tail = true,
     .word = { [4] = 0x01000000, [5] = 0x40000000 },
 };
 
+/* No T30 window has been read past word 23 */
 static const IngenicT31Efuse ingenic_t30_efuse = {
     .ctrl_mask = 0x03e00000, .addr_bits = 5,
     .mirror = 0x200, .words = 24,
+    .word = { [4] = 0x01000000, [15] = EFUSE_MXU_LICENCE },
+};
+
+/*
+ * The window reads 32 words (1024 bits), 0x200-0x27f; the key hash is words
+ * 16-23 and the bootrom touches nothing above. Words 24-31 hold fused data
+ * on a locked T31 (the model has none to give: efuse-file fills them), and
+ * 0x280-0x2ff read word 4 in all 32 words. A locked T31 showed this over
+ * the whole tail, a T21N, T23N and T23DL over 0x280-0x28f with word 4 =
+ * 0x01000000; it is not the last window word (word 31 reads 0 on those),
+ * and whether it is the last word the controller read is unknown.
+ */
+static const IngenicT31Efuse ingenic_t31_efuse_part = {
+    .ctrl_mask = 0x03e00000, .addr_bits = 5,
+    .mirror = 0x200, .words = 32, .tail = true,
     .word = { [4] = 0x01000000, [15] = EFUSE_MXU_LICENCE },
 };
 
@@ -1033,8 +1050,9 @@ static const IngenicT31Efuse *ingenic_t31_efuse(IngenicT31State *s)
     case 0x0023:        /* T23 */
         return &ingenic_t23_efuse;
     case 0x0030:        /* T30 */
-    case 0x0031:        /* T31 */
         return &ingenic_t30_efuse;
+    case 0x0031:        /* T31 */
+        return &ingenic_t31_efuse_part;
     case 0x0033:        /* T33 */
         return &ingenic_t33_efuse;
     default:
@@ -1148,6 +1166,9 @@ static uint32_t ingenic_t31_efuse_value(IngenicT31State *s, hwaddr offset)
 
     if (offset >= 0x200 && offset < 0x200 + 4 * e->words) {
         return offset >= e->mirror ? ingenic_t31_efuse_fuse(s, offset) : 0;
+    }
+    if (e->tail && offset >= 0x200 + 4 * e->words && offset < 0x300) {
+        return ingenic_t31_efuse_fuse(s, 0x210);
     }
 
     switch (offset) {

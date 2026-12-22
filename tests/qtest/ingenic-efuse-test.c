@@ -74,6 +74,7 @@ typedef struct {
     unsigned addr_bits;         /* BY_WORD: the width of the word index */
     uint32_t state_hi;          /* state bits 15:8, from the security word */
     EfuseRead reads[4];         /* BY_BYTE: longer reads, zero ends the list */
+    bool tail;                  /* 0x280-0x2ff read word 4 */
     bool latches;               /* a window read sets the data register */
     uint32_t ctrl_boot;         /* the control register the bootrom leaves */
     unsigned latch_word;        /* the window word the latch test reads */
@@ -102,24 +103,27 @@ static const EfuseCase cases[] = {
         .latches = true, .ctrl_boot = 0x02c10000, .latch_word = 14,
     }, {
         .part = "t21n", .machine = "ingenic-t21", .soc = "ingenic-t31",
-        .variant = "t21n", .mode = BY_WORD, .nwords = 24,
+        .variant = "t21n", .mode = BY_WORD, .nwords = 32,
         .window = { ID0, ID1, ID2, [4] = 0x01000000, [14] = 0x11110000,
                     [15] = MXU_LICENCE ^ BIT(24) },
         .ctrl_mask = 0x07e00000, .addr_bits = 6, .state_hi = 0x100,
+        .tail = true,
         .latches = true, .ctrl_boot = 0x00a00000, .latch_word = 0,
     }, {
         .part = "t23n", .machine = "ingenic-t23", .soc = "ingenic-t31",
-        .variant = "t23n", .mode = BY_WORD, .nwords = 24,
+        .variant = "t23n", .mode = BY_WORD, .nwords = 32,
         .window = { ID0, ID1, ID2, [4] = 0x01000000, [5] = 0xc0000000,
                     [14] = 0x11111111 },
         .ctrl_mask = 0x03e00000, .addr_bits = 5, .state_hi = 0x100,
+        .tail = true,
         .latches = true, .ctrl_boot = 0, .latch_word = 0,
     }, {
         .part = "t23dl", .machine = "ingenic-t23", .soc = "ingenic-t31",
-        .variant = "t23dl", .mode = BY_WORD, .nwords = 24,
+        .variant = "t23dl", .mode = BY_WORD, .nwords = 32,
         .window = { ID0, ID1, ID2, [4] = 0x01000000, [5] = 0x40000000,
                     [12] = 0x00e80000, [14] = 0x33331111 },
         .ctrl_mask = 0x03e00000, .addr_bits = 5, .state_hi = 0x100,
+        .tail = true,
         .latches = true, .ctrl_boot = 0, .latch_word = 0,
     }, {
         .part = "t30x", .machine = "ingenic-t30", .soc = "ingenic-t31",
@@ -138,10 +142,26 @@ static const EfuseCase cases[] = {
         .latches = true, .ctrl_boot = 0x00a00000, .latch_word = 0,
     }, {
         .part = "t31x", .machine = "ingenic-t31", .soc = "ingenic-t31",
-        .variant = "t31x", .mode = BY_WORD, .nwords = 24,
+        .variant = "t31x", .mode = BY_WORD, .nwords = 32,
         .window = { ID0, ID1, ID2, [4] = 0x01000000, [14] = 0x22221111,
                     [15] = MXU_LICENCE },
         .ctrl_mask = 0x03e00000, .addr_bits = 5, .state_hi = 0x100,
+        .tail = true,
+        .latches = true, .ctrl_boot = 0x00a00000, .latch_word = 0,
+    }, {
+        /* Locked: word 4 as a locked T31 reads it; the tail follows it */
+        .part = "t31x-locked", .machine = "ingenic-t31", .soc = "ingenic-t31",
+        .variant = "t31x",
+        .props = "-global ingenic-t31.efuse-security=0x01030000"
+                 " -global ingenic-t31.efuse-keyhash=00112233445566778899"
+                 "aabbccddeeff0123456789abcdef0123456789abcdef",
+        .mode = BY_WORD, .nwords = 32,
+        .window = { ID0, ID1, ID2, [4] = 0x01030000, [14] = 0x22221111,
+                    [15] = MXU_LICENCE,
+                    [16] = 0x00112233, 0x44556677, 0x8899aabb, 0xccddeeff,
+                    0x01234567, 0x89abcdef, 0x01234567, 0x89abcdef },
+        .ctrl_mask = 0x03e00000, .addr_bits = 5, .state_hi = 0x100,
+        .tail = true,
         .latches = true, .ctrl_boot = 0x00a00000, .latch_word = 0,
     }, {
         /* Words 4, 5, 6 and 12 as a T32LQ reads them; the window is 64 */
@@ -233,41 +253,45 @@ static const EfuseCase cases[] = {
         .part = "t31zx-chipid", .machine = "ingenic-t31", .soc = "ingenic-t31",
         .variant = "t31zx",
         .props = "-global ingenic-t31.efuse-chipid=dcc14d343892980102001456",
-        .mode = BY_WORD, .nwords = 24,
+        .mode = BY_WORD, .nwords = 32,
         .window = { 0xdcc14d34, 0x38929801, 0x02001456, [4] = 0x01000000,
                     [13] = 0x3e304d96, [14] = 0x66661111,
                     [15] = 0xfbaac41c },
         .ctrl_mask = 0x03e00000, .addr_bits = 5, .state_hi = 0x100,
+        .tail = true,
         .latches = true, .ctrl_boot = 0x00a00000, .latch_word = 0,
     }, {
         /* A T23DL, word for word, its word 12 the crc8 of word 0 */
         .part = "t23dl-chipid", .machine = "ingenic-t23", .soc = "ingenic-t31",
         .variant = "t23dl",
         .props = "-global ingenic-t31.efuse-chipid=76cd3d483585300100000040",
-        .mode = BY_WORD, .nwords = 24,
+        .mode = BY_WORD, .nwords = 32,
         .window = { 0x76cd3d48, 0x35853001, 0x00000040, [4] = 0x01000000,
                     [5] = 0x40000000, [12] = 0x00d90000, [14] = 0x33331111 },
         .ctrl_mask = 0x03e00000, .addr_bits = 5, .state_hi = 0x100,
+        .tail = true,
         .latches = true, .ctrl_boot = 0, .latch_word = 0,
     }, {
         /* the crc8 of word 0 is 0 here, which a T23DL's SPL reads as 0x5a */
         .part = "t23dl-crc0", .machine = "ingenic-t23", .soc = "ingenic-t31",
         .variant = "t23dl",
         .props = "-global ingenic-t31.efuse-chipid=000000e63585300100000040",
-        .mode = BY_WORD, .nwords = 24,
+        .mode = BY_WORD, .nwords = 32,
         .window = { 0x000000e6, 0x35853001, 0x00000040, [4] = 0x01000000,
                     [5] = 0x40000000, [12] = 0x005a0000, [14] = 0x33331111 },
         .ctrl_mask = 0x03e00000, .addr_bits = 5, .state_hi = 0x100,
+        .tail = true,
         .latches = true, .ctrl_boot = 0, .latch_word = 0,
     }, {
         /* the signature in a T23ZN's word 13 and a T32ZN's */
         .part = "t23zn-chipid", .machine = "ingenic-t23", .soc = "ingenic-t31",
         .variant = "t23zn",
         .props = "-global ingenic-t31.efuse-chipid=" BENCH_ID,
-        .mode = BY_WORD, .nwords = 24,
+        .mode = BY_WORD, .nwords = 32,
         .window = { BENCH0, BENCH1, BENCH2, [4] = 0x01000000,
                     [5] = 0x40000000, [13] = BENCH_SIGN, [14] = 0x77771111 },
         .ctrl_mask = 0x03e00000, .addr_bits = 5, .state_hi = 0x100,
+        .tail = true,
         .latches = true, .ctrl_boot = 0, .latch_word = 0,
     }, {
         .part = "t32zn-chipid", .machine = "ingenic-t32", .soc = "ingenic-t31",
@@ -386,6 +410,17 @@ static void test_window(QTestState *qts, const EfuseCase *c)
     }
 }
 
+/* 0x280-0x2ff read word 4, and a read of them leaves the data register */
+static void test_tail(QTestState *qts, const EfuseCase *c)
+{
+    efuse_readl(qts, EFUSE_WINDOW);
+    for (uint32_t offset = 0x280; offset < 0x300; offset += 4) {
+        check("tail", offset, efuse_readl(qts, offset), c->window[4]);
+    }
+    check("data after the tail", 0, efuse_readl(qts, EFUSE_DATA),
+          c->window[0]);
+}
+
 static void test_state(QTestState *qts, const EfuseCase *c)
 {
     efuse_writel(qts, EFUSE_STATE, 0);
@@ -470,6 +505,9 @@ static void test_efuse(const void *data)
         test_latch(qts, c);
     }
     test_window(qts, c);
+    if (c->tail) {
+        test_tail(qts, c);
+    }
     test_state(qts, c);
     if (c->mode == BY_BYTE) {
         test_bytes(qts, c);
@@ -489,28 +527,44 @@ static void test_efuse(const void *data)
 }
 
 /* A whole array from a dump (efuse-file) takes every word's place */
-static void test_file(void)
+static void test_file_on(const char *machine, unsigned nwords, bool tail)
 {
-    uint32_t dump[24];
+    uint32_t dump[32];
     g_autofree char *path = NULL;
     int fd = g_file_open_tmp("ingenic-efuse-XXXXXX", &path, NULL);
     QTestState *qts;
 
-    for (unsigned i = 0; i < ARRAY_SIZE(dump); i++) {
+    for (unsigned i = 0; i < nwords; i++) {
         dump[i] = cpu_to_le32(0xf0000000 | i * 0x01010101);
     }
-    g_assert(write(fd, dump, sizeof(dump)) == sizeof(dump));
+    g_assert(write(fd, dump, 4 * nwords) == 4 * nwords);
     close(fd);
-    qts = qtest_initf("-machine ingenic-t31 -global ingenic-t31.efuse-file=%s",
-                      path);
-    for (unsigned i = 0; i < ARRAY_SIZE(dump); i++) {
+    /* efuse-security= loses to a dump, like every property */
+    qts = qtest_initf("-machine %s -global ingenic-t31.efuse-file=%s"
+                      " -global ingenic-t31.efuse-security=0x01030000",
+                      machine, path);
+    for (unsigned i = 0; i < nwords; i++) {
         check("file window", i, efuse_readl(qts, EFUSE_WINDOW + 4 * i),
               0xf0000000 | i * 0x01010101);
         check("file word", i, efuse_read(qts, i << CTRL_ADDR_SHIFT),
               0xf0000000 | i * 0x01010101);
     }
+    if (tail) {
+        for (uint32_t offset = 0x280; offset < 0x300; offset += 4) {
+            check("file tail", offset, efuse_readl(qts, offset), 0xf4040404);
+        }
+    }
     qtest_quit(qts);
     unlink(path);
+}
+
+static void test_file(void)
+{
+    test_file_on("ingenic-t31", 24, true);
+    /* a T31's whole array: words 24-31 and the tail past them */
+    test_file_on("ingenic-t31", 32, true);
+    test_file_on("ingenic-t21", 32, true);
+    test_file_on("ingenic-t23", 32, true);
 }
 
 int main(int argc, char **argv)

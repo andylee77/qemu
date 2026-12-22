@@ -244,7 +244,11 @@ from the chip ID follow it: the MXU licence in word 15 of a T20, T21, T30
 or T31, and the words the fast-boot SDKs check (see
 [Zeratul fast boot](#zeratul-fast-boot)). `efuse-file=<path>` loads a
 chip's whole array instead, from a dump of its words (little-endian, from
-word 0), in place of every word the model gives.
+word 0), in place of every word the model gives. The T21, T23 and T31
+windows show 32 words (0x200-0x27f; the key hash is words 16 to 23) and
+then read word 4 in every word up to 0x2ff, as a locked T31 and a T21N, T23N
+and T23DL do (the T30's window is modelled to word 23 only: none has been
+read further).
 
 ## Locating the QEMU binary
 
