@@ -1074,6 +1074,13 @@ static const ImageSensorExposure image_sensor_sc431hai_exposure = {
 };
 
 /*
+ * The highest gain code of the IMX335 and the IMX415: 72 dB, the IMX415's
+ * datasheet's end of the range. The IMX335's driver stops at 209, and what
+ * either does with a higher code is not confirmed on silicon
+ */
+#define IMX_GAIN_MAX    240
+
+/*
  * IMX335 (the SigmaStar Infinity6C driver): the gain code at 0x30e9 bits
  * 2:0 and 0x30e8 in 0.3 dB steps; a shutter, the lines being VMAX at
  * 0x3031:0x3030 less SHR0 at 0x305a:0x3059:0x3058, held by REGHOLD 0x3001
@@ -1084,7 +1091,7 @@ static uint32_t image_sensor_imx335_gain(ImageSensorState *s)
 {
     uint32_t code = (s->regs[0x30e9] & 7) << 8 | s->regs[0x30e8];
 
-    return lround(1024 * pow(10, code * 0.3 / 20));
+    return lround(1024 * pow(10, MIN(code, IMX_GAIN_MAX) * 0.3 / 20));
 }
 
 static const ImageSensorExposure image_sensor_imx335_exposure = {
@@ -1107,7 +1114,7 @@ static uint32_t image_sensor_imx415_gain(ImageSensorState *s)
 {
     uint32_t code = (s->regs[0x3091] & 1) << 8 | s->regs[0x3090];
 
-    return lround(1024 * pow(10, code * 0.3 / 20));
+    return lround(1024 * pow(10, MIN(code, IMX_GAIN_MAX) * 0.3 / 20));
 }
 
 static const ImageSensorExposure image_sensor_imx415_exposure = {
