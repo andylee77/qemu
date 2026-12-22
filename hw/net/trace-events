@@ -79,6 +79,17 @@ mt7601u_rx(uint16_t fc, size_t len, unsigned wcid) "fc 0x%04x len %zu wcid %u"
 mt7601u_tx(uint16_t fc, size_t len) "fc 0x%04x len %zu"
 mt7601u_channel(unsigned from, unsigned to) "%u -> %u"
 
+# rt5370.c
+rt5370_read(uint16_t addr, uint32_t val) "0x%04x: 0x%08x"
+rt5370_write(uint16_t addr, uint32_t val) "0x%04x: 0x%08x"
+rt5370_dev_mode(int mode) "0x%02x"
+rt5370_rx(uint16_t fc, size_t len, unsigned wcid) "fc 0x%04x len %zu wcid %u"
+rt5370_tx(uint16_t fc, size_t len) "fc 0x%04x len %zu"
+rt5370_tx_nokey(uint16_t fc, unsigned wcid) "fc 0x%04x wcid %u has no AES key"
+rt5370_tx_drop(size_t len, size_t info, size_t mpdu) "bulk %zu info %zu mpdu %zu"
+rt5370_tx_status(unsigned pid, unsigned wcid, bool ack, bool ok) "pid %u wcid %u ack %d ok %d"
+rt5370_channel(unsigned from, unsigned to) "%u -> %u"
+
 # hi3881.c
 hi3881_download(const char *cmd) "%s"
 hi3881_answer(const char *text) "%s"

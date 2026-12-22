@@ -126,7 +126,7 @@ Supported peripherals:
    AltoBeam ATBM60xx on SDIO or USB, Wi-Fi 6 parts included, Broadcom
    BCM43438 and BCM43436 on SDIO, HiSilicon Hi3881 on SDIO and WS73V100
    on USB, Huge-IC TXW901U on USB, iComm-semi SSV6155P and SSV6355 on
-   USB and SSV6158 on SDIO, MediaTek MT7601U on USB, Realtek RTL8189FS,
+   USB and SSV6158 on SDIO, MediaTek MT7601U and Ralink RT5370 on USB, Realtek RTL8189FS,
    RTL8189ES and RTL8192FS on SDIO and RTL8188FU, RTL8188EUS and
    RTL8733BU on USB, Seekwave SWT6621S on USB and WuQi WQ9001 on USB,
    with a WPA2 access point to join

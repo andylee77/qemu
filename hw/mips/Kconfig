@@ -105,6 +105,7 @@ config INGENIC_T31
     select BCM_WIFI
     select HI3881_WIFI
     select MT7601_WIFI
+    select RT5370_WIFI
     select RTL_WIFI
     select SSV_WIFI
     select TXW901U_WIFI
@@ -243,6 +244,7 @@ config INGENIC_T40
     select BCM_WIFI
     select HI3881_WIFI
     select MT7601_WIFI
+    select RT5370_WIFI
     select RTL_WIFI
     select SSV_WIFI
     select TXW901U_WIFI

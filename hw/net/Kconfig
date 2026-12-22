@@ -195,6 +195,11 @@ config MT7601_WIFI
     select WIFI_USB
     select WIFI_CCMP
 
+config RT5370_WIFI
+    bool
+    select WIFI_USB
+    select WIFI_CCMP
+
 config TXW901U_WIFI
     bool
     select WIFI_AP
