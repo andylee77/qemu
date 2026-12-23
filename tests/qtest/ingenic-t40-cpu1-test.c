@@ -219,8 +219,10 @@ static void test_cpu1(const void *data)
                                   "-accel tcg", (const char *)data, img);
     int t;
 
+    /* either can be the last: CPU0's own mark follows CPU1's release */
     for (t = 0; t < 3000 &&
-         qtest_readl(qts, MB_PA + MB_CPU(1) + MB_DONE) != DONE_MAGIC; t++) {
+         (qtest_readl(qts, MB_PA + MB_CPU(0) + MB_DONE) != DONE_MAGIC ||
+          qtest_readl(qts, MB_PA + MB_CPU(1) + MB_DONE) != DONE_MAGIC); t++) {
         g_usleep(10 * 1000);
     }
     g_assert_cmphex(qtest_readl(qts, MB_PA + MB_CPU(0) + MB_DONE), ==,
