@@ -992,6 +992,48 @@ static void test_fire_given_up(void)
     unlink(path);
 }
 
+/* RDSR, then the program with its outside bytes as a second command */
+static void program_fire_second(QTestState *qts)
+{
+    qtest_writew(qts, FSP(FSP_WBF0), 0x0205);
+    qtest_writew(qts, FSP(FSP_WBF0 + 1), PROG_ADDR >> 16);
+    qtest_writew(qts, FSP(FSP_WBF0 + 2), 0);
+    qtest_writew(qts, FSP(FSP_CTRL), 0x0007 | CTRL_SECOND_CMD);
+    qtest_writew(qts, FSP(FSP_OUTSIDE_CTRL), 0x1104);
+    qtest_writew(qts, FSP(FSP_OUTSIDE_SIZE), PROG_LEN + 1);
+    qtest_writew(qts, FSP(FSP_WSIZE), 0x0041);
+    qtest_writew(qts, FSP(FSP_RSIZE), 0x0001);
+    qtest_writew(qts, FSP(FSP_TRIGGER), 1);
+    g_assert_cmphex(qtest_readb(qts, FSP(FSP_RBF0)), ==, 0x02);
+    g_assert_false(fsp_done(qts));
+}
+
+/*
+ * The second command is turned off while the fire waits in it. The program
+ * still ends, and the part takes the next opcode as one.
+ */
+static void test_fire_second_off(void)
+{
+    g_autofree char *path = make_nor_image(NULL, 0);
+    QTestState *qts = start_program(path, NULL);
+    uint8_t rdid = 0x9f, id[3], want[PROG_LEN], buf[PROG_LEN];
+
+    program_prepare(qts);
+    program_fire_second(qts);
+    qtest_writew(qts, FSP(FSP_CTRL), 0x0005);
+    bdma_start_fsp(qts, 0, NEW_DATA, PROG_LEN);
+    check_bdma_status(qts, 0, BDMA_DONE);
+    g_assert_true(fsp_done(qts));
+    program_end(qts);
+    fsp_fire(qts, &rdid, 1, id, 3);
+    g_assert_cmphex(id[0] << 16 | id[1] << 8 | id[2], ==, 0xef4018);
+    qtest_memread(qts, DRAM + NEW_DATA, want, PROG_LEN);
+    nor_read(qts, PROG_ADDR, buf, PROG_LEN);
+    g_assert_cmpmem(buf, PROG_LEN, want, PROG_LEN);
+    qtest_quit(qts);
+    unlink(path);
+}
+
 /* A fire held for its outside bytes is saved, and ends after the load */
 static void test_fire_migrate(void)
 {
@@ -1024,17 +1066,7 @@ static void test_fire_migrate(void)
 
     /* Two commands, held in the second: the first, RDSR, is not run again */
     program_prepare(qts);
-    qtest_writew(qts, FSP(FSP_WBF0), 0x0205);
-    qtest_writew(qts, FSP(FSP_WBF0 + 1), PROG_ADDR >> 16);
-    qtest_writew(qts, FSP(FSP_WBF0 + 2), 0);
-    qtest_writew(qts, FSP(FSP_CTRL), 0x0007 | CTRL_SECOND_CMD);
-    qtest_writew(qts, FSP(FSP_OUTSIDE_CTRL), 0x1104);
-    qtest_writew(qts, FSP(FSP_OUTSIDE_SIZE), PROG_LEN + 1);
-    qtest_writew(qts, FSP(FSP_WSIZE), 0x0041);
-    qtest_writew(qts, FSP(FSP_RSIZE), 0x0001);
-    qtest_writew(qts, FSP(FSP_TRIGGER), 1);
-    g_assert_cmphex(qtest_readb(qts, FSP(FSP_RBF0)), ==, 0x02);
-    g_assert_false(fsp_done(qts));
+    program_fire_second(qts);
     qts = i6c_migrate(qts, args);
     bdma_start_fsp(qts, 0, NEW_DATA, PROG_LEN);
     check_bdma_status(qts, 0, BDMA_DONE);
@@ -1281,6 +1313,7 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/bdma/fsp-reset", test_bdma_fsp_reset);
     qtest_add_func("sigmastar-i6c/bdma/leftover", test_bdma_leftover);
     qtest_add_func("sigmastar-i6c/bdma/fire-given-up", test_fire_given_up);
+    qtest_add_func("sigmastar-i6c/bdma/fire-second-off", test_fire_second_off);
     qtest_add_func("sigmastar-i6c/bdma/fire-migrate", test_fire_migrate);
     qtest_add_func("sigmastar-i6c/bdma/fire-bad-state", test_fire_bad_state);
     qtest_add_func("sigmastar-i6c/nand/read", test_nand_read);

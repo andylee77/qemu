@@ -612,7 +612,9 @@ static int fsp_num_cmds(SStarFspState *s)
  * one command to the next (not confirmed on silicon). Without the
  * software chip select each command is one selection of the part. With
  * the outside write buffer on, its data stands in for WBF byte n of
- * command m, and the fire waits for it.
+ * command m, and the fire waits for it. The guest may write the registers
+ * while it waits: the command it waits in always goes on to its end, and
+ * lets go of the part.
  */
 static void fsp_run(SStarFspState *s, int c0, int b0)
 {
@@ -620,9 +622,10 @@ static void fsp_run(SStarFspState *s, int c0, int b0)
     bool outside = octrl & OUTSIDE_EN;
     int ocmd = extract32(octrl, 8, 4);
     int obyte = extract32(octrl, 0, 8);
+    int cmds = MAX(fsp_num_cmds(s), c0 + 1);
     int wpos = 0, rpos = 0;
 
-    for (int c = 0; c < fsp_num_cmds(s); c++) {
+    for (int c = 0; c < cmds; c++) {
         int wsize = extract32(s->fsp[FSP_WSIZE], 4 * c, 4);
         int rsize = extract32(s->fsp[FSP_RSIZE], 4 * c, 4);
 
