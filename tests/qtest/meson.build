@@ -526,6 +526,13 @@ qtests = {
   'netdev-socket': files('netdev-socket.c', '../unit/socket-helpers.c'),
 }
 
+# The encoder's streams are decoded and compared where there is a decoder
+if libavcodec.found()
+  qtests += {'sigmastar-i6c-vpu-test':
+             [libavcodec, libavutil,
+              declare_dependency(compile_args: '-DHAVE_LIBAVCODEC')]}
+endif
+
 if vnc.found()
   gvnc = dependency('gvnc-1.0', method: 'pkg-config', required: false)
   if gvnc.found()

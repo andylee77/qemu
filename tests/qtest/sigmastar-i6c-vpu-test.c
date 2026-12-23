@@ -32,10 +32,18 @@
  * in H.265 Annex B: its first picture is an IDR (IDR_W_RADL) after the
  * VPS, SPS and PPS, its second a P picture (TRAIL_R) alone, and its
  * header-only ENC_PIC through the registers gives the VPS, SPS and PPS.
- * At 96x60 the size is not of whole 8x8 blocks, and it is still coded.
+ * At 96x60 the size is not of whole 8x8 blocks: it is still coded, and the
+ * SPS's conformance window has the 4 lines to cut.
+ *
+ * Built with libavcodec, an IDR and a P picture of each standard are
+ * decoded, at 96x64 and at 96x60, and compared with their sources.
  */
 
 #include "qemu/osdep.h"
+#include <math.h>
+#ifdef HAVE_LIBAVCODEC
+#include <libavcodec/avcodec.h>
+#endif
 #include "libqtest.h"
 #include "sigmastar-i6c-migrate.h"
 
@@ -695,6 +703,70 @@ static int hevc_picture(QTestState *qts, uint32_t bs, uint32_t tag, int nal,
     return hevc_nal_types(qts, bs, len, types, max);
 }
 
+/* The RBSP bits of a NAL unit, the escapes taken out */
+typedef struct Rbsp {
+    uint8_t b[256];
+    unsigned n, pos;
+} Rbsp;
+
+static uint32_t rbsp_bits(Rbsp *r, unsigned n)
+{
+    uint32_t v = 0;
+
+    while (n--) {
+        g_assert_cmpuint(r->pos, <, r->n * 8);
+        v = v << 1 | (r->b[r->pos / 8] >> (7 - r->pos % 8) & 1);
+        r->pos++;
+    }
+    return v;
+}
+
+static uint32_t rbsp_ue(Rbsp *r)
+{
+    unsigned zeros = 0;
+
+    while (!rbsp_bits(r, 1)) {
+        zeros++;
+    }
+    return (1u << zeros) - 1 + rbsp_bits(r, zeros);
+}
+
+/* The SPS in the stream at @bs: the coded size and the lines cut from it */
+static void check_hevc_sps(QTestState *qts, uint32_t bs, uint32_t len, int h)
+{
+    g_autofree uint8_t *b = g_malloc(len);
+    int coded = ROUND_UP(h, 8);
+    Rbsp r = { };
+    uint32_t i = 0;
+
+    qtest_memread(qts, DRAM + BASE + bs, b, len);
+    while (b[i] || b[i + 1] || b[i + 2] != 1 || (b[i + 3] >> 1 & 0x3f) != 33) {
+        g_assert_cmpuint(++i + 5, <, len);
+    }
+    for (i += 5; i < len && r.n < sizeof(r.b); i++) {
+        if (b[i] == 3 && !b[i - 1] && !b[i - 2]) {
+            continue;
+        }
+        r.b[r.n++] = b[i];
+    }
+    rbsp_bits(&r, 8);                   /* the VPS, sub-layers, nesting */
+    rbsp_bits(&r, 32);                  /* profile_tier_level(), 96 bits */
+    rbsp_bits(&r, 32);
+    rbsp_bits(&r, 32);
+    g_assert_cmpuint(rbsp_ue(&r), ==, 0);       /* the SPS's number */
+    g_assert_cmpuint(rbsp_ue(&r), ==, 1);       /* 4:2:0 */
+    g_assert_cmpuint(rbsp_ue(&r), ==, W);
+    g_assert_cmpuint(rbsp_ue(&r), ==, coded);
+    g_assert_cmpuint(rbsp_bits(&r, 1), ==, coded != h);
+    if (coded != h) {
+        /* the window's offsets, in chroma samples */
+        g_assert_cmpuint(rbsp_ue(&r), ==, 0);
+        g_assert_cmpuint(rbsp_ue(&r), ==, 0);
+        g_assert_cmpuint(rbsp_ue(&r), ==, 0);
+        g_assert_cmpuint(rbsp_ue(&r), ==, (coded - h) / 2);
+    }
+}
+
 static void hevc(int h)
 {
     QTestState *qts = enc_start_std(1, h);
@@ -713,6 +785,7 @@ static void hevc(int h)
     g_assert_cmpint(types[0], ==, 32);
     g_assert_cmpint(types[1], ==, 33);
     g_assert_cmpint(types[2], ==, 34);
+    check_hevc_sps(qts, BS1, qtest_readl(qts, VPU(0x14c)), h);
 
     /* An IDR after the VPS, SPS and PPS */
     ring_cmd_std(qts, 1, 0, 0, BS0, 0x10000, SRC, 0x71);
@@ -746,6 +819,115 @@ static void test_hevc_crop(void)
     hevc(H - 4);
 }
 
+#ifdef HAVE_LIBAVCODEC
+/* The PSNR in dB of the @n bytes at @a and @b */
+static double psnr(const uint8_t *a, const uint8_t *b, int n)
+{
+    double sse = 0;
+
+    for (int i = 0; i < n; i++) {
+        sse += (a[i] - b[i]) * (a[i] - b[i]);
+    }
+    return sse ? 10 * log10(255.0 * 255.0 * n / sse) : 99;
+}
+
+/* Picture @k's source: waves in each plane that move from one to the next */
+static void draw(uint8_t *nv12, int k)
+{
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            nv12[y * W + x] = 128 + 70 * sin((x + 3 * k) / 9.0) *
+                              cos((y + k) / 7.0);
+        }
+    }
+    for (int y = 0; y < H / 2; y++) {
+        for (int x = 0; x < W / 2; x++) {
+            nv12[(H + y) * W + 2 * x] = 128 + 60 * sin((x + k) / 11.0);
+            nv12[(H + y) * W + 2 * x + 1] = 128 + 60 * cos((y - k) / 8.0);
+        }
+    }
+}
+
+/* An IDR and a P picture of standard @std at W by @h, decoded */
+static void decode(int std, int h)
+{
+    QTestState *qts = enc_start_std(std, h);
+    const AVCodec *codec = avcodec_find_decoder(std == 1 ? AV_CODEC_ID_HEVC :
+                                                           AV_CODEC_ID_H264);
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *fr = av_frame_alloc();
+    uint8_t src[2][W * H * 3 / 2];
+    int got = 0;
+
+    g_assert_nonnull(codec);
+    ctx->thread_count = 1;
+    ctx->err_recognition = AV_EF_EXPLODE;
+    g_assert_cmpint(avcodec_open2(ctx, codec, NULL), ==, 0);
+    for (int k = 0; k < 2; k++) {
+        uint32_t bs = BS0 + k * 0x10000, len;
+
+        draw(src[k], k);
+        qtest_memwrite(qts, DRAM + SRC, src[k], sizeof(src[k]));
+        ring_cmd_std(qts, std, k, 0, bs, 0x10000, SRC, 0xa0 + k);
+        qtest_writel(qts, VPU(RING_WR), k + 1);
+        g_assert_true(wait_done(qts));
+        len = qtest_readl(qts, DRAM + BASE + RESULT0 + 0x4c);
+        g_assert_cmpuint(len, >, 0);
+        g_assert_cmpint(av_new_packet(pkt, len), ==, 0);
+        qtest_memread(qts, DRAM + BASE + bs, pkt->data, len);
+        end_irq(qts);
+        g_assert_cmpint(avcodec_send_packet(ctx, pkt), ==, 0);
+        av_packet_unref(pkt);
+        if (k) {
+            avcodec_send_packet(ctx, NULL);     /* and what it holds back */
+        }
+        while (avcodec_receive_frame(ctx, fr) == 0) {
+            uint8_t y[W * H], uv[W * H / 2];
+
+            g_assert_cmpint(got, <, 2);
+            g_assert_cmpint(fr->width, ==, W);
+            g_assert_cmpint(fr->height, ==, h);
+            g_assert_cmpint(fr->pict_type, ==, got ? AV_PICTURE_TYPE_P :
+                                                     AV_PICTURE_TYPE_I);
+            for (int r = 0; r < h; r++) {
+                memcpy(y + r * W, fr->data[0] + r * fr->linesize[0], W);
+            }
+            for (int i = 0; i < W / 2 * (h / 2); i++) {
+                int r = i / (W / 2), c = i % (W / 2);
+
+                uv[2 * i] = fr->data[1][r * fr->linesize[1] + c];
+                uv[2 * i + 1] = fr->data[2][r * fr->linesize[2] + c];
+            }
+            g_test_message("picture %d: luma %.1f dB, chroma %.1f dB", got,
+                           psnr(y, src[got], W * h),
+                           psnr(uv, src[got] + W * H, W * h / 2));
+            g_assert_cmpfloat(psnr(y, src[got], W * h), >, 36);
+            g_assert_cmpfloat(psnr(uv, src[got] + W * H, W * h / 2), >, 36);
+            got++;
+            av_frame_unref(fr);
+        }
+    }
+    g_assert_cmpint(got, ==, 2);
+    av_frame_free(&fr);
+    av_packet_free(&pkt);
+    avcodec_free_context(&ctx);
+    qtest_quit(qts);
+}
+
+static void test_decode_h264(void)
+{
+    decode(3, H);
+    decode(3, H - 4);
+}
+
+static void test_decode_hevc(void)
+{
+    decode(1, H);
+    decode(1, H - 4);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -760,6 +942,10 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/vpu/two_sources", test_two_sources);
     qtest_add_func("/sigmastar-i6c/vpu/hevc", test_hevc);
     qtest_add_func("/sigmastar-i6c/vpu/hevc_crop", test_hevc_crop);
+#ifdef HAVE_LIBAVCODEC
+    qtest_add_func("/sigmastar-i6c/vpu/decode_h264", test_decode_h264);
+    qtest_add_func("/sigmastar-i6c/vpu/decode_hevc", test_decode_hevc);
+#endif
 
     return g_test_run();
 }
