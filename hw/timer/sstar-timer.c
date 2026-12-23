@@ -113,7 +113,7 @@ static void ch_arm(SStarTimerChannel *c, int64_t now)
     uint64_t k, n;
 
     if (!(c->ctrl & CTRL_RUN)) {
-        timer_del(c->timer);
+        timer_del(&c->timer);
         return;
     }
     k = c->start_count + ns_to_ticks(now - c->start_ns) / (c->div + 1);
@@ -126,12 +126,12 @@ static void ch_arm(SStarTimerChannel *c, int64_t now)
         }
     } else {
         if (k >= c->max) {
-            timer_del(c->timer);
+            timer_del(&c->timer);
             return;
         }
         n = c->max;
     }
-    timer_mod(c->timer, c->start_ns +
+    timer_mod(&c->timer, c->start_ns +
               ticks_to_ns((n - c->start_count) * (c->div + 1)));
 }
 
@@ -244,7 +244,7 @@ static void wdt_arm(SStarTimerState *s)
     uint64_t k, n;
 
     if (!s->wdt_max) {
-        timer_del(s->wdt_timer);
+        timer_del(&s->wdt_timer);
         return;
     }
     k = ns_to_ticks(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->wdt_start_ns);
@@ -253,7 +253,7 @@ static void wdt_arm(SStarTimerState *s)
     if (n <= k) {
         n += 1ULL << 32;
     }
-    timer_mod(s->wdt_timer, s->wdt_start_ns + ticks_to_ns(n));
+    timer_mod(&s->wdt_timer, s->wdt_start_ns + ticks_to_ns(n));
 }
 
 static void wdt_expire(void *opaque)
@@ -400,14 +400,14 @@ static void sstar_timer_reset_hold(Object *obj, ResetType type)
         c->div = 0;
         c->cnt_h_latch = 0;
         ch_rebase(c, now, 0);
-        timer_del(c->timer);
+        timer_del(&c->timer);
         qemu_irq_lower(s->irq[i]);
     }
     s->wdt_max = 0;
     s->wdt_start_ns = now;
     s->wdt_dummy = 0;
     s->wdt_intr_period = 0;
-    timer_del(s->wdt_timer);
+    timer_del(&s->wdt_timer);
     memset(s->regs, 0, sizeof(s->regs));
 }
 
@@ -426,11 +426,21 @@ static void sstar_timer_init(Object *obj)
         sysbus_init_irq(sbd, &s->irq[i]);
     }
     for (int i = 0; i < SSTAR_TIMER_NUM; i++) {
-        s->ch[i].timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, fire[i], s);
+        timer_init_ns(&s->ch[i].timer, QEMU_CLOCK_VIRTUAL, fire[i], s);
     }
-    s->wdt_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, wdt_expire, s);
+    timer_init_ns(&s->wdt_timer, QEMU_CLOCK_VIRTUAL, wdt_expire, s);
     /* Power-on value; a chip reset keeps it */
     s->wdt_rst = WDT_RST_POWER_ON;
+}
+
+static void sstar_timer_finalize(Object *obj)
+{
+    SStarTimerState *s = SSTAR_TIMER(obj);
+
+    for (int i = 0; i < SSTAR_TIMER_NUM; i++) {
+        timer_del(&s->ch[i].timer);
+    }
+    timer_del(&s->wdt_timer);
 }
 
 static const VMStateDescription vmstate_sstar_timer_channel = {
@@ -438,7 +448,7 @@ static const VMStateDescription vmstate_sstar_timer_channel = {
     .version_id = 1,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
-        VMSTATE_TIMER_PTR(timer, SStarTimerChannel),
+        VMSTATE_TIMER(timer, SStarTimerChannel),
         VMSTATE_UINT16(ctrl, SStarTimerChannel),
         VMSTATE_UINT16(hit, SStarTimerChannel),
         VMSTATE_UINT32(max, SStarTimerChannel),
@@ -457,7 +467,7 @@ static const VMStateDescription vmstate_sstar_timer = {
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT_ARRAY(ch, SStarTimerState, SSTAR_TIMER_NUM, 1,
                              vmstate_sstar_timer_channel, SStarTimerChannel),
-        VMSTATE_TIMER_PTR(wdt_timer, SStarTimerState),
+        VMSTATE_TIMER(wdt_timer, SStarTimerState),
         VMSTATE_UINT32(wdt_max, SStarTimerState),
         VMSTATE_INT64(wdt_start_ns, SStarTimerState),
         VMSTATE_UINT16(wdt_rst, SStarTimerState),
@@ -482,6 +492,7 @@ static const TypeInfo sstar_timer_type_info = {
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(SStarTimerState),
     .instance_init = sstar_timer_init,
+    .instance_finalize = sstar_timer_finalize,
     .class_init = sstar_timer_class_init,
 };
 

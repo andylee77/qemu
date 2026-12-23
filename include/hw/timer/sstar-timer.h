@@ -24,7 +24,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SStarTimerState, SSTAR_TIMER)
 #define SSTAR_TIMER_IRQ_WDT     SSTAR_TIMER_NUM
 
 typedef struct SStarTimerChannel {
-    QEMUTimer *timer;
+    QEMUTimer timer;
     uint16_t ctrl;
     uint16_t hit;
     uint32_t max;
@@ -44,7 +44,7 @@ struct SStarTimerState {
 
     SStarTimerChannel ch[SSTAR_TIMER_NUM];
 
-    QEMUTimer *wdt_timer;
+    QEMUTimer wdt_timer;
     uint32_t wdt_max;
     int64_t wdt_start_ns;       /* the last kick */
     uint16_t wdt_rst;           /* WDT_RST_RSTLEN; survives a chip reset */
