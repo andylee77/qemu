@@ -36,7 +36,8 @@
  *   0x08-0x09   write pointer; 0x0A-0x0B the read pointer, live
  *   0x28-0x29   timeout: a 20-bit count; 0x29 bits 15:8 its ratio, bit 7
  *               go on after a poll times out
- *   0x31        bit 0 soft reset, active low: the read pointer to start
+ *   0x31        bit 0 soft reset, active low: the read pointer to start;
+ *               a start is ignored meanwhile (not confirmed on silicon)
  *   0x3C-0x3D   the command that timed out: 0x3D bits 7:0 its opcode,
  *               0x3C the low half of its word1
  *   0x44        final status (raw and not masked); 0x45 raw status:
@@ -519,7 +520,11 @@ static void cmdq_reg_write(SStarCmdqEngine *e, unsigned reg, uint16_t v)
 
     switch (reg) {
     case R_TRIGGER:
-        if (v & TRIGGER_START) {
+        if ((v & TRIGGER_START) && !(e->regs[R_RESET] & RESET_N)) {
+            /* not confirmed on silicon: a start is lost while in reset */
+            qemu_log_mask(LOG_GUEST_ERROR, "sstar-cmdq: engine %d started "
+                          "in reset\n", e->index);
+        } else if (v & TRIGGER_START) {
             trace_sstar_cmdq_kick(e->index, e->rp, cmdq_ptr(e, R_WP_L));
             if (e->state == CMDQ_IDLE) {
                 e->state = CMDQ_RUN;

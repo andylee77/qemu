@@ -227,6 +227,26 @@ static void test_self_reset(void)
     qtest_quit(r.qts);
 }
 
+/* Held in reset the engine does not start, nor when it is let go */
+static void test_start_in_reset(void)
+{
+    Ring r;
+
+    ring_init(&r);
+    qtest_writew(r.qts, CMDQ(RESET), 0);
+    ring_put(&r, WRITE(FIELD(JOB, FENCE), 0x4242, 0));
+    ring_kick(&r);
+    g_assert_cmphex(job(&r, FENCE), ==, 0);
+    g_assert_cmphex(rp(&r), ==, RING_MIU);
+    qtest_writew(r.qts, CMDQ(RESET), 1);
+    qtest_clock_step(r.qts, 1);
+    g_assert_cmphex(job(&r, FENCE), ==, 0);
+    qtest_writew(r.qts, CMDQ(TRIGGER), 0x0002);
+    qtest_clock_step(r.qts, 1);
+    g_assert_cmphex(job(&r, FENCE), ==, 0x4242);
+    qtest_quit(r.qts);
+}
+
 static void wait_fence(Ring *r, uint16_t v)
 {
     for (int i = 0; i < 2000 && job(r, FENCE) != v; i++) {
@@ -327,6 +347,8 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/cmdq/wait", test_wait);
     qtest_add_func("/sigmastar-i6c/cmdq/timeout", test_timeout);
     qtest_add_func("/sigmastar-i6c/cmdq/self_reset", test_self_reset);
+    qtest_add_func("/sigmastar-i6c/cmdq/start_in_reset",
+                   test_start_in_reset);
     qtest_add_func("/sigmastar-i6c/cmdq/migrate", test_migrate);
     qtest_add_func("/sigmastar-i6c/cmdq/bad_state", test_bad_state);
 
