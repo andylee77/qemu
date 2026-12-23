@@ -335,27 +335,42 @@ static bool pp_axis_load(IngenicA1Vc8000dState *s, PpAxis *a, unsigned mode,
     return true;
 }
 
-static void pp_unit(IngenicA1Vc8000dState *s, unsigned u, const uint8_t *nv12,
-                    unsigned w, unsigned h)
+/* One unit's work on one picture: planned and stored with the BQL */
+typedef struct PpUnit {
+    bool run;
+    unsigned u, cx, cy, sw, sh, ow, oh, lpitch, cpitch;
+    bool cr_first;
+    uint32_t luma, chroma;      /* the output buffers */
+    PpAxis ah, av;
+    uint8_t *y, *uv;
+} PpUnit;
+
+struct Vc8000dPp {
+    PpUnit unit[PP_UNITS];
+    unsigned w, h;              /* the decoded picture */
+};
+
+static void pp_unit_plan(IngenicA1Vc8000dState *s, PpUnit *p, unsigned u,
+                         unsigned w, unsigned h)
 {
     const uint32_t *dec = s->dec;
     const uint32_t *r = &dec[PP_BASE + u * PP_STRIDE];
     /* filter registers: tap counts, then the table base two words on */
     const uint32_t *t = &s->dec[u ? 0x1b9 : 0x1b6];
     uint32_t table = t[2];
-    unsigned cx = extract32(r[PP_CROP_POS], 16, 13) * 2;
-    unsigned cy = extract32(r[PP_CROP_POS], 0, 13) * 2;
-    unsigned sw = extract32(r[PP_SRC_SIZE], 16, 16) * 2;
-    unsigned sh = extract32(r[PP_SRC_SIZE], 0, 16) * 2;
-    unsigned ow = extract32(r[PP_OUT_SIZE], 16, 16);
-    unsigned oh = extract32(r[PP_OUT_SIZE], 0, 16);
-    unsigned lpitch = extract32(r[PP_PITCH], 16, 16);
-    unsigned cpitch = extract32(r[PP_PITCH], 0, 16);
-    bool cr_first = r[PP_CTRL] & PP_CR_FIRST;
-    PpAxis ah = { 0 }, av = { 0 };
-    PpPlane luma, chroma;
-    uint8_t *y, *uv;
-    unsigned j;
+
+    p->u = u;
+    p->cx = extract32(r[PP_CROP_POS], 16, 13) * 2;
+    p->cy = extract32(r[PP_CROP_POS], 0, 13) * 2;
+    p->sw = extract32(r[PP_SRC_SIZE], 16, 16) * 2;
+    p->sh = extract32(r[PP_SRC_SIZE], 0, 16) * 2;
+    p->ow = extract32(r[PP_OUT_SIZE], 16, 16);
+    p->oh = extract32(r[PP_OUT_SIZE], 0, 16);
+    p->lpitch = extract32(r[PP_PITCH], 16, 16);
+    p->cpitch = extract32(r[PP_PITCH], 0, 16);
+    p->cr_first = r[PP_CTRL] & PP_CR_FIRST;
+    p->luma = r[PP_LUMA];
+    p->chroma = r[PP_CHROMA];
 
     if (!(r[PP_CTRL] & PP_E)) {
         return;
@@ -365,70 +380,117 @@ static void pp_unit(IngenicA1Vc8000dState *s, unsigned u, const uint8_t *nv12,
                       "format 0x%08x\n", u, r[PP_CTRL]);
         return;
     }
-    if (!ow || !oh || ow > MAX_PP_DIM || oh > MAX_PP_DIM) {
+    if (!p->ow || !p->oh || p->ow > MAX_PP_DIM || p->oh > MAX_PP_DIM) {
         return;
     }
-    if (!sw || !sh) {
-        sw = MIN(w, ow);
-        sh = MIN(h, oh);
+    if (!p->sw || !p->sh) {
+        p->sw = MIN(w, p->ow);
+        p->sh = MIN(h, p->oh);
     }
-    if (cx + sw > w || cy + sh > h) {
+    if (p->cx + p->sw > w || p->cy + p->sh > h) {
         qemu_log_mask(LOG_GUEST_ERROR, "ingenic-a1-vc8000d: PP window "
                       "%ux%u at %u,%u outside the %ux%u picture\n",
-                      sw, sh, cx, cy, w, h);
+                      p->sw, p->sh, p->cx, p->cy, w, h);
         return;
     }
-    if (!pp_axis_load(s, &ah, extract32(r[PP_SCALE_V], 25, 2),
+    if (!pp_axis_load(s, &p->ah, extract32(r[PP_SCALE_V], 25, 2),
                       extract32(dec[0x1b5], u ? 8 : 24, 8),
                       extract32(r[PP_SCALE_INV], 16, 16),
                       extract32(t[0], 0, 12), table, 0, true) ||
-        !pp_axis_load(s, &av, extract32(r[PP_SCALE_V], 23, 2),
+        !pp_axis_load(s, &p->av, extract32(r[PP_SCALE_V], 23, 2),
                       extract32(dec[0x1b5], u ? 0 : 16, 8),
                       extract32(r[PP_SCALE_INV], 0, 16),
                       extract32(t[0], 12, 12), table,
-                      ah.coef ? 17 * ah.stride : 0, false)) {
+                      p->ah.coef ? 17 * p->ah.stride : 0, false)) {
         qemu_log_mask(LOG_GUEST_ERROR, "ingenic-a1-vc8000d: PP unit %u: no "
                       "filter table\n", u);
-        g_free(ah.coef);
-        g_free(ah.rev);
-        g_free(av.coef);
-        g_free(av.rev);
+        g_free(p->ah.coef);
+        g_free(p->ah.rev);
+        g_free(p->av.coef);
+        g_free(p->av.rev);
+        p->ah.coef = p->av.coef = NULL;
         return;
     }
-    luma = (PpPlane){ nv12 + (size_t)cy * w + cx, sw, sh, w, 1 };
-    chroma = (PpPlane){ nv12 + (size_t)w * h + (size_t)(cy / 2) * w + cx,
-                        sw / 2, sh / 2, w, 2 };
-    y = g_malloc0((size_t)oh * MAX(lpitch, ow));
-    uv = g_malloc0((size_t)(oh / 2) * MAX(cpitch, ow));
-    pp_plane(&ah, &av, &luma, ow, oh, y, lpitch, 1);
-    pp_plane(&ah, &av, &chroma, ow / 2, oh / 2, uv + cr_first, cpitch, 2);
-    chroma.d++;
-    pp_plane(&ah, &av, &chroma, ow / 2, oh / 2, uv + !cr_first, cpitch, 2);
-    for (j = 0; j < oh; j++) {
-        address_space_write(s->as, r[PP_LUMA] + (size_t)j * lpitch,
-                            MEMTXATTRS_UNSPECIFIED, y + (size_t)j * lpitch,
-                            ow);
-    }
-    for (j = 0; j < oh / 2; j++) {
-        address_space_write(s->as, r[PP_CHROMA] + (size_t)j * cpitch,
-                            MEMTXATTRS_UNSPECIFIED, uv + (size_t)j * cpitch,
-                            ow);
-    }
-    trace_ingenic_a1_vc8000d_pp(u, sw, sh, ow, oh, r[PP_LUMA]);
-    g_free(y);
-    g_free(uv);
-    g_free(ah.coef);
-    g_free(ah.rev);
-    g_free(av.coef);
-    g_free(av.rev);
+    p->run = true;
 }
 
-void vc8000d_pp_run(IngenicA1Vc8000dState *s, const uint8_t *nv12,
-                    unsigned w, unsigned h)
+Vc8000dPp *vc8000d_pp_plan(IngenicA1Vc8000dState *s, unsigned w, unsigned h)
+{
+    Vc8000dPp *pp = g_new0(Vc8000dPp, 1);
+    unsigned u;
+
+    pp->w = w;
+    pp->h = h;
+    for (u = 0; u < PP_UNITS; u++) {
+        pp_unit_plan(s, &pp->unit[u], u, w, h);
+    }
+    return pp;
+}
+
+void vc8000d_pp_compute(Vc8000dPp *pp, const uint8_t *nv12)
+{
+    unsigned w = pp->w, h = pp->h, u;
+
+    for (u = 0; u < PP_UNITS; u++) {
+        PpUnit *p = &pp->unit[u];
+        PpPlane luma, chroma;
+
+        if (!p->run) {
+            continue;
+        }
+        luma = (PpPlane){ nv12 + (size_t)p->cy * w + p->cx, p->sw, p->sh,
+                          w, 1 };
+        chroma = (PpPlane){ nv12 + (size_t)w * h + (size_t)(p->cy / 2) * w +
+                            p->cx, p->sw / 2, p->sh / 2, w, 2 };
+        p->y = g_malloc0((size_t)p->oh * MAX(p->lpitch, p->ow));
+        p->uv = g_malloc0((size_t)(p->oh / 2) * MAX(p->cpitch, p->ow));
+        pp_plane(&p->ah, &p->av, &luma, p->ow, p->oh, p->y, p->lpitch, 1);
+        pp_plane(&p->ah, &p->av, &chroma, p->ow / 2, p->oh / 2,
+                 p->uv + p->cr_first, p->cpitch, 2);
+        chroma.d++;
+        pp_plane(&p->ah, &p->av, &chroma, p->ow / 2, p->oh / 2,
+                 p->uv + !p->cr_first, p->cpitch, 2);
+    }
+}
+
+void vc8000d_pp_store(IngenicA1Vc8000dState *s, Vc8000dPp *pp)
+{
+    unsigned u, j;
+
+    for (u = 0; u < PP_UNITS; u++) {
+        PpUnit *p = &pp->unit[u];
+
+        if (!p->run || !p->y) {
+            continue;
+        }
+        for (j = 0; j < p->oh; j++) {
+            address_space_write(s->as, p->luma + (size_t)j * p->lpitch,
+                                MEMTXATTRS_UNSPECIFIED,
+                                p->y + (size_t)j * p->lpitch, p->ow);
+        }
+        for (j = 0; j < p->oh / 2; j++) {
+            address_space_write(s->as, p->chroma + (size_t)j * p->cpitch,
+                                MEMTXATTRS_UNSPECIFIED,
+                                p->uv + (size_t)j * p->cpitch, p->ow);
+        }
+        trace_ingenic_a1_vc8000d_pp(u, p->sw, p->sh, p->ow, p->oh, p->luma);
+    }
+}
+
+void vc8000d_pp_free(Vc8000dPp *pp)
 {
     unsigned u;
 
-    for (u = 0; u < PP_UNITS; u++) {
-        pp_unit(s, u, nv12, w, h);
+    if (!pp) {
+        return;
     }
+    for (u = 0; u < PP_UNITS; u++) {
+        g_free(pp->unit[u].ah.coef);
+        g_free(pp->unit[u].ah.rev);
+        g_free(pp->unit[u].av.coef);
+        g_free(pp->unit[u].av.rev);
+        g_free(pp->unit[u].y);
+        g_free(pp->unit[u].uv);
+    }
+    g_free(pp);
 }

@@ -131,7 +131,13 @@ static void vc8000d_dec_write(IngenicA1Vc8000dState *s, unsigned idx,
     case DEC_CTRL:
         s->dec[DEC_CTRL] = val;
         if (val & DEC_CTRL_E) {
-            vc8000d_codec_run(s);
+            Vc8000dJob *j = vc8000d_job_new(s);
+
+            if (j) {
+                vc8000d_job_compute(j);
+                vc8000d_job_finish(j);
+                vc8000d_job_free(j);
+            }
             s->dec[DEC_CTRL] &= ~DEC_CTRL_E;
             s->dec[DEC_CTRL] |= DEC_CTRL_IRQ;
         }

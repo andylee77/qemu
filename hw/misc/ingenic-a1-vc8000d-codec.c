@@ -72,6 +72,20 @@ struct Vc8000dCodec {
     Error *blocker;     /* libavcodec holds the pictures, not guest RAM */
 };
 
+struct Vc8000dJob {
+    Vc8000dCodec *c;
+    StreamCtx *x;
+    bool hevc;
+    bool ok;            /* the decoder gave a picture */
+    uint32_t base, ring, off, len, out, out_uv;
+    unsigned w, h, nslices;
+    size_t end;
+    GByteArray *all;
+    uint8_t *img;       /* the picture, NV12 */
+    uint32_t crc_y, crc_uv;
+    Vc8000dPp *pp;
+};
+
 typedef struct Nal {
     size_t start;       /* of the 00 00 [00] 01 prefix */
     size_t data;        /* first byte after the prefix: the NAL header */
@@ -218,24 +232,17 @@ static void put_nal(GByteArray *a, const uint8_t *b, const Nal *n)
     g_byte_array_append(a, b + n->data, n->end - n->data);
 }
 
-static void fill_grey(IngenicA1Vc8000dState *s, uint32_t out,
-                      uint32_t out_uv, unsigned w, unsigned h)
+static uint8_t *nv12_grey(unsigned w, unsigned h)
 {
-    size_t n = (size_t)w * h;
-    uint8_t *g = g_malloc(n * 3 / 2);
+    uint8_t *img = g_malloc((size_t)w * h * 3 / 2);
 
-    memset(g, 0x80, n * 3 / 2);
-    address_space_write(s->as, out, MEMTXATTRS_UNSPECIFIED, g, n);
-    address_space_write(s->as, out_uv, MEMTXATTRS_UNSPECIFIED, g, n / 2);
-    vc8000d_pp_run(s, g, w, h);
-    g_free(g);
+    memset(img, 0x80, (size_t)w * h * 3 / 2);
+    return img;
 }
 
 #ifdef CONFIG_INGENIC_VDEC_AVCODEC
-/* The picture to the output address, NV12, w x h of coded macroblocks */
-static void write_nv12(IngenicA1Vc8000dState *s, uint32_t out,
-                       uint32_t out_uv, unsigned w, unsigned h,
-                       const Vc8000dPicture *pic)
+/* The picture as NV12, w x h of coded macroblocks */
+static uint8_t *nv12_pack(const Vc8000dPicture *pic, unsigned w, unsigned h)
 {
     uint8_t *img = g_malloc0((size_t)w * h * 3 / 2);
     uint8_t *uv = img + (size_t)w * h;
@@ -254,14 +261,7 @@ static void write_nv12(IngenicA1Vc8000dState *s, uint32_t out,
             uv[(size_t)y * w + 2 * x + 1] = cr[x];
         }
     }
-    address_space_write(s->as, out, MEMTXATTRS_UNSPECIFIED, img,
-                        (size_t)w * h);
-    address_space_write(s->as, out_uv, MEMTXATTRS_UNSPECIFIED, uv,
-                        (size_t)w * h / 2);
-    trace_ingenic_a1_vc8000d_pic(out, w, h, crc32(0, img, (size_t)w * h),
-                                 crc32(0, uv, (size_t)w * h / 2));
-    vc8000d_pp_run(s, img, w, h);
-    g_free(img);
+    return img;
 }
 #endif
 
@@ -346,7 +346,89 @@ static void learn_params(Vc8000dCodec *c, StreamCtx *x, const NalKind *k,
     g_free(b);
 }
 
-static void run_picture(Vc8000dCodec *c, bool hevc)
+void vc8000d_job_free(Vc8000dJob *j)
+{
+    g_byte_array_free(j->all, true);
+    g_free(j->img);
+    vc8000d_pp_free(j->pp);
+    g_free(j);
+}
+
+void vc8000d_job_compute(Vc8000dJob *j)
+{
+    size_t n = (size_t)j->w * j->h;
+
+#ifdef CONFIG_INGENIC_VDEC_AVCODEC
+    StreamCtx *x = j->x;
+
+    if (j->nslices && !x->avc) {
+        x->avc = vc8000d_avc_open(j->hevc);
+    }
+    if (j->nslices && x->avc) {
+        Vc8000dPicture pic;
+
+        j->ok = vc8000d_avc_decode(x->avc, j->all->data, j->all->len, &pic);
+        if (j->ok) {
+            j->img = nv12_pack(&pic, j->w, j->h);
+        }
+    }
+#endif
+    if (j->nslices && !j->img) {
+        j->img = nv12_grey(j->w, j->h);
+    }
+    if (j->img) {
+        j->crc_y = crc32(0, j->img, n);
+        j->crc_uv = crc32(0, j->img + n, n / 2);
+        vc8000d_pp_compute(j->pp, j->img);
+    }
+}
+
+void vc8000d_job_finish(Vc8000dJob *j)
+{
+    IngenicA1Vc8000dState *s = j->c->s;
+    uint32_t *r = s->dec;
+
+    if (j->nslices) {
+        size_t n = (size_t)j->w * j->h;
+
+        if (!j->ok) {
+#ifdef CONFIG_INGENIC_VDEC_AVCODEC
+            StreamCtx *x = j->x;
+
+            if (x->avc) {
+                qemu_log_mask(LOG_GUEST_ERROR, "ingenic-a1-vc8000d: no "
+                              "picture for the job at 0x%x, %u bytes, %u "
+                              "slices, parameter sets %u/%u/%u bytes\n",
+                              j->base + j->off, j->len, j->nslices,
+                              x->ps[0]->len, x->ps[1]->len, x->ps[2]->len);
+            } else
+#endif
+            if (!s->warned_nodec) {
+                qemu_log_mask(LOG_UNIMP, "ingenic-a1-vc8000d: no libavcodec, "
+                              "pictures are grey\n");
+                s->warned_nodec = true;
+            }
+        }
+        address_space_write(s->as, j->out, MEMTXATTRS_UNSPECIFIED, j->img, n);
+        address_space_write(s->as, j->out_uv, MEMTXATTRS_UNSPECIFIED,
+                            j->img + n, n / 2);
+        if (j->ok) {
+            trace_ingenic_a1_vc8000d_pic(j->out, j->w, j->h, j->crc_y,
+                                         j->crc_uv);
+        }
+        vc8000d_pp_store(s, j->pp);
+        r[1] |= DEC_RDY;
+    } else {
+        r[1] |= DEC_BUF_EMPTY;
+    }
+    if (j->ring) {
+        r[R_STRM_BASE] = j->base + (j->off + (j->end & ~7u)) % j->ring;
+    } else {
+        r[R_STRM_BASE] = (j->base + j->off + j->end) & ~7u;
+    }
+}
+
+static Vc8000dJob *picture_job(Vc8000dCodec *c, bool hevc)
 {
     const NalKind *k = hevc ? &hevc_kind : &h264_kind;
     IngenicA1Vc8000dState *s = c->s;
@@ -358,9 +440,9 @@ static void run_picture(Vc8000dCodec *c, bool hevc)
     uint32_t len = MIN(r[R_STRM_LEN], MAX_STREAM);
     unsigned w = extract32(r[R_PICSIZE], 19, 13) * 8;
     unsigned h = extract32(r[R_PICSIZE], 6, 13) * 8;
-    uint32_t out = r[R_OUT];
     StreamCtx *x = ctx_get(c, base);
     GByteArray *pkt = g_byte_array_new();
+    Vc8000dJob *j;
     uint8_t *b;
     size_t cur = 0, end;
     unsigned nslices = 0, i;
@@ -378,7 +460,8 @@ static void run_picture(Vc8000dCodec *c, bool hevc)
         qemu_log_mask(LOG_GUEST_ERROR, "ingenic-a1-vc8000d: %ux%u picture\n",
                       w, h);
         r[1] |= DEC_BUF_EMPTY;
-        return;
+        g_byte_array_free(pkt, true);
+        return NULL;
     }
     b = g_malloc(len + 4);
     ring_read(s->as, base, ring, off, b, len);
@@ -414,80 +497,56 @@ static void run_picture(Vc8000dCodec *c, bool hevc)
         cur = n.end;
     }
     trace_ingenic_a1_vc8000d_job(hevc ? MODE_HEVC : MODE_H264, base + off, len,
-                                 out);
+                                 r[R_OUT]);
 
+    j = g_new0(Vc8000dJob, 1);
+    j->c = c;
+    j->x = x;
+    j->hevc = hevc;
+    j->base = base;
+    j->ring = ring;
+    j->off = off;
+    j->len = len;
+    j->out = r[R_OUT];
+    j->out_uv = r[R_OUT_CHROMA];
+    j->w = w;
+    j->h = h;
+    j->nslices = nslices;
+    j->end = end;
+    j->all = g_byte_array_new();
     if (nslices) {
-        GByteArray *all = g_byte_array_new();
-        bool ok = false;
-
+        j->pp = vc8000d_pp_plan(s, w, h);
         for (i = 0; i < 3; i++) {
-            g_byte_array_append(all, x->ps[i]->data, x->ps[i]->len);
+            g_byte_array_append(j->all, x->ps[i]->data, x->ps[i]->len);
         }
-        g_byte_array_append(all, pkt->data, pkt->len);
-#ifdef CONFIG_INGENIC_VDEC_AVCODEC
-        if (!x->avc) {
-            x->avc = vc8000d_avc_open(hevc);
-            if (x->avc && !c->blocker) {
-                error_setg(&c->blocker, "ingenic-a1-vc8000d: a decoder holds "
-                           "the reference pictures");
-                if (migrate_add_blocker(&c->blocker, NULL) < 0) {
-                    error_free(c->blocker);
-                    c->blocker = NULL;
-                }
-            }
-        }
-        if (x->avc) {
-            Vc8000dPicture pic;
-
-            if (vc8000d_avc_decode(x->avc, all->data, all->len, &pic)) {
-                write_nv12(s, out, r[R_OUT_CHROMA], w, h, &pic);
-                ok = true;
-            }
-        }
-#endif
-        if (!ok) {
-#ifdef CONFIG_INGENIC_VDEC_AVCODEC
-            if (x->avc) {
-                qemu_log_mask(LOG_GUEST_ERROR, "ingenic-a1-vc8000d: no "
-                              "picture for the job at 0x%x, %u bytes, %u "
-                              "slices, parameter sets %u/%u/%u bytes\n",
-                              base + off, len, nslices, x->ps[0]->len,
-                              x->ps[1]->len, x->ps[2]->len);
-            } else
-#endif
-            if (!s->warned_nodec) {
-                qemu_log_mask(LOG_UNIMP, "ingenic-a1-vc8000d: no libavcodec, "
-                              "pictures are grey\n");
-                s->warned_nodec = true;
-            }
-            fill_grey(s, out, r[R_OUT_CHROMA], w, h);
-        }
-        g_byte_array_free(all, true);
-        r[1] |= DEC_RDY;
-    } else {
-        r[1] |= DEC_BUF_EMPTY;
-    }
-    if (ring) {
-        r[R_STRM_BASE] = base + (off + (end & ~7u)) % ring;
-    } else {
-        r[R_STRM_BASE] = (base + off + end) & ~7u;
+        g_byte_array_append(j->all, pkt->data, pkt->len);
     }
     g_byte_array_free(pkt, true);
     g_free(b);
+
+#ifdef CONFIG_INGENIC_VDEC_AVCODEC
+    if (nslices && !c->blocker) {
+        error_setg(&c->blocker, "ingenic-a1-vc8000d: a decoder holds the "
+                   "reference pictures");
+        if (migrate_add_blocker(&c->blocker, NULL) < 0) {
+            error_free(c->blocker);
+            c->blocker = NULL;
+        }
+    }
+#endif
+    return j;
 }
 
-void vc8000d_codec_run(IngenicA1Vc8000dState *s)
+Vc8000dJob *vc8000d_job_new(IngenicA1Vc8000dState *s)
 {
     Vc8000dCodec *c = s->codec;
 
     s->dec[1] &= ~(DEC_RDY | DEC_BUF_EMPTY);
     switch (s->dec[R_MODE] >> 27) {
     case MODE_H264:
-        run_picture(c, false);
-        break;
+        return picture_job(c, false);
     case MODE_HEVC:
-        run_picture(c, true);
-        break;
+        return picture_job(c, true);
     default:
         {
             unsigned i;
@@ -502,4 +561,5 @@ void vc8000d_codec_run(IngenicA1Vc8000dState *s)
                       s->dec[R_MODE] >> 27);
         s->dec[1] |= DEC_RDY;
     }
+    return NULL;
 }
