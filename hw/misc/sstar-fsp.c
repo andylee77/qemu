@@ -986,16 +986,23 @@ static void sstar_fsp_realize(DeviceState *dev, Error **errp)
             }
             s->size = ingenic_sfc_nor_size(s->blk_len);
         }
+        if (s->blk_len > s->size) {
+            error_setg(errp, "the flash image has %" PRId64 " bytes; %s "
+                       "%" PRIu32 " MiB", s->blk_len,
+                       s->nand ? "its SNI gives a SPI NAND of" :
+                                 "the most a SPI NOR has here is",
+                       (uint32_t)(s->size / MiB));
+            return;
+        }
     }
     s->data = g_malloc(s->size);
     memset(s->data, 0xff, s->size);
     if (s->blk && s->blk_len &&
-        blk_pread(s->blk, 0, MIN(s->blk_len, s->size), s->data, 0) < 0) {
+        blk_pread(s->blk, 0, s->blk_len, s->data, 0) < 0) {
         error_setg(errp, "failed to read the flash image");
         g_clear_pointer(&s->data, g_free);
         return;
     }
-    s->blk_len = MIN(s->blk_len, s->size);
 
     if (s->nand) {
         uint32_t pages = s->size / s->page_size;

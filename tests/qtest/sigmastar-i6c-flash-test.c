@@ -1340,6 +1340,38 @@ static void test_nand_size(void)
     }
 }
 
+static void image_resize(const char *path, off_t size)
+{
+    int fd = open(path, O_WRONLY);
+
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(ftruncate(fd, size), ==, 0);
+    close(fd);
+}
+
+/* An image larger than its part is refused, not cut */
+static void test_image_size(void)
+{
+    g_autofree char *nor = make_nor_image(NULL, 0);
+    g_autofree char *nand = make_nand_image();
+    g_autofree char *nor_args = g_strdup_printf(
+        "-machine ssc377d -drive if=mtd,format=raw,file=%s", nor);
+    g_autofree char *nand_args = g_strdup_printf(
+        "-machine ssc377d -drive if=mtd,format=raw,file=%s", nand);
+    QTestState *qts;
+
+    image_resize(nor, 64 * 1024 * 1024);
+    qts = qtest_init(nor_args);
+    qtest_quit(qts);
+    image_resize(nor, 64 * 1024 * 1024 + 512);
+    i6c_refused(nor_args, "the most a SPI NOR has here is 64 MiB");
+    unlink(nor);
+
+    image_resize(nand, NAND_SIZE + 512);
+    i6c_refused(nand_args, "its SNI gives a SPI NAND of 2 MiB");
+    unlink(nand);
+}
+
 /* With a flash image and no firmware, reset copies the IPL to the IMI */
 static void test_rom_ipl(void)
 {
@@ -1387,6 +1419,7 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/nand/program-erase",
                    test_nand_program_erase);
     qtest_add_func("sigmastar-i6c/nand/size", test_nand_size);
+    qtest_add_func("sigmastar-i6c/flash/image-size", test_image_size);
     qtest_add_func("sigmastar-i6c/rom/ipl", test_rom_ipl);
 
     return g_test_run();
