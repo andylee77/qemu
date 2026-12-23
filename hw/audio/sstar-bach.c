@@ -163,7 +163,7 @@ static void bach_capture(SStarBachState *s, uint64_t n)
     if (!size) {
         return;
     }
-    if (s->wpos >= size) {
+    if (s->wpos >= size || size - s->wpos < fb) {
         s->wpos = 0;
     }
     /* Past a full ring the frames are lost */
@@ -192,7 +192,8 @@ static void bach_capture(SStarBachState *s, uint64_t n)
         address_space_write(&s->miu_as, base + s->wpos,
                             MEMTXATTRS_UNSPECIFIED, buf, k * fb);
         s->wpos += k * fb;
-        if (s->wpos >= size) {
+        /* the mono mode changed on the way can leave half a frame */
+        if (size - s->wpos < fb) {
             s->wpos = 0;
         }
         s->level += k * fb;

@@ -255,6 +255,30 @@ static void test_full(void)
     qtest_quit(qts);
 }
 
+/*
+ * The mono mode turned off after an odd number of frames: the ring's end is
+ * then half a frame off, and the capture still goes round it
+ */
+static void test_mono_change(void)
+{
+    QTestState *qts = qtest_init("-machine ssc377d");
+
+    /* 16 kHz, a ring of 256 bytes, 65 frames of 2 bytes */
+    qtest_writew(qts, BACH(MONO), 0x4000);
+    open_ring(qts, 0x100, 1, 0x40);
+    qtest_clock_step(qts, 65 * 62500 + 1);
+    g_assert_cmpuint(level_bytes(qts), ==, 65 * 2 & ~15);
+    qtest_writew(qts, BACH(MONO), 0);
+    for (int i = 0; i < 20; i++) {
+        trig(qts);
+        trig(qts);
+        qtest_clock_step(qts, 2 * MS);
+        g_assert_cmphex(qtest_readw(qts, BACH(FLAGS)) & FL_FULL, ==, 0);
+        g_assert_cmpuint(level_bytes(qts), >=, 0x70);
+    }
+    qtest_quit(qts);
+}
+
 static void test_irq(void)
 {
     QTestState *qts = qtest_init("-machine ssc377d");
@@ -337,6 +361,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/audio/rate", test_rate);
     qtest_add_func("/sigmastar-i6c/audio/level", test_level);
     qtest_add_func("/sigmastar-i6c/audio/full", test_full);
+    qtest_add_func("/sigmastar-i6c/audio/mono_change", test_mono_change);
     qtest_add_func("/sigmastar-i6c/audio/irq", test_irq);
     qtest_add_func("/sigmastar-i6c/audio/tone", test_tone);
 
