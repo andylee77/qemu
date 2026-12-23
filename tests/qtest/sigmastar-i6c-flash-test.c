@@ -558,6 +558,10 @@ static void test_bdma_long(void)
     }
     long_copy_start(qts, data);
     long_copy_check(qts, data);
+    /* A write of the status register's other byte is no 1 to its bits */
+    long_copy_start(qts, data);
+    qtest_writeb(qts, BDMA(0, BDMA_STATUS) + 1, 0);
+    long_copy_check(qts, data);
 
     /* The stop bit, a 1 to the busy bit and a reset give it up */
     long_copy_start(qts, data);
@@ -949,6 +953,15 @@ static void test_fire_given_up(void)
     program_prepare(qts);
     bdma_start_fsp(qts, 0, NEW_DATA, PROG_LEN);
     program_fire(qts);
+    check_bdma_status(qts, 0, BDMA_DONE);
+    program_check(qts);
+
+    /* Not by a write of the other byte, with that bit still set */
+    program_prepare(qts);
+    program_fire(qts);
+    g_assert_cmphex(qtest_readw(qts, FSP(FSP_CTRL)), ==, 0x0007);
+    qtest_writeb(qts, FSP(FSP_CTRL) + 1, 0);
+    bdma_start_fsp(qts, 0, NEW_DATA, PROG_LEN);
     check_bdma_status(qts, 0, BDMA_DONE);
     program_check(qts);
 

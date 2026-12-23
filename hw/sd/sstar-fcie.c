@@ -401,7 +401,9 @@ static void fcie_write(void *opaque, hwaddr addr, uint64_t value,
 {
     SStarFcieState *s = SSTAR_FCIE(opaque);
     unsigned r = SSTAR_RIU_REG(addr);
-    uint16_t v = sstar_riu_slot_write(s->regs[r], addr, size, value);
+    bool w1c = r == R_MIE_EVENT || r == R_SD_STS;
+    uint16_t v = sstar_riu_slot_write(w1c ? 0 : s->regs[r], addr, size,
+                                      value);
     uint16_t set = v & ~s->regs[r];
 
     switch (r) {

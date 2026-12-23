@@ -51,6 +51,8 @@
 #define STS_FLR             0x0008
 #define STS_HALTED          0x1000
 #define PORT_CCS            0x0001
+#define PORT_CSC            0x0002
+#define PORT_PPOWER         0x1000
 
 static uint32_t ehci_rd(QTestState *qts, int x)
 {
@@ -114,6 +116,26 @@ static void test_ehci(void)
     qtest_clock_step(qts, 1100 * 1000 * 1000);
     g_assert_cmphex(ehci_rd(qts, USBSTS) & STS_FLR, ==, STS_FLR);
     g_assert_true(qtest_get_irq(qts, SPI_IRQ(UHC_LINE)));
+
+    /* A byte clears the bits written in it, and with one high half only */
+    qtest_writeb(qts, UHC_LO(USBSTS) + 1, 0);
+    qtest_writew(qts, UHC_HI(USBSTS), 0);
+    g_assert_cmphex(ehci_rd(qts, USBSTS) & (STS_FLR | STS_PCD), ==,
+                    STS_FLR | STS_PCD);
+    qtest_writeb(qts, UHC_LO(USBSTS), STS_FLR);
+    qtest_writeb(qts, UHC_LO(USBSTS) + 1, 0);
+    qtest_writew(qts, UHC_HI(USBSTS), 0);
+    g_assert_cmphex(ehci_rd(qts, USBSTS) & (STS_FLR | STS_PCD), ==, STS_PCD);
+    qtest_clock_step(qts, 1100 * 1000 * 1000);
+    qtest_writew(qts, UHC_HI(USBSTS), 0);
+    g_assert_cmphex(ehci_rd(qts, USBSTS) & (STS_FLR | STS_PCD), ==,
+                    STS_FLR | STS_PCD);
+    g_assert_cmphex(ehci_rd(qts, PORTSC) & PORT_CSC, ==, PORT_CSC);
+    qtest_writeb(qts, UHC_LO(PORTSC) + 1, PORT_PPOWER >> 8);
+    qtest_writew(qts, UHC_HI(PORTSC), 0);
+    g_assert_cmphex(ehci_rd(qts, PORTSC) & PORT_CSC, ==, PORT_CSC);
+    ehci_wr(qts, PORTSC, PORT_PPOWER | PORT_CSC);
+    g_assert_cmphex(ehci_rd(qts, PORTSC) & PORT_CSC, ==, 0);
     ehci_wr(qts, USBSTS, STS_FLR | STS_PCD);
     g_assert_cmphex(ehci_rd(qts, USBSTS) & (STS_FLR | STS_PCD), ==, 0);
     g_assert_false(qtest_get_irq(qts, SPI_IRQ(UHC_LINE)));

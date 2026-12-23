@@ -303,7 +303,8 @@ static void sstar_bdma_write(void *opaque, hwaddr addr, uint64_t value,
     int ch = addr / SSTAR_BDMA_CH_STRIDE;
     int reg = SSTAR_RIU_REG(addr % SSTAR_BDMA_CH_STRIDE);
     uint16_t *r = s->regs[ch];
-    uint16_t v = sstar_riu_slot_write(r[reg], addr, size, value);
+    uint16_t v = sstar_riu_slot_write(reg == REG_STATUS ? 0 : r[reg], addr,
+                                      size, value);
 
     switch (reg) {
     case REG_CTRL:

@@ -8,7 +8,8 @@
 
 /*
  * As the ssc377d machine has them, with no firmware: the chip ID and boot
- * strap, the RIU's access widths, the L3 bridge's flush status, the CPU
+ * strap, the RIU's access widths, byte writes of registers that a written 1
+ * clears, the L3 bridge's flush status, the CPU
  * PLL's done bit and boot word, the USB PHY's calibration, the chip reset
  * key; the GPIO pads' input levels; the PM ISP port's ready bits; the
  * main intc's masks, polarities and FIQ latches as they reach the GIC;
@@ -38,6 +39,8 @@
 #define PM_SLEEP_RESET      REG(0x000e, 0x2e)
 #define PADGPIO(r)          REG(0x103e, (r))
 #define PM_ISP(r)           REG(0x0008, (r))
+#define BDMA0(r)            REG(0x1002, (r))
+#define FCIE(r)             REG(0x1410, (r))
 
 #define INTC(r)             REG(0x1009, (r))
 #define FIQ_MASK            0x44
@@ -151,6 +154,55 @@ static void test_riu_widths(void)
     qtest_writew(qts, MAILBOX_0 + 2, 0xaaaa);
     g_assert_cmphex(qtest_readw(qts, MAILBOX_0 + 2), ==, 0);
     g_assert_cmphex(qtest_readw(qts, MAILBOX_0), ==, 0x5678);
+    qtest_quit(qts);
+}
+
+/* A byte write clears the status bits in its own byte, no others */
+static void test_riu_w1c(void)
+{
+    QTestState *qts = start(NULL);
+
+    /* BDMA channel 0, a pattern fill: done and interrupt */
+    qtest_writew(qts, BDMA0(0x02), 0x4024);
+    qtest_writew(qts, BDMA0(0x03), 0x0002);
+    qtest_writew(qts, BDMA0(0x07), 0x0010);
+    qtest_writew(qts, BDMA0(0x08), 0x0040);
+    qtest_writew(qts, BDMA0(0x00), 1);
+    g_assert_cmphex(qtest_readw(qts, BDMA0(0x01)), ==, 0x000c);
+    qtest_writeb(qts, BDMA0(0x01) + 1, 0);
+    g_assert_cmphex(qtest_readw(qts, BDMA0(0x01)), ==, 0x000c);
+    qtest_writeb(qts, BDMA0(0x01), 0x08);
+    g_assert_cmphex(qtest_readw(qts, BDMA0(0x01)), ==, 0x0004);
+
+    /* The SD host with no card: CMD8 gets no response */
+    qtest_writew(qts, FCIE(0x20), 0x0048);
+    qtest_writew(qts, FCIE(0x0a), 0x0505);
+    qtest_writew(qts, FCIE(0x0c), 0x0046);
+    g_assert_cmphex(qtest_readw(qts, FCIE(0x00)), ==, 0x0006);
+    g_assert_cmphex(qtest_readw(qts, FCIE(0x0d)) & 0x3f, ==, 0x0008);
+    qtest_writeb(qts, FCIE(0x00) + 1, 0);
+    qtest_writeb(qts, FCIE(0x0d) + 1, 0xff);
+    g_assert_cmphex(qtest_readw(qts, FCIE(0x00)), ==, 0x0006);
+    g_assert_cmphex(qtest_readw(qts, FCIE(0x0d)) & 0x3f, ==, 0x0008);
+    qtest_writeb(qts, FCIE(0x00), 0x02);
+    qtest_writeb(qts, FCIE(0x0d), 0x08);
+    g_assert_cmphex(qtest_readw(qts, FCIE(0x00)), ==, 0x0004);
+    g_assert_cmphex(qtest_readw(qts, FCIE(0x0d)) & 0x3f, ==, 0);
+
+    /* TIMER0's hit */
+    qtest_writew(qts, TMR(0, TMR_MAX_L), 120);
+    qtest_writew(qts, TMR(0, TMR_MAX_H), 0);
+    qtest_writew(qts, TMR(0, TMR_CTRL), CTRL_TRIG);
+    qtest_clock_step(qts, MS);
+    g_assert_cmphex(qtest_readw(qts, TMR(0, TMR_HIT)), ==, 1);
+    qtest_writeb(qts, TMR(0, TMR_HIT) + 1, 0);
+    g_assert_cmphex(qtest_readw(qts, TMR(0, TMR_HIT)), ==, 1);
+    qtest_writeb(qts, TMR(0, TMR_HIT), 1);
+    g_assert_cmphex(qtest_readw(qts, TMR(0, TMR_HIT)), ==, 0);
+    /* A byte of any other register leaves its other byte */
+    qtest_writeb(qts, TMR(0, TMR_DIV), 0x34);
+    qtest_writeb(qts, TMR(0, TMR_DIV) + 1, 0x12);
+    g_assert_cmphex(qtest_readw(qts, TMR(0, TMR_DIV)), ==, 0x1234);
     qtest_quit(qts);
 }
 
@@ -622,6 +674,7 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/chip-id", test_chip_id);
     qtest_add_func("sigmastar-i6c/parts", test_parts);
     qtest_add_func("sigmastar-i6c/riu-widths", test_riu_widths);
+    qtest_add_func("sigmastar-i6c/riu-w1c", test_riu_w1c);
     qtest_add_func("sigmastar-i6c/l3-flush", test_l3_flush);
     qtest_add_func("sigmastar-i6c/cpu-pll", test_cpu_pll);
     qtest_add_func("sigmastar-i6c/utmi-cal", test_utmi_cal);

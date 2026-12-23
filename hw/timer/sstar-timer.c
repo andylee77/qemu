@@ -360,14 +360,15 @@ static void sstar_timer_write(void *opaque, hwaddr addr, uint64_t value,
     SStarTimerState *s = SSTAR_TIMER(opaque);
     unsigned r = SSTAR_RIU_REG(addr);
     int i = ch_index(r);
+    bool w1c = i >= 0 && r == TMR_BASE(i) + TMR_HIT;
     uint16_t v;
 
     if ((addr & 3) >= 2) {
         return;
     }
     /* A byte write keeps the register's other byte */
-    v = sstar_riu_slot_write(size == 1 ? sstar_timer_reg_read(s, r) : 0,
-                             addr, size, value);
+    v = sstar_riu_slot_write(size == 1 && !w1c ? sstar_timer_reg_read(s, r) :
+                             0, addr, size, value);
     if (i >= 0) {
         ch_write(&s->ch[i], r - TMR_BASE(i), v);
     } else if (r <= WDT_CNT_H) {

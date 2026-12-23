@@ -772,7 +772,8 @@ static void sstar_fsp_write_reg(void *opaque, hwaddr addr, uint64_t value,
         return;
     case FSP_CTRL:
         s->fsp[r] = v;
-        if (v & CTRL_RESET) {
+        /* The bit reads back: a write of the other byte is no reset */
+        if (sstar_riu_slot_write(0, addr, size, value) & CTRL_RESET) {
             /*
              * Every known driver writes this bit before each program, and
              * before it starts the BDMA channel that feeds it. So a fire

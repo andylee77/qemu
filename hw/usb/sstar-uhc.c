@@ -33,9 +33,14 @@
 #include "qapi/error.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/misc/sstar-riu.h"
+#include "hw/usb/ehci-regs.h"
 #include "hw/usb/sstar-uhc.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
+
+/* The controller's operational registers, and its port's */
+#define EHCI_OPREG      0x10
+#define EHCI_PORTSC     0x30
 
 #define UTMI_CAL        0x1e
 #define UTMI_CA_START   BIT(0)
@@ -79,19 +84,41 @@ static void uhc_write(void *opaque, hwaddr addr, uint64_t value,
     int half;
     hwaddr x = uhc_offset(addr, &half);
     uint32_t cur = uhc_ehci_read(s, x);
-    uint16_t v = sstar_riu_slot_write(half ? cur >> 16 : cur, addr, size,
-                                      value);
+    /* What a byte write leaves in its other byte */
+    uint16_t rest = half ? cur >> 16 : cur;
+    /* The status bits of this low half, which a guest ends by writing 1 */
+    uint16_t events = 0;
 
     if (x >= SSTAR_UHC_EXT_BASE) {
-        s->ext[(x - SSTAR_UHC_EXT_BASE) / 4] = deposit32(cur, 16 * half, 16,
-                                                         v);
-    } else if (!half) {
-        /* not confirmed on silicon: the high half's write commits */
-        s->low[x / 4] = v;
-    } else {
-        address_space_stl_le(&s->regs_as, x, s->low[x / 4] | v << 16,
-                             MEMTXATTRS_UNSPECIFIED, NULL);
+        s->ext[(x - SSTAR_UHC_EXT_BASE) / 4] =
+            deposit32(cur, 16 * half, 16,
+                      sstar_riu_slot_write(rest, addr, size, value));
+        return;
     }
+
+    /* EHCI 2.3.2 and 2.3.9: the interrupts, the port's three changes */
+    if (x == EHCI_OPREG + USBSTS) {
+        events = USBSTS_RO_MASK;
+    } else if (x == EHCI_PORTSC) {
+        events = PORTSC_RWC_MASK;
+    }
+
+    if (!half) {
+        /*
+         * Held for the high half. An event that reads 1 is not one the
+         * guest ends: of those only what it wrote itself is held.
+         */
+        rest = (rest & ~events) | (s->low[x / 4] & events);
+        s->low[x / 4] = sstar_riu_slot_write(rest, addr, size, value);
+        return;
+    }
+
+    /* not confirmed on silicon: the high half's write commits */
+    rest = sstar_riu_slot_write(rest, addr, size, value);
+    address_space_stl_le(&s->regs_as, x, s->low[x / 4] | rest << 16,
+                         MEMTXATTRS_UNSPECIFIED, NULL);
+    /* The next high half alone ends no event that came since */
+    s->low[x / 4] &= ~events;
 }
 
 static const MemoryRegionOps uhc_ops = {
