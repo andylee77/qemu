@@ -189,6 +189,46 @@ static void test_off(void)
     qtest_quit(qts);
 }
 
+/* The page size sets the page, the entry and the region's bits */
+static void test_page_size(void)
+{
+    for (int code = 1; code <= 2; code++) {
+        QTestState *qts = mmu_start();
+        uint32_t page = PAGE << code;
+
+        qtest_writew(qts, MMU(CTRL), 0x0010);
+        map(qts, 0, 0x100);
+        map(qts, 1, 0x080);
+        qtest_writew(qts, MMU(VPA_PASS), 8 >> code);
+        qtest_writew(qts, MMU(VPA_REPLACE), 0);
+        qtest_writew(qts, MMU(CTRL), code << 1 | 1);
+
+        qtest_writel(qts, DRAM + 0x100 * page, 0x11223344);
+        qtest_writel(qts, DRAM + 0x101 * page - 4, 0x55667788);
+        qtest_writel(qts, DRAM + 0x080 * page, 0x99aabbcc);
+        g_assert_cmphex(qtest_readl(qts, WINDOW_CPU), ==, 0x11223344);
+        g_assert_cmphex(qtest_readl(qts, WINDOW_CPU + page - 4), ==,
+                        0x55667788);
+        g_assert_cmphex(qtest_readl(qts, WINDOW_CPU + page), ==, 0x99aabbcc);
+        g_assert_cmphex(qtest_readw(qts, MMU(IRQ_FLAG)), ==, 0);
+        qtest_quit(qts);
+    }
+}
+
+/* The region that takes the pages: 1 is the upper 128 MiB of a 256 part */
+static void test_replace(void)
+{
+    QTestState *qts = qtest_init("-machine ssc377qe");
+
+    mmu_on(qts);
+    qtest_writel(qts, DRAM + 0x740 * PAGE, 0x11223344);
+    qtest_writel(qts, DRAM + 0x1740 * PAGE, 0x55667788);
+    g_assert_cmphex(qtest_readl(qts, WINDOW_CPU), ==, 0x11223344);
+    qtest_writew(qts, MMU(VPA_REPLACE), 1);
+    g_assert_cmphex(qtest_readl(qts, WINDOW_CPU), ==, 0x55667788);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -198,6 +238,8 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/mmu/invalid", test_invalid);
     qtest_add_func("/sigmastar-i6c/mmu/latch", test_latch);
     qtest_add_func("/sigmastar-i6c/mmu/off", test_off);
+    qtest_add_func("/sigmastar-i6c/mmu/page_size", test_page_size);
+    qtest_add_func("/sigmastar-i6c/mmu/replace", test_replace);
 
     return g_test_run();
 }

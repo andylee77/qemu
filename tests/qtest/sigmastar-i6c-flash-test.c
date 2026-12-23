@@ -295,6 +295,7 @@ static void test_read_program_erase(void)
     uint8_t buf[32], rdsr = 0x05, sr;
     uint8_t pp[4 + 8] = { 0x02, 0x00, 0x21, 0xfc,
                           0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77 };
+    uint8_t low[] = { 0x02, 0x00, 0x23, 0x00, 0x0f };
     uint8_t se[] = { 0x20, 0x00, 0x21, 0x00 };
     g_autofree gchar *file = NULL;
     gsize len;
@@ -327,6 +328,18 @@ static void test_read_program_erase(void)
     g_assert_cmphex(le32(buf + 4), ==, 0x33221100);
     nor_read(qts, 0x2100, buf, 4);
     g_assert_cmphex(le32(buf), ==, 0x77665544);
+
+    /* A program only clears bits: 0x0f, then 0xf0 over it, is 0 */
+    nor_wren(qts);
+    nor_cmd(qts, low, sizeof(low), NULL, 0);
+    nor_read(qts, 0x2300, buf, 2);
+    g_assert_cmphex(buf[0], ==, 0x0f);
+    low[4] = 0xf0;
+    nor_wren(qts);
+    nor_cmd(qts, low, sizeof(low), NULL, 0);
+    nor_read(qts, 0x2300, buf, 2);
+    g_assert_cmphex(buf[0], ==, 0x00);
+    g_assert_cmphex(buf[1], ==, 0xff);
 
     /* Without WREN a program changes nothing */
     pp[4] = 0x00;
@@ -1174,6 +1187,18 @@ static void test_nand_program_erase(void)
     g_assert_cmphex(buf[0], ==, 0xff);
     g_assert_cmphex(buf[1], ==, 0xff);
     g_assert_cmpmem(buf + 2, 6, data, 6);
+
+    /* The same page again, not erased: a program only clears bits */
+    nor_cmd(qts, &wren, 1, NULL, 0);
+    memset(load + 3, 0x06, sizeof(data));
+    nor_cmd(qts, load, 3 + sizeof(data), NULL, 0);
+    nor_cmd(qts, exec, sizeof(exec), NULL, 0);
+    nand_page_read(qts, 0x83);
+    nand_read_cache(qts, 0x03, 1, 0x20, buf, sizeof(buf));
+    for (int i = 0; i < sizeof(buf); i++) {
+        data[i] &= 0x06;
+        g_assert_cmphex(buf[i], ==, data[i]);
+    }
     qtest_quit(qts);
 
     /* The page reached the image; the next page is untouched */

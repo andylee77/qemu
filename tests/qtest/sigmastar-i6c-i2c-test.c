@@ -12,7 +12,8 @@
  * repeated START, the bytes read with the master's ACK and NACK, STOP.
  * Each step completes at once and sets the flag and its status bit; an
  * address nobody answers is NACKed; the shared line (main intc IRQ 36)
- * follows the flag while the interrupt is enabled.
+ * follows the flag while the interrupt is enabled; the reset bit ends an
+ * open transfer; and the slave hears of the master's NACK.
  */
 
 #include "qemu/osdep.h"
@@ -171,6 +172,61 @@ static void test_irq(void)
     qtest_quit(qts);
 }
 
+/* The reset bit clears the status and ends the transfer that was open */
+static void test_reset(void)
+{
+    QTestState *qts = i2c_start();
+
+    start(qts);
+    g_assert_true(miic_send(qts, GC4653_ADDR << 1));
+    qtest_writeb(qts, MIIC(WDATA), 0x03);
+    g_assert_cmphex(qtest_readw(qts, MIIC(STATUS)) & ST_SENT, ==, ST_SENT);
+    qtest_writew(qts, MIIC(CONFIG), CFG_RST);
+    g_assert_cmphex(qtest_readw(qts, MIIC(STATUS)), ==, 0);
+    qtest_writew(qts, MIIC(CONFIG), 0);
+    qtest_writew(qts, MIIC(FLAG), 1);
+
+    /* With no START since, no slave takes the byte */
+    g_assert_false(miic_send(qts, 0xf0));
+    qtest_quit(qts);
+}
+
+/*
+ * The slave is told of the master's NACK on the last byte, and only of
+ * that one. The sensor does nothing with it, so this looks at the I2C
+ * core's trace events
+ */
+static void test_recv_nack(void)
+{
+    g_autofree char *log = NULL, *text = NULL;
+    const char *nack;
+    QTestState *qts;
+    int fd = g_file_open_tmp("sigmastar-i6c-i2c-XXXXXX", &log, NULL);
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    qts = qtest_initf("-machine ssc377d "
+                      "-device image-sensor,model=gc4653,bus=i2c1 "
+                      "-trace i2c_event -trace i2c_recv -D %s", log);
+    start(qts);
+    g_assert_true(miic_send(qts, GC4653_ADDR << 1 | 1));
+    miic_recv(qts, false);
+    miic_recv(qts, true);
+    stop(qts);
+    qtest_quit(qts);
+
+    g_assert_true(g_file_get_contents(log, &text, NULL, NULL));
+    unlink(log);
+    if (!strstr(text, "i2c_recv")) {
+        g_test_skip("this build's trace events do not go to the log");
+        return;
+    }
+    nack = strstr(text, "nack");
+    g_assert_nonnull(nack);
+    g_assert_true(g_strrstr(text, "nack") == nack);
+    g_assert_null(strstr(nack, "i2c_recv"));
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -179,6 +235,8 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/i2c/write_read", test_write_read);
     qtest_add_func("/sigmastar-i6c/i2c/nack", test_nack);
     qtest_add_func("/sigmastar-i6c/i2c/irq", test_irq);
+    qtest_add_func("/sigmastar-i6c/i2c/reset", test_reset);
+    qtest_add_func("/sigmastar-i6c/i2c/recv_nack", test_recv_nack);
 
     return g_test_run();
 }

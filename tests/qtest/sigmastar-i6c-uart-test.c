@@ -1,5 +1,5 @@
 /*
- * QTest testcase for the SigmaStar Infinity6C's UART0 receive paths
+ * QTest testcase for the SigmaStar Infinity6C's UART0
  *
  * Copyright (c) 2026 andylee77 <andylee77@users.noreply.github.com>
  *
@@ -11,9 +11,10 @@
  * in LSR, RFL and RBR and raises the UART's interrupt (main intc line 34,
  * GIC SPI 66) when IER asks for it, with the RX data or the character
  * timeout indication in IIR; at the RX trigger the line waits for a
- * read. In URDMA mode the bytes go to the RX ring
- * instead: rx_buf_wptr names the last one, the ring wraps, and the
- * timeout and threshold interrupts (line 35, SPI 67) set and clear.
+ * read. Bytes the line does not take show in TFL and USR. In URDMA mode
+ * the received bytes go to the RX ring instead: rx_buf_wptr names the last
+ * one, the ring wraps, and the timeout and threshold interrupts (line 35,
+ * SPI 67) set and clear.
  */
 
 #include "qemu/osdep.h"
@@ -31,12 +32,17 @@
 
 #define UART0               0x1F221000
 #define UART_RBR            0x00
+#define UART_THR            0x00
 #define UART_IER            0x08
 #define UART_IIR            0x10
 #define UART_FCR            0x10
 #define UART_LCR            0x18
 #define UART_LSR            0x28
+#define UART_USR            0x38
+#define UART_TFL            0x40
 #define UART_RFL            0x48
+#define USR_TFNF            0x02
+#define USR_TFE             0x04
 #define IER_RDI             0x01
 #define LSR_DR              0x01
 #define IIR_ID              0x0f
@@ -261,11 +267,69 @@ static void test_urdma_threshold(void)
     line_close(&l);
 }
 
+/*
+ * PIO transmit: with a line that takes no more, the bytes wait in the TX
+ * FIFO, TFL counts them and USR's FIFO empty bit is 0; read, the line
+ * takes them and both say empty again
+ */
+static void test_pio_tx(void)
+{
+    int fd[2], buf = 4096;
+    unsigned sent = 0, got = 0, tfl;
+    QTestState *qts;
+    uint8_t b[4096];
+
+    g_assert_cmpint(socketpair(PF_UNIX, SOCK_STREAM, 0, fd), ==, 0);
+    g_assert_cmpint(setsockopt(fd[1], SOL_SOCKET, SO_SNDBUF, &buf,
+                               sizeof(buf)), ==, 0);
+    qts = qtest_initf("-machine ssc377d -chardev socket,id=s0,fd=%d "
+                      "-serial chardev:s0", fd[1]);
+    close(fd[1]);
+    qtest_writel(qts, UART0 + UART_LCR, 0x03);
+    qtest_writel(qts, UART0 + UART_FCR, 0x01);
+    g_assert_cmphex(qtest_readl(qts, UART0 + UART_USR), ==,
+                    USR_TFNF | USR_TFE);
+    g_assert_cmpuint(qtest_readl(qts, UART0 + UART_TFL), ==, 0);
+
+    /* One byte is held by the core; the next ones stay in the FIFO */
+    while (!qtest_readl(qts, UART0 + UART_TFL)) {
+        qtest_writel(qts, UART0 + UART_THR, sent++ & 0xff);
+        g_assert_cmpuint(sent, <, 1 << 20);
+    }
+    for (int i = 0; i < 4; i++) {
+        qtest_writel(qts, UART0 + UART_THR, sent++ & 0xff);
+    }
+    tfl = qtest_readl(qts, UART0 + UART_TFL);
+    g_assert_cmpuint(tfl, ==, 5);
+    g_assert_cmphex(qtest_readl(qts, UART0 + UART_USR), ==, USR_TFNF);
+    while (tfl++ < 16) {
+        qtest_writel(qts, UART0 + UART_THR, sent++ & 0xff);
+    }
+    g_assert_cmpuint(qtest_readl(qts, UART0 + UART_TFL), ==, 16);
+    g_assert_cmphex(qtest_readl(qts, UART0 + UART_USR), ==, 0);
+
+    while (got < sent) {
+        ssize_t n = read(fd[0], b, sizeof(b));
+
+        g_assert_cmpint(n, >, 0);
+        for (ssize_t i = 0; i < n; i++) {
+            g_assert_cmphex(b[i], ==, (got + i) & 0xff);
+        }
+        got += n;
+    }
+    g_assert_cmpuint(qtest_readl(qts, UART0 + UART_TFL), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, UART0 + UART_USR), ==,
+                    USR_TFNF | USR_TFE);
+    qtest_quit(qts);
+    close(fd[0]);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
 
     qtest_add_func("sigmastar-i6c/uart/pio-rx", test_pio_rx);
+    qtest_add_func("sigmastar-i6c/uart/pio-tx", test_pio_tx);
     qtest_add_func("sigmastar-i6c/uart/urdma-rx", test_urdma_rx);
     qtest_add_func("sigmastar-i6c/uart/urdma-threshold",
                    test_urdma_threshold);

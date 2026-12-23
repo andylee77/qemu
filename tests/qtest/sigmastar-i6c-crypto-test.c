@@ -191,6 +191,39 @@ static void test_aes(void)
     qtest_quit(qts);
 }
 
+/* The output stops at the destination's end address, the last byte of it */
+static void test_aes_end(void)
+{
+    QTestState *qts = qtest_init("-machine ssc377d");
+    const char *key = "2b7e151628aed2a6abf7158809cf4f3c";
+    const char *pt = "6bc1bee22e409f96e93d7e117393172a"
+                     "ae2d8a571e03ac9c9eb76fac45af8e51";
+    const char *ecb = "3ad77bb40d7a3660a89ecaf32466ef97";
+    uint8_t got[32], fill[32];
+
+    aes_run(qts, key, NULL, AES_ECB, pt,
+            "3ad77bb40d7a3660a89ecaf32466ef97"
+            "f5d3d58503b9699de785895a96fdbaaf");
+
+    /* Again, with room for the first block, then for none */
+    memset(fill, 0xa5, sizeof(fill));
+    qtest_memwrite(qts, DRAM + DST, fill, sizeof(fill));
+    wr32(qts, AES_END_L, DST + 15);
+    wr(qts, AES_DMA, AES_FOUT_EN | AES_FILE_ST);
+    wr(qts, AES_DMA, AES_FOUT_EN);
+    assert_mem(qts, DST, ecb);
+    qtest_memread(qts, DRAM + DST + 16, got, 16);
+    g_assert_cmpmem(got, 16, fill, 16);
+
+    qtest_memwrite(qts, DRAM + DST, fill, sizeof(fill));
+    wr32(qts, AES_END_L, DST - 1);
+    wr(qts, AES_DMA, AES_FOUT_EN | AES_FILE_ST);
+    wr(qts, AES_DMA, AES_FOUT_EN);
+    qtest_memread(qts, DRAM + DST, got, sizeof(got));
+    g_assert_cmpmem(got, sizeof(got), fill, sizeof(fill));
+    qtest_quit(qts);
+}
+
 static void test_aes_irq(void)
 {
     QTestState *qts = qtest_init("-machine ssc377d");
@@ -294,6 +327,43 @@ static void test_sha(void)
     sha_fire(qts, SHA_SHA256 | SHA_MANUAL | SHA_INIT_HASH);
     assert_digest(qts, d448);
     g_assert_cmphex(rd(qts, SHA_CNT_L), ==, 128 / 4);
+    qtest_quit(qts);
+}
+
+/*
+ * A hash started from the registers and padded by the engine: with the
+ * standard start there and nothing hashed before, the plain digest. A
+ * tail of 56 bytes leaves its block no room for the length, one of 3 does
+ */
+static void test_sha_init_pad(void)
+{
+    QTestState *qts = qtest_init("-machine ssc377d");
+    static const struct {
+        const char *msg, *digest;
+    } t[] = {
+        { "abc", "ba7816bf8f01cfea414140de5dae2223"
+                 "b00361a396177a9cb410ff61f20015ad" },
+        { "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+          "248d6a61d20638b8e5c026930c3e6039"
+          "a33ce45964ff2167f6ecedd419db06c1" },
+    };
+    uint8_t iv[32];
+
+    unhex("6a09e667bb67ae853c6ef372a54ff53a"
+          "510e527f9b05688c1f83d9ab5be0cd19", iv);
+    for (int i = 0; i < ARRAY_SIZE(t); i++) {
+        size_t len = strlen(t[i].msg);
+
+        qtest_memwrite(qts, DRAM + SRC, t[i].msg, len);
+        wr(qts, SHA_CTRL, SHA_RST);
+        wr(qts, SHA_CTRL, 0);
+        load_bytes(qts, SHA_HASH + 15, iv, sizeof(iv));
+        wr32(qts, SHA_CNT_L, 0);
+        wr32(qts, SHA_ADDR_L, SRC);
+        wr32(qts, SHA_LEN_L, len);
+        sha_fire(qts, SHA_SHA256 | SHA_INIT_HASH);
+        assert_digest(qts, t[i].digest);
+    }
     qtest_quit(qts);
 }
 
@@ -422,8 +492,10 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
 
     qtest_add_func("sigmastar-i6c/crypto/aes", test_aes);
+    qtest_add_func("sigmastar-i6c/crypto/aes-end", test_aes_end);
     qtest_add_func("sigmastar-i6c/crypto/aes-irq", test_aes_irq);
     qtest_add_func("sigmastar-i6c/crypto/sha", test_sha);
+    qtest_add_func("sigmastar-i6c/crypto/sha-init-pad", test_sha_init_pad);
     qtest_add_func("sigmastar-i6c/crypto/rsa", test_rsa);
     return g_test_run();
 }

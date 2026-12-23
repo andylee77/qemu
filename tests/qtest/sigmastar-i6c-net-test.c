@@ -13,7 +13,8 @@
  * lands in the RX ring with its FCS, its descriptor done, RCOM and the
  * interrupt (main intc line 19, GIC SPI 51); a frame with no free
  * descriptor gives RBNA; the RX-delay interrupt raises the line with
- * every ISR bit masked; and a byte read clears the byte it returns alone.
+ * every ISR bit masked; a byte read clears the byte it returns alone;
+ * and a frame to another station is dropped, unless CFG takes them all.
  */
 
 #include "qemu/osdep.h"
@@ -53,6 +54,7 @@
 
 #define CTL_RE              0x04
 #define CTL_TE              0x08
+#define CFG_CAF             0x10
 #define SR_IDLE             0x04
 #define TSR_COMP            0x20
 #define RSR_REC             0x02
@@ -180,6 +182,20 @@ static void test_tx(void)
     net_close(&n);
 }
 
+/* The Ethernet FCS, sent low byte first */
+static uint32_t fcs(const uint8_t *p, size_t len)
+{
+    uint32_t c = 0xffffffff;
+
+    while (len--) {
+        c ^= *p++;
+        for (int i = 0; i < 8; i++) {
+            c = c >> 1 ^ (c & 1 ? 0xedb88320 : 0);
+        }
+    }
+    return ~c;
+}
+
 static void line_send(Net *n, const uint8_t *frame, uint32_t len)
 {
     uint32_t be = htonl(len);
@@ -240,6 +256,8 @@ static void test_rx(void)
     g_assert_cmphex(status & RXS_BROADCAST, ==, RXS_BROADCAST);
     qtest_memread(n.qts, DRAM + RX_BUF(0), got, sizeof(got));
     g_assert_cmpmem(got, sizeof(frame), frame, sizeof(frame));
+    g_assert_cmphex(ldl_le_p(got + sizeof(frame)), ==,
+                    fcs(frame, sizeof(frame)));
     g_assert_true(emac_irq(&n));
     g_assert_cmphex(emac_read(&n, EMAC_RSR) & RSR_REC, ==, RSR_REC);
     g_assert_cmphex(emac_read(&n, EMAC_ISR), ==, INT_RCOM);
@@ -327,6 +345,29 @@ static void test_narrow_read(void)
     net_close(&n);
 }
 
+/* A frame to another station: dropped, unless CFG takes them all */
+static void test_rx_filter(void)
+{
+    uint8_t other[60] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    uint8_t bcast[60];
+    Net n;
+
+    net_open(&n);
+    rx_ring_setup(&n);
+    memset(bcast, 0xff, sizeof(bcast));
+    line_send(&n, other, sizeof(other));
+    line_send(&n, bcast, sizeof(bcast));
+    wait_desc_done(&n, 0);
+    g_assert_cmphex(desc_word(&n, 0, 1), ==, RXS_BROADCAST | 64);
+    g_assert_cmphex(desc_word(&n, 1, 0) & DESC_DONE, ==, 0);
+
+    emac_write(&n, EMAC_CFG, CFG_CAF);
+    line_send(&n, other, sizeof(other));
+    wait_desc_done(&n, 1);
+    g_assert_cmphex(desc_word(&n, 1, 1), ==, RXS_UNICAST | 64);
+    net_close(&n);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -336,6 +377,7 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/emac/rx", test_rx);
     qtest_add_func("sigmastar-i6c/emac/rx-delay", test_rx_delay);
     qtest_add_func("sigmastar-i6c/emac/narrow-read", test_narrow_read);
+    qtest_add_func("sigmastar-i6c/emac/rx-filter", test_rx_filter);
 
     return g_test_run();
 }
