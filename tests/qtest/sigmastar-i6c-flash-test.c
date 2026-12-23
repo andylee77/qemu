@@ -381,8 +381,10 @@ static void test_nor_ear_reset(void)
 
     g_assert(fd >= 0);
     g_assert_cmpint(ftruncate(fd, 32 * 1024 * 1024), ==, 0);
-    g_assert_cmpint(pwrite(fd, &low, 1, 0x123456), ==, 1);
-    g_assert_cmpint(pwrite(fd, &high, 1, 0x1123456), ==, 1);
+    g_assert_cmpint(lseek(fd, 0x123456, SEEK_SET), ==, 0x123456);
+    g_assert_cmpint(write(fd, &low, 1), ==, 1);
+    g_assert_cmpint(lseek(fd, 0x1123456, SEEK_SET), ==, 0x1123456);
+    g_assert_cmpint(write(fd, &high, 1), ==, 1);
     close(fd);
     qts = start_flash(path, NULL);
 
@@ -1056,8 +1058,7 @@ static void test_fire_bad_state(void)
     state = i6c_save(qts);
     uri = g_strdup_printf("file:%s", state);
     g_assert_true(g_file_get_contents(state, &data, &len, NULL));
-    p = memmem(data, len, name, strlen(name));
-    g_assert_nonnull(p);
+    p = i6c_find(data, len, name, strlen(name));
     /* The name, the instance and version, then two banks of 0x80 */
     p += strlen(name) + 8 + 2 * 0x100;
 

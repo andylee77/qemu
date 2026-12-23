@@ -10,6 +10,8 @@
 #define SIGMASTAR_I6C_REFUSED_H
 
 #include "libqtest.h"
+
+#ifndef _WIN32
 #include <sys/wait.h>
 
 /* QEMU started with @args must exit with an error that holds @text */
@@ -52,5 +54,11 @@ static inline void i6c_refused(const char *args, const char *text)
     }
     g_assert_nonnull(strstr(err, text));
 }
+#else
+static inline void i6c_refused(const char *args, const char *text)
+{
+    g_test_skip("a refused command line needs fork()");
+}
+#endif
 
 #endif /* SIGMASTAR_I6C_REFUSED_H */

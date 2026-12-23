@@ -267,6 +267,7 @@ static void test_urdma_threshold(void)
     line_close(&l);
 }
 
+#ifndef _WIN32
 /*
  * PIO transmit: with a line that takes no more, the bytes wait in the TX
  * FIFO, TFL counts them and USR's FIFO empty bit is 0; read, the line
@@ -323,13 +324,16 @@ static void test_pio_tx(void)
     qtest_quit(qts);
     close(fd[0]);
 }
+#endif
 
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
 
     qtest_add_func("sigmastar-i6c/uart/pio-rx", test_pio_rx);
+#ifndef _WIN32
     qtest_add_func("sigmastar-i6c/uart/pio-tx", test_pio_tx);
+#endif
     qtest_add_func("sigmastar-i6c/uart/urdma-rx", test_urdma_rx);
     qtest_add_func("sigmastar-i6c/uart/urdma-threshold",
                    test_urdma_threshold);
