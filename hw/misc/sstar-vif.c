@@ -31,10 +31,13 @@
  * under the SigmaStar driver (IMAGE_SENSOR_PART_I6C). Each frame starts
  * with a frame boundary at the sensor, and, while channel 0 is enabled,
  * raises source 0 of channel 0 and pulses the "frame" output 0; four fifths
- * of a period
- * later, source 1 and output 1 mark its end. The ISP takes the frame from
- * those outputs. No pixel reaches memory: the VIF feeds the ISP in real
- * time.
+ * of a period later, source 1 and output 1 mark its end. The ISP takes the
+ * frame from those outputs. No pixel reaches memory: the VIF feeds the ISP
+ * in real time.
+ *
+ * Each frame is due a period after the one before was due, not after it was
+ * seen to: a host that is late moves one frame and no later one. Where it
+ * is a period late or more, the frames missed are left out.
  */
 
 #include "qemu/osdep.h"
@@ -85,12 +88,19 @@ static void vif_raise(SStarVifState *s, uint16_t src, int out)
     qemu_irq_pulse(s->frame[out]);
 }
 
+/* No frame to come now: look for a sensor, and begin with one found */
+static void vif_look_again(SStarVifState *s, int64_t now)
+{
+    s->frame_due = now + NO_SENSOR_NS;
+    timer_mod(s->timer, s->frame_due);
+}
+
 static void vif_frame(void *opaque)
 {
     SStarVifState *s = opaque;
     ImageSensorState *sensor = image_sensor_find(0);
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    int64_t period;
+    int64_t period, late;
 
     if (s->mid_frame) {
         s->mid_frame = false;
@@ -100,19 +110,22 @@ static void vif_frame(void *opaque)
         }
         period = sensor ? image_sensor_frame_ns(sensor, IMAGE_SENSOR_PART_I6C)
                         : NO_SENSOR_NS;
-        timer_mod(s->timer, MAX(now, s->frame_began + period));
+        s->frame_due += period;
+        timer_mod(s->timer, MAX(now, s->frame_due));
         return;
     }
     if (!sensor || !image_sensor_streaming(sensor)) {
-        timer_mod(s->timer, now + NO_SENSOR_NS);
+        vif_look_again(s, now);
         return;
     }
     period = image_sensor_frame_ns(sensor, IMAGE_SENSOR_PART_I6C);
-    s->frame_began = now;
+    late = MAX(now - s->frame_due, 0);
+    s->frame_due = now - late % period;
     if (!image_sensor_frame_start(sensor, s->frame_no + 1)) {
         s->frame_no++;
         trace_sstar_vif_frame(s->frame_no, "skipped");
-        timer_mod(s->timer, now + period);
+        s->frame_due += period;
+        timer_mod(s->timer, s->frame_due);
         return;
     }
     s->frame_no++;
@@ -121,8 +134,11 @@ static void vif_frame(void *opaque)
         trace_sstar_vif_frame(s->frame_no, "start");
         vif_raise(s, SRC_FRAME_START, SSTAR_VIF_FRAME_START);
     }
-    /* not confirmed on silicon: where in the frame source 1 comes */
-    timer_mod(s->timer, now + period * 4 / 5);
+    /*
+     * not confirmed on silicon: where in the frame source 1 comes. After a
+     * late start the guest still gets some time for the start alone
+     */
+    timer_mod(s->timer, MAX(s->frame_due + period * 4 / 5, now + period / 5));
 }
 
 static uint16_t vif_reg_read(SStarVifState *s, int b, unsigned reg)
@@ -203,8 +219,7 @@ static void vif_reset_exit(Object *obj, ResetType type)
     SStarVifState *s = SSTAR_VIF(obj);
 
     vif_update(s);
-    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                        NO_SENSOR_NS);
+    vif_look_again(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 }
 
 static void vif_init(Object *obj)
@@ -230,13 +245,12 @@ static int vif_post_load(void *opaque, int version_id)
     SStarVifState *s = opaque;
 
     /* a frame's period is added to it */
-    if (s->frame_began < 0 || s->frame_began > INT64_MAX / 2) {
+    if (s->frame_due < 0 || s->frame_due > INT64_MAX / 2) {
         return -EINVAL;
     }
     /* the frame clock never stops */
     if (!timer_pending(s->timer)) {
-        timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                            NO_SENSOR_NS);
+        vif_look_again(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     }
     return 0;
 }
@@ -252,7 +266,7 @@ static const VMStateDescription vmstate_sstar_vif = {
         VMSTATE_UINT16_ARRAY(pending, SStarVifState, SSTAR_VIF_NUM_BANKS),
         VMSTATE_UINT64(frame_no, SStarVifState),
         VMSTATE_BOOL(mid_frame, SStarVifState),
-        VMSTATE_INT64(frame_began, SStarVifState),
+        VMSTATE_INT64(frame_due, SStarVifState),
         VMSTATE_TIMER_PTR(timer, SStarVifState),
         VMSTATE_END_OF_LIST()
     }

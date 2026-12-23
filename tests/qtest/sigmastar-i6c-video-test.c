@@ -690,8 +690,8 @@ static void test_migrate(void)
     /* The last registers of the VIF and of the scaler */
     static const uint8_t vif[] = { 0x5a, 0x01, 0x5a, 0x02 };
     static const uint8_t scl[] = { 0x5a, 0x03, 0x5a, 0x04 };
-    /* the VIF: pending[3], frame_no, mid_frame, frame_began, the timer */
-    enum { BEGAN = 4 + 3 * 2 + 8 + 1, TIMER = BEGAN + 8 };
+    /* the VIF: pending[3], frame_no, mid_frame, frame_due, the timer */
+    enum { DUE = 4 + 3 * 2 + 8 + 1, TIMER = DUE + 8 };
     static const uint8_t none[8] = { [0 ... 7] = 0xff };
     QTestState *qts = video_start();
     g_autofree char *b = NULL;
@@ -709,7 +709,7 @@ static void test_migrate(void)
     file = i6c_save(qts);
     g_assert_true(g_file_get_contents(file, &b, &len, NULL));
 
-    i6c_patch(file, vif, sizeof(vif), BEGAN, none, sizeof(none));
+    i6c_patch(file, vif, sizeof(vif), DUE, none, sizeof(none));
     i6c_load_fails(file, VIDEO_ARGS);
     g_assert_true(g_file_set_contents(file, b, len, NULL));
     i6c_patch(file, scl, sizeof(scl), 4, none, 2);
@@ -737,6 +737,91 @@ static void test_migrate(void)
     g_free(file);
 }
 
+/*
+ * The machine saved in @b, loaded in one whose clock is at @now: its timers
+ * that were due before come late, as with a host that was busy
+ */
+static QTestState *load_late(const char *b, gsize len, int64_t now)
+{
+    QTestState *qts = qtest_init(VIDEO_ARGS " -incoming defer");
+    g_autofree char *file = NULL, *uri = NULL;
+    int fd = g_file_open_tmp("sigmastar-i6c-video-XXXXXX", &file, NULL);
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    g_assert_true(g_file_set_contents(file, b, len, NULL));
+    qtest_clock_set(qts, now);
+    uri = g_strdup_printf("file:%s", file);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'migrate-incoming',"
+                             " 'arguments': { 'uri': %s } }", uri);
+    i6c_wait_status(qts, "query-status", "paused");
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    unlink(file);
+    return qts;
+}
+
+/* Step to @t, clear what came until then, and give the VIF's sources */
+static uint16_t vif_until(QTestState *qts, int64_t t)
+{
+    uint16_t raw;
+
+    qtest_clock_set(qts, t);
+    raw = qtest_readw(qts, VIF(VIF_RAW));
+    clear_all(qts);
+    return raw;
+}
+
+/*
+ * The frame clock seen to late: the frames after that come when they would
+ * have, and those missed altogether do not come in a burst
+ */
+static void test_late(void)
+{
+    const int64_t first = 100 * MS;             /* the first frame begins */
+    QTestState *qts = video_start();
+    g_autofree char *b = NULL, *file = NULL;
+    int64_t t = first + FRAME;                  /* the second */
+    gsize len;
+
+    qtest_clock_set(qts, first + 30 * MS);
+    g_assert_cmphex(qtest_readw(qts, VIF(VIF_RAW)), ==, 0x0003);
+    g_assert_cmphex(qtest_readw(qts, ISP(ISP_FRM_CNT)), ==, 0x0101);
+    clear_all(qts);
+    file = i6c_save(qts);
+    g_assert_true(g_file_get_contents(file, &b, &len, NULL));
+    unlink(file);
+
+    /* 10 ms late: its end and the next frame are on time */
+    qts = load_late(b, len, t + 10 * MS);
+    g_assert_cmphex(vif_until(qts, t + 11 * MS), ==, 0x0001);
+    g_assert_cmphex(vif_until(qts, t + 26 * MS), ==, 0);
+    g_assert_cmphex(vif_until(qts, t + 27 * MS), ==, 0x0002);
+    g_assert_cmphex(vif_until(qts, t + 33 * MS), ==, 0);
+    g_assert_cmphex(vif_until(qts, t + 34 * MS), ==, 0x0001);
+    g_assert_cmphex(qtest_readw(qts, ISP(ISP_FRM_CNT)), ==, 0x0203);
+    qtest_quit(qts);
+
+    /* 32 ms late: the start and the end are not at once */
+    qts = load_late(b, len, t + 32 * MS);
+    g_assert_cmphex(vif_until(qts, t + 38 * MS), ==, 0x0001);
+    g_assert_cmphex(vif_until(qts, t + 39 * MS), ==, 0x0003);
+    g_assert_cmphex(vif_until(qts, t + 61 * MS), ==, 0x0002);
+    g_assert_cmphex(vif_until(qts, t + 66 * MS), ==, 0);
+    g_assert_cmphex(vif_until(qts, t + 67 * MS), ==, 0x0001);
+    qtest_quit(qts);
+
+    /* 100 frames and 10 ms late: one frame, then the next at its time */
+    t += 100 * FRAME;
+    qts = load_late(b, len, t + 10 * MS);
+    g_assert_cmphex(vif_until(qts, t + 11 * MS), ==, 0x0001);
+    g_assert_cmphex(qtest_readw(qts, ISP(ISP_FRM_CNT)), ==, 0x0102);
+    g_assert_cmphex(vif_until(qts, t + 27 * MS), ==, 0x0002);
+    g_assert_cmphex(vif_until(qts, t + 33 * MS), ==, 0);
+    g_assert_cmphex(vif_until(qts, t + 34 * MS), ==, 0x0001);
+    g_assert_cmphex(qtest_readw(qts, ISP(ISP_FRM_CNT)), ==, 0x0203);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -752,6 +837,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/video/size_limit", test_size_limit);
     qtest_add_func("/sigmastar-i6c/video/narrow_object", test_narrow_object);
     qtest_add_func("/sigmastar-i6c/video/migrate", test_migrate);
+    qtest_add_func("/sigmastar-i6c/video/late", test_late);
     qtest_add_func("/sigmastar-i6c/video/ring", test_ring);
     qtest_add_func("/sigmastar-i6c/video/narrow_chroma", test_narrow_chroma);
     qtest_add_func("/sigmastar-i6c/video/ring_flag", test_ring_flag);

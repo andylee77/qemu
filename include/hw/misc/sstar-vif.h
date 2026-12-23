@@ -39,7 +39,8 @@ struct SStarVifState {
     uint16_t pending[SSTAR_VIF_NUM_BANKS];  /* per-channel nibbles */
     uint64_t frame_no;          /* frames the sensor has sent */
     bool mid_frame;             /* between a frame's start and its end */
-    int64_t frame_began;        /* QEMU_CLOCK_VIRTUAL ns */
+    /* When this frame, or else the next one, begins: QEMU_CLOCK_VIRTUAL ns */
+    int64_t frame_due;
 };
 
 #endif /* HW_MISC_SSTAR_VIF_H */
