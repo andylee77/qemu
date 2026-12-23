@@ -12,11 +12,13 @@
  * write RIU storage in the scaler's job bank 0x121E, as the MI layer's
  * jobs do: plain and masked writes, a poll, a wait on the trigger bus
  * that an event completes, a wait that times out, and the idle and
- * timeout status with the line.
+ * timeout status with the line. Saved while it runs or waits, it goes on
+ * after the load.
  */
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "sigmastar-i6c-migrate.h"
 
 #define RIU                 0x1F000000
 #define REG(bank, r)        (RIU + (bank) * 0x200 + (r) * 4)
@@ -26,6 +28,7 @@
 #define CMDQ_LINE           17
 
 #define CMDQ(r)             REG(0x1120, (r))
+#define CMDQ1(r)            REG(0x1123, (r))
 #define MODE                0x02
 #define TRIGGER             0x03
 #define START_L             0x04
@@ -224,6 +227,98 @@ static void test_self_reset(void)
     qtest_quit(r.qts);
 }
 
+static void wait_fence(Ring *r, uint16_t v)
+{
+    for (int i = 0; i < 2000 && job(r, FENCE) != v; i++) {
+        g_usleep(5000);
+    }
+    g_assert_cmphex(job(r, FENCE), ==, v);
+}
+
+/*
+ * Saved while engine 0 runs, on a ring whose write pointer it never meets,
+ * and engine 1 holds at a wait: after the load the one still runs the
+ * commands of its ring, and the other reaches its timeout
+ */
+static void test_migrate(void)
+{
+    const uint32_t start1 = 0x00200000;
+    QTestState *qts;
+    int64_t now;
+    char *file;
+    Ring r;
+
+    ring_init(&r);
+    qts = r.qts;
+    qtest_writew(qts, CMDQ1(START_L), start1 >> 4 & 0xffff);
+    qtest_writew(qts, CMDQ1(START_L + 1), start1 >> 20);
+    qtest_writew(qts, CMDQ1(END_L), (start1 + RING_SIZE - 16) >> 4 & 0xffff);
+    qtest_writew(qts, CMDQ1(END_L + 1), (start1 + RING_SIZE - 16) >> 20);
+    qtest_writew(qts, CMDQ1(MODE), 0x0004);
+    qtest_writew(qts, CMDQ1(TIMEOUT_L), 432);
+    qtest_writew(qts, CMDQ1(TIMEOUT_H), 0x0100);
+    qtest_writew(qts, CMDQ1(RESET), 0);
+    qtest_writew(qts, CMDQ1(RESET), 1);
+    qtest_writel(qts, DRAM + start1, (uint32_t)WAIT(1 << 5));
+    qtest_writel(qts, DRAM + start1 + 4, WAIT(1 << 5) >> 32);
+    qtest_writew(qts, CMDQ1(WP_L), (start1 + 16) >> 4 & 0xffff);
+    qtest_writew(qts, CMDQ1(WP_L + 1), (start1 + 16) >> 20);
+    qtest_writew(qts, CMDQ1(TRIGGER), 0x0002);
+
+    /* Engine 0: a ring of one slot, the write pointer past it */
+    qtest_writew(qts, CMDQ(END_L), RING_MIU >> 4 & 0xffff);
+    qtest_writew(qts, CMDQ(END_L + 1), RING_MIU >> 20);
+    ring_put(&r, WRITE(FIELD(JOB, FENCE), 0x1111, 0));
+    ring_put(&r, NOP);
+    r.wp += 0x100;
+    ring_kick(&r);
+    wait_fence(&r, 0x1111);
+    r.wp = RING_MIU;
+    ring_put(&r, WRITE(FIELD(JOB, FENCE), 0x2222, 0));
+    wait_fence(&r, 0x2222);
+
+    now = qtest_clock_step(qts, 1000);
+    file = i6c_save(qts);
+    r.qts = qts = i6c_load(file, "-machine ssc377d", now);
+    g_free(file);
+    r.wp = RING_MIU;
+    ring_put(&r, WRITE(FIELD(JOB, FENCE), 0x3333, 0));
+    wait_fence(&r, 0x3333);
+    g_assert_cmphex(qtest_readw(qts, CMDQ(RAW)) & STS_IDLE, ==, 0);
+
+    g_assert_cmphex(qtest_readw(qts, CMDQ1(RAW)) & STS_TIMEOUT, ==, 0);
+    qtest_clock_step(qts, 5000);
+    g_assert_cmphex(qtest_readw(qts, CMDQ1(RAW)) & STS_TIMEOUT, ==,
+                    STS_TIMEOUT);
+    qtest_quit(qts);
+}
+
+/* A state no machine saves is refused */
+static void test_bad_state(void)
+{
+    /* Engine 0's last registers, then its state */
+    static const uint8_t at[] = { 0x5a, 0x01, 0x5a, 0x02 };
+    static const uint8_t bad[][4] = {
+        { 0, 0, 0, 5 },             /* none */
+        { 0, 0, 0, 2 },             /* a wait at a null command */
+        { 0, 0, 0, 3 },             /* a poll at a null command */
+        { 0xff, 0xff, 0xff, 0xff },
+    };
+    char *file;
+    Ring r;
+
+    ring_init(&r);
+    qtest_writew(r.qts, CMDQ(0x7e), 0x5a01);
+    qtest_writew(r.qts, CMDQ(0x7f), 0x5a02);
+    file = i6c_save(r.qts);
+    for (int i = 0; i < ARRAY_SIZE(bad); i++) {
+        i6c_patch(file, at, sizeof(at), sizeof(at), bad[i], 4);
+        i6c_load_fails(file, "-machine ssc377d");
+    }
+    g_unlink(file);
+    g_free(file);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -232,6 +327,8 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/cmdq/wait", test_wait);
     qtest_add_func("/sigmastar-i6c/cmdq/timeout", test_timeout);
     qtest_add_func("/sigmastar-i6c/cmdq/self_reset", test_self_reset);
+    qtest_add_func("/sigmastar-i6c/cmdq/migrate", test_migrate);
+    qtest_add_func("/sigmastar-i6c/cmdq/bad_state", test_bad_state);
 
     return g_test_run();
 }

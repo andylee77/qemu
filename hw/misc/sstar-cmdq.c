@@ -66,6 +66,7 @@
 #include "hw/misc/sstar-riu.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
+#include "system/runstate.h"
 #include "trace.h"
 
 #define R_ENGINE_NUM    0x00
@@ -385,11 +386,24 @@ static void cmdq_bh(void *opaque)
     SStarCmdqState *s = opaque;
     bool again = false;
 
+    if (!runstate_is_running()) {
+        return;                     /* cmdq_vm_change() goes on from here */
+    }
     for (int i = 0; i < SSTAR_CMDQ_NUM_ENGINES; i++) {
         again |= cmdq_run(&s->engine[i]);
     }
     cmdq_update(s);
     if (again) {
+        qemu_bh_schedule(s->bh);
+    }
+}
+
+/* The VM runs, after a load too: so do the engines that were running */
+static void cmdq_vm_change(void *opaque, bool running, RunState state)
+{
+    SStarCmdqState *s = opaque;
+
+    if (running) {
         qemu_bh_schedule(s->bh);
     }
 }
@@ -632,10 +646,53 @@ static void cmdq_realize(DeviceState *dev, Error **errp)
     address_space_init(&s->miu_as, s->miu, "sstar-cmdq-miu");
     address_space_init(&s->bus_as, s->bus, "sstar-cmdq-riu");
     s->bh = qemu_bh_new(cmdq_bh, s);
+    qdev_add_vm_change_state_handler(dev, cmdq_vm_change, NULL, s);
     for (int i = 0; i < SSTAR_CMDQ_NUM_ENGINES; i++) {
         s->engine[i].timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cmdq_timer,
                                           &s->engine[i]);
     }
+}
+
+/* Whether the engine is held by a command that can hold it so */
+static bool cmdq_held_ok(const SStarCmdqEngine *e)
+{
+    uint8_t op = e->cmd[1] >> 24;
+
+    if (e->state == CMDQ_WAIT) {
+        return op == OP_WAIT;
+    }
+    return (op == OP_POLL_EQ || op == OP_POLL_NEQ) &&
+           (e->cmd[1] & 0x7fffff) < RIU_FIELDS;
+}
+
+static int cmdq_post_load(void *opaque, int version_id)
+{
+    SStarCmdqState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    for (int i = 0; i < SSTAR_CMDQ_NUM_ENGINES; i++) {
+        SStarCmdqEngine *e = &s->engine[i];
+
+        if (e->state > CMDQ_HALT) {
+            return -EINVAL;
+        }
+        if (e->state != CMDQ_WAIT && e->state != CMDQ_POLL) {
+            continue;
+        }
+        if (!cmdq_held_ok(e)) {
+            return -EINVAL;
+        }
+        if (timer_pending(e->timer)) {
+            continue;
+        }
+        /* its retry or its timeout has to come */
+        if (e->state == CMDQ_POLL) {
+            timer_mod(e->timer, MIN(e->deadline, now + POLL_RETRY_NS));
+        } else if (e->deadline != INT64_MAX) {
+            timer_mod(e->timer, e->deadline);
+        }
+    }
+    return 0;
 }
 
 static const VMStateDescription vmstate_cmdq_engine = {
@@ -657,6 +714,7 @@ static const VMStateDescription vmstate_sstar_cmdq = {
     .name = TYPE_SSTAR_CMDQ,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = cmdq_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT_ARRAY(engine, SStarCmdqState, SSTAR_CMDQ_NUM_ENGINES,
                              1, vmstate_cmdq_engine, SStarCmdqEngine),
