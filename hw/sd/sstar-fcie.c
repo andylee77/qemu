@@ -57,7 +57,8 @@
  * The job keeps the address and length it started with. It is given up,
  * with no DATA_END, by a write of SD_CTL with JOB_START clear or by the
  * soft reset, the two steps of the vendor driver's error path (not
- * confirmed on silicon). A write that leaves JOB_START set lets it run.
+ * confirmed on silicon). A write that leaves JOB_START set lets it run, and
+ * starts no other job.
  *
  * BUSY_DET_ON watches DAT0 and sets BUSY_END once the card is not busy.
  * It works with a job, with or without a command, or set on its own after
@@ -404,7 +405,7 @@ static void fcie_write(void *opaque, hwaddr addr, uint64_t value,
     bool w1c = r == R_MIE_EVENT || r == R_SD_STS;
     uint16_t v = sstar_riu_slot_write(w1c ? 0 : s->regs[r], addr, size,
                                       value);
-    uint16_t set = v & ~s->regs[r];
+    uint16_t changed = v ^ s->regs[r];
 
     switch (r) {
     case R_MIE_EVENT:
@@ -418,11 +419,17 @@ static void fcie_write(void *opaque, hwaddr addr, uint64_t value,
         if (v & CTL_JOB_START) {
             if (!s->running) {
                 fcie_job(s);
+            } else if ((sstar_riu_slot_write(0, addr, size, value) &
+                        CTL_JOB_START) && changed != CTL_BUSY_DET_ON) {
+                /* The busy detection may be set on a job that runs */
+                qemu_log_mask(LOG_GUEST_ERROR, "%s: SD_CTL 0x%04x while a "
+                              "job runs: no new job starts\n",
+                              TYPE_SSTAR_FCIE, v);
             }
             break;
         }
         fcie_job_drop(s);
-        if (set & CTL_BUSY_DET_ON) {
+        if (v & changed & CTL_BUSY_DET_ON) {
             /* The card is never busy: not confirmed on silicon */
             s->regs[R_MIE_EVENT] |= EV_BUSY_END;
         }

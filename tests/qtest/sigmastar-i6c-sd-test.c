@@ -418,6 +418,37 @@ static void test_long(void)
     qtest_quit(qts);
 }
 
+/* A job written over one that runs is not started, and that is logged */
+static void test_job_over(void)
+{
+    g_autofree char *log = g_strconcat(card_path, ".log", NULL);
+    g_autofree char *text = NULL;
+    QTestState *qts = qtest_initf("-machine ssc377d "
+                                  "-drive if=sd,format=raw,file=%s "
+                                  "-d guest_errors -D %s", card_path, log);
+    const char *msg;
+    uint16_t ctl;
+
+    sd_card_up(qts);
+    long_read_start(qts);
+    ctl = qtest_readw(qts, FCIE(SD_CTL));
+    qtest_writew(qts, FCIE(SD_CTL), ctl | CTL_BUSY_DET_ON);
+    qtest_writeb(qts, FCIE(SD_CTL) + 1, 0);
+    g_assert_true(!g_file_get_contents(log, &text, NULL, NULL) ||
+                  !strstr(text, "while a job runs"));
+    g_free(text);
+    qtest_writew(qts, FCIE(CFIFO), 0x4d);       /* CMD13 */
+    qtest_writew(qts, FCIE(SD_CTL), CTL_CMD_EN | CTL_RSP_EN | CTL_JOB_START);
+    g_assert_cmphex(sd_job_wait(qts), ==, EV_DATA_END);
+    check_blocks(qts, LONG_FIRST, LONG_BLOCKS);
+    qtest_quit(qts);
+    g_assert_true(g_file_get_contents(log, &text, NULL, NULL));
+    msg = strstr(text, "SD_CTL 0x0046 while a job runs");
+    g_assert_nonnull(msg);
+    g_assert_null(strstr(msg + 1, "SD_CTL"));
+    unlink(log);
+}
+
 static void test_migrate(void)
 {
     g_autofree char *args = g_strdup_printf(
@@ -649,6 +680,7 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/sd/card", test_card);
     qtest_add_func("sigmastar-i6c/sd/write-stop", test_write_stop);
     qtest_add_func("sigmastar-i6c/sd/long", test_long);
+    qtest_add_func("sigmastar-i6c/sd/job-over", test_job_over);
     qtest_add_func("sigmastar-i6c/sd/migrate", test_migrate);
     qtest_add_func("sigmastar-i6c/sd/eject", test_eject);
     qtest_add_func("sigmastar-i6c/sd/card-end", test_card_end);
