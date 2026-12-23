@@ -33,8 +33,10 @@ sstar_jpe_fire(uint32_t w, uint32_t h, uint32_t fmt, uint64_t in, uint64_t out) 
 sstar_jpe_done(uint32_t n, uint32_t len, bool full) "picture %u %u bytes full %d"
 
 # sstar-ipu.c
-sstar_ipu_start(uint32_t pending) "job started, %u before it"
-sstar_ipu_done(uint32_t pending) "job done, %u still to end"
+sstar_ipu_start(bool running) "job started (one in progress %d)"
+sstar_ipu_net(bool whole, unsigned layers, uint64_t mults, int64_t us) "read %d: %u layers, %" PRIu64 " multiplications, %" PRId64 " us"
+sstar_ipu_run(bool ok, int64_t us) "computed %d in %" PRId64 " us"
+sstar_ipu_done(bool computed) "job done (outputs written %d)"
 sstar_ipu_ack(bool done) "done cleared (was %d)"
 
 # sstar-miu-mmu.c
