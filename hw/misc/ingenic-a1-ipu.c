@@ -537,29 +537,57 @@ static void scale_pass(const uint16_t *tab, uint32_t step, const Img *src,
 {
     uint32_t n_out = horiz ? dst->w : dst->h;
     uint32_t n_in = horiz ? src->w : src->h;
-    uint32_t lines = horiz ? src->h : src->w;
+    size_t in_stride = (size_t)src->w * 4, out_stride = (size_t)dst->w * 4;
+    g_autofree uint32_t *at = g_new(uint32_t, (size_t)n_out * 8);
+    g_autofree int16_t *weight = g_new(int16_t, (size_t)n_out * 8);
 
     for (uint32_t o = 0; o < n_out; o++) {
         int64_t pos = (int64_t)step * o + (step >> 1) - (1 << 13);
         int64_t ix = pos >> 14;
         unsigned phase = MIN(((pos & 0x3fff) + 16) >> 5, 512);
 
-        for (uint32_t l = 0; l < lines; l++) {
-            for (unsigned c = 0; c < 4; c++) {
-                int acc = 0;
+        for (unsigned k = 0; k < 8; k++) {
+            at[o * 8 + k] = MIN(MAX(ix - 3 + k, 0), (int64_t)n_in - 1);
+            weight[o * 8 + k] = tap_weight(tab, phase, k);
+        }
+    }
+    if (horiz) {
+        for (uint32_t y = 0; y < src->h; y++) {
+            const uint8_t *in = src->px + y * in_stride;
+            uint8_t *out = dst->px + y * out_stride;
+
+            for (uint32_t o = 0; o < n_out; o++) {
+                int acc[4] = { 1024, 1024, 1024, 1024 };
 
                 for (unsigned k = 0; k < 8; k++) {
-                    int64_t i = MIN(MAX(ix - 3 + k, 0), (int64_t)n_in - 1);
-                    size_t at = horiz ? ((size_t)l * src->w + i)
-                                      : ((size_t)i * src->w + l);
+                    const uint8_t *p = in + (size_t)at[o * 8 + k] * 4;
+                    int w = weight[o * 8 + k];
 
-                    acc += tap_weight(tab, phase, k) * src->px[at * 4 + c];
+                    for (unsigned c = 0; c < 4; c++) {
+                        acc[c] += w * p[c];
+                    }
                 }
-                size_t out = horiz ? ((size_t)l * dst->w + o)
-                                   : ((size_t)o * dst->w + l);
-
-                dst->px[out * 4 + c] = clamp8((acc + 1024) >> 11);
+                for (unsigned c = 0; c < 4; c++) {
+                    out[o * 4 + c] = clamp8(acc[c] >> 11);
+                }
             }
+        }
+        return;
+    }
+    for (uint32_t o = 0; o < n_out; o++) {
+        const int16_t *w = weight + (size_t)o * 8;
+        uint8_t *out = dst->px + o * out_stride;
+        const uint8_t *r[8];
+
+        for (unsigned k = 0; k < 8; k++) {
+            r[k] = src->px + at[o * 8 + k] * in_stride;
+        }
+        for (size_t x = 0; x < out_stride; x++) {
+            int acc = w[0] * r[0][x] + w[1] * r[1][x] + w[2] * r[2][x] +
+                      w[3] * r[3][x] + w[4] * r[4][x] + w[5] * r[5][x] +
+                      w[6] * r[6][x] + w[7] * r[7][x];
+
+            out[x] = clamp8((acc + 1024) >> 11);
         }
     }
 }
