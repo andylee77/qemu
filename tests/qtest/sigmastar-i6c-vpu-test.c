@@ -566,6 +566,75 @@ static void test_reset(void)
     qtest_quit(qts);
 }
 
+/* The times a picture was coded, from the trace events in @log */
+static int passes(const char *log)
+{
+    g_autofree char *text = NULL;
+    int n = 0;
+
+    if (g_file_get_contents(log, &text, NULL, NULL)) {
+        for (char *p = text; (p = strstr(p, "sstar_vpu_pass ")); p++) {
+            n++;
+        }
+    }
+    return n;
+}
+
+/*
+ * A picture too big for its buffer by far takes five passes. One that a
+ * reset or the end of its instance drops after the first ends with the
+ * pass it is in: at most one more, and the next picture's own
+ */
+static void test_dropped(void)
+{
+    QTestState *qts = enc_start_big();
+    g_autofree char *log = NULL, *cmd = NULL, *help = NULL;
+    int fd = g_file_open_tmp("sigmastar-i6c-vpu-XXXXXX", &log, NULL), slot = 0;
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    cmd = g_strdup_printf("logfile %s", log);
+    g_free(qtest_hmp(qts, "%s", cmd));
+    help = qtest_hmp(qts, "log trace:sstar_vpu_pass");
+    if (*help) {
+        g_test_skip("this build's trace events do not go to the log");
+        goto out;
+    }
+
+    for (int i = 0; i < 2; i++) {
+        int n = passes(log);
+
+        ring_cmd_big(qts, slot, 0xd0);
+        qtest_writel(qts, DRAM + BASE + RING + slot * 0x100 + 0x1c, 100);
+        slot++;
+        qtest_writel(qts, VPU(RING_WR), slot);
+        for (int k = 0; passes(log) == n; k++) {
+            g_assert_cmpint(k, <, 12000);
+            g_usleep(5000);
+        }
+
+        if (i) {
+            qtest_writel(qts, VPU(INST_INFO), 3 << 16);
+            command(qts, 0x20);                     /* DESTROY_INSTANCE */
+        } else {
+            qtest_system_reset(qts);
+            slot = 0;
+        }
+        n = passes(log);
+        enc_bring_up(qts, 3, H);
+        ring_cmd(qts, slot, 0, BS0, 0x10000, SRC, 0xd1);
+        slot++;
+        qtest_writel(qts, VPU(RING_WR), slot);
+        check_picture(qts, RESULT0, BS0, 0xd1, 5, true);
+        end_irq(qts);
+        g_assert_cmpint(passes(log), <=, n + 2);
+        big_size(qts);
+    }
+out:
+    qtest_quit(qts);
+    unlink(log);
+}
+
 /* Instance 1: AVC, 48x32 */
 static void second_instance(QTestState *qts)
 {
@@ -1087,6 +1156,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/vpu/migrate", test_migrate);
     qtest_add_func("/sigmastar-i6c/vpu/bad_state", test_bad_state);
     qtest_add_func("/sigmastar-i6c/vpu/reset", test_reset);
+    qtest_add_func("/sigmastar-i6c/vpu/dropped", test_dropped);
     qtest_add_func("/sigmastar-i6c/vpu/cascade", test_cascade);
     qtest_add_func("/sigmastar-i6c/vpu/two_sources", test_two_sources);
     qtest_add_func("/sigmastar-i6c/vpu/ring_source", test_ring_source);

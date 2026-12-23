@@ -233,6 +233,7 @@ typedef struct SStarVpuJob {
     GByteArray *out;
     bool none;                  /* cascaded, with no picture to take yet */
     bool lost;                  /* coded, but too big for the buffer */
+    bool drop;                  /* nobody waits for it now (atomic) */
 } SStarVpuJob;
 
 static uint32_t vpu_base(SStarVpuState *s)
@@ -568,6 +569,12 @@ static void vpu_hevc_pps(GByteArray *out)
     vpu_hevc_nal(out, HEVC_NAL_PPS, rbsp->data, rbsp->len);
 }
 
+/* Too big for its buffer, and worth another try at a coarser QP */
+static bool vpu_retry(SStarVpuJob *j)
+{
+    return j->out->len > j->cap && j->qp < 51 && !qatomic_read(&j->drop);
+}
+
 /* The slice segment header, to its byte alignment */
 static void vpu_hevc_slice_header(IngenicAvpuBits *b, const SStarVpuJob *j)
 {
@@ -615,6 +622,7 @@ static bool vpu_code_hevc(SStarVpuJob *j, const uint8_t *y, const uint8_t *uv)
     }
     vpu_hevc_nal(j->out, j->idr ? HEVC_NAL_IDR_W_RADL : HEVC_NAL_TRAIL_R,
                  rbsp->data, rbsp->len);
+    trace_sstar_vpu_pass(j->inst, j->qp, j->out->len);
     return true;
 }
 
@@ -715,6 +723,7 @@ static void vpu_code(SStarVpuJob *j, const uint8_t *y, const uint8_t *uv)
     g_byte_array_append(rbsp, data->data, data->len);
     vpu_nal(j->out, j->idr ? 3 : 2, j->idr ? NAL_IDR : NAL_SLICE,
             rbsp->data, rbsp->len);
+    trace_sstar_vpu_pass(j->inst, j->qp, j->out->len);
 }
 
 /* vpu_work() for an HEVC instance's picture of @w x @h at @y and @uv */
@@ -733,7 +742,7 @@ static int vpu_work_hevc(SStarVpuJob *j, const uint8_t *y, const uint8_t *uv)
     }
     ok = vpu_code_hevc(j, y, uv);
     /* as vpu_work()'s: an IDR at a coarser QP */
-    while (ok && j->out->len > j->cap && j->qp < 51) {
+    while (ok && vpu_retry(j)) {
         j->qp = MIN(j->qp + 8, 51);
         j->idr = true;
         j->frame_num = 0;
@@ -767,7 +776,7 @@ static int vpu_work(void *opaque)
     }
     vpu_code(j, y, uv);
     /* too big for its buffer: an IDR at a coarser QP, which needs no ref */
-    while (j->out->len > j->cap && j->qp < 51) {
+    while (vpu_retry(j)) {
         j->qp = MIN(j->qp + 8, 51);
         j->idr = true;
         j->frame_num = 0;
@@ -805,6 +814,12 @@ static void vpu_job_coder_free(SStarVpuJob *j)
     ingenic_avpu_hevc_free(j->hevc);
 }
 
+/* Nobody waits for @j's stream any more: it is not tried again */
+static void vpu_job_drop(SStarVpuJob *j)
+{
+    qatomic_set(&j->drop, true);
+}
+
 /* An instance's coder goes; the one in the core goes when it is done */
 static void vpu_coder_free(SStarVpuState *s, SStarVpuInst *in)
 {
@@ -812,6 +827,7 @@ static void vpu_coder_free(SStarVpuState *s, SStarVpuInst *in)
 
     if (c && s->busy && c == s->busy_coder) {
         s->busy_orphan = true;
+        vpu_job_drop(s->job);
     } else {
         ingenic_avpu_h264_free(in->coder);
         ingenic_avpu_hevc_free(in->hevc);
@@ -1358,6 +1374,9 @@ static void vpu_drop(SStarVpuState *s)
         }
         g_free(in->casc);
         memset(in, 0, sizeof(*in));
+    }
+    if (s->job) {
+        vpu_job_drop(s->job);
     }
     s->gen++;
     s->busy = s->busy_orphan = false;

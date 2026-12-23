@@ -2702,6 +2702,13 @@ and the audio capture run on after the load, and every H.264 or H.265
 channel starts again with an IDR picture. A saved state that would take a
 device outside its buffers is refused.
 
+A stop (`stop`, a save, leaving QEMU) waits for the picture in progress
+too, and the monitor answers after that. It is short at a camera's sizes,
+but a picture too big for its buffer is coded again, up to four times, at
+a coarser quantizer. Noise all over, as H.264 into a buffer of 100 bytes,
+held a stop for 3 s at 3840x2160 and for 24 s at 8192x8192; H.265 took
+half of that.
+
 ### Its qtests
 
 `tests/qtest/sigmastar-i6c-*-test.c` check the machine's registers and
