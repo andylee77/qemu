@@ -36,6 +36,7 @@
 #include "qemu/module.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
+#include "block/block.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
@@ -1033,11 +1034,26 @@ static void sstar_fsp_unrealize(DeviceState *dev)
     g_free(s->cache);
 }
 
+/* The image is this machine's to write: not once a migration has left it */
+static bool flash_image_active(SStarFspState *s)
+{
+    GRAPH_RDLOCK_GUARD_MAINLOOP();
+
+    return s->blk && blk_bs(s->blk) && !bdrv_is_inactive(blk_bs(s->blk));
+}
+
 /* Reset values are not known; the drivers write what they use first */
 static void sstar_fsp_reset_hold(Object *obj, ResetType type)
 {
     SStarFspState *s = SSTAR_FSP(obj);
 
+    /*
+     * The chip select goes: a page program under way runs with the bytes
+     * it has, which are in the array already (not confirmed on silicon)
+     */
+    if (flash_image_active(s)) {
+        flash_select(s, false);
+    }
     memset(s->fsp, 0, sizeof(s->fsp));
     memset(s->qspi, 0, sizeof(s->qspi));
     s->outside_left = 0;

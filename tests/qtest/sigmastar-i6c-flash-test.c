@@ -992,6 +992,70 @@ static void test_fire_given_up(void)
     unlink(path);
 }
 
+/* The page in the image and in the array: the first bytes, then erased */
+static void check_page(QTestState *qts, const char *path, int len)
+{
+    uint8_t want[PROG_LEN], buf[PROG_LEN];
+    g_autofree char *file = NULL;
+
+    memset(want, 0xff, sizeof(want));
+    qtest_memread(qts, DRAM + NEW_DATA, want, len);
+    g_assert_true(g_file_get_contents(path, &file, NULL, NULL));
+    g_assert_cmpmem(file + PROG_ADDR, PROG_LEN, want, PROG_LEN);
+    nor_read(qts, PROG_ADDR, buf, sizeof(buf));
+    g_assert_cmpmem(buf, sizeof(buf), want, sizeof(want));
+}
+
+/*
+ * A reset in the middle of a page program: the bytes that the part had by
+ * then are in the array and in the image
+ */
+static void test_program_reset(void)
+{
+    g_autofree char *path = make_nor_image(NULL, 0);
+    QTestState *qts = start_program(path, NULL);
+
+    program_prepare(qts);
+    program_fire(qts);
+    bdma_start_fsp(qts, 0, NEW_DATA, PROG_LEN / 4);
+    g_assert_false(fsp_done(qts));
+    qtest_system_reset(qts);
+    check_page(qts, path, PROG_LEN / 4);
+
+    /* Under the software chip select too */
+    program_prepare(qts);
+    qtest_writeb(qts, QSPI(QSPI_CS), CS_SW_EN);
+    program_fire(qts);
+    bdma_start_fsp(qts, 0, NEW_DATA, PROG_LEN / 2);
+    qtest_system_reset(qts);
+    check_page(qts, path, PROG_LEN / 2);
+    qtest_quit(qts);
+    unlink(path);
+}
+
+/* Once migrated, the image is the other machine's: no reset writes it */
+static void test_program_reset_migrated(void)
+{
+    g_autofree char *path = make_nor_image(NULL, 0);
+    g_autofree char *state = g_strconcat(path, ".state", NULL);
+    g_autofree char *uri = g_strdup_printf("file:%s", state);
+    g_autofree char *file = NULL;
+    QTestState *qts = start_program(path, NULL);
+
+    program_prepare(qts);
+    program_fire(qts);
+    bdma_start_fsp(qts, 0, NEW_DATA, PROG_LEN / 4);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': %s } }", uri);
+    i6c_wait_status(qts, "query-migrate", "completed");
+    qtest_system_reset(qts);
+    qtest_quit(qts);
+    g_assert_true(g_file_get_contents(path, &file, NULL, NULL));
+    g_assert_cmphex(le32(file + PROG_ADDR), ==, 0xffffffff);
+    unlink(state);
+    unlink(path);
+}
+
 /* RDSR, then the program with its outside bytes as a second command */
 static void program_fire_second(QTestState *qts)
 {
@@ -1313,6 +1377,9 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/bdma/fsp-reset", test_bdma_fsp_reset);
     qtest_add_func("sigmastar-i6c/bdma/leftover", test_bdma_leftover);
     qtest_add_func("sigmastar-i6c/bdma/fire-given-up", test_fire_given_up);
+    qtest_add_func("sigmastar-i6c/bdma/program-reset", test_program_reset);
+    qtest_add_func("sigmastar-i6c/bdma/program-reset-migrated",
+                   test_program_reset_migrated);
     qtest_add_func("sigmastar-i6c/bdma/fire-second-off", test_fire_second_off);
     qtest_add_func("sigmastar-i6c/bdma/fire-migrate", test_fire_migrate);
     qtest_add_func("sigmastar-i6c/bdma/fire-bad-state", test_fire_bad_state);
