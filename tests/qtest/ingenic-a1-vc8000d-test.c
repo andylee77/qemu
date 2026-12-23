@@ -416,6 +416,38 @@ static void test_job_time(void)
 }
 
 /*
+ * vdec.ko closes a killed process: it clears the start bit under the job
+ * and waits for the idle state, then starts the sequencer on what is left.
+ * The job's chain goes no further.
+ */
+static void test_halt(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-a1");
+    const uint32_t next[] = {
+        OP_JMP, 0, 0, 7,
+    };
+
+    qtest_irq_intercept_in(qts, "/machine/soc/intc");
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x3c) & 7, ==, 0);
+    job_start(qts, 0x0f, PIC(640, 368, 1), 7000);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x3c) & 7, !=, 0);
+    qtest_clock_step(qts, 100000);
+    qtest_writel(qts, VCMD + 0x40, 0x20);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x3c) & 7, ==, 0);
+    qtest_clock_step(qts, 100000000);
+    g_assert_cmphex(qtest_readl(qts, STATUS), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 0);
+    g_assert_false(qtest_get_irq(qts, 42));
+
+    put(qts, RAM + 0x800, next, ARRAY_SIZE(next));
+    qtest_writel(qts, VCMD + 0x50, RAM + 0x800);
+    qtest_writel(qts, VCMD + 0x40, 0x21);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x3c) & 7, ==, 3);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 2);
+    qtest_quit(qts);
+}
+
+/*
  * libimp ends a job with a stall on the cache channel too, after it shuts
  * it: the job takes its time once
  */
@@ -646,6 +678,7 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-a1-vc8000d/pp-downscale", test_pp_downscale);
     qtest_add_func("ingenic-a1-vc8000d/pp-crop", test_pp_crop);
     qtest_add_func("ingenic-a1-vc8000d/job-time", test_job_time);
+    qtest_add_func("ingenic-a1-vc8000d/halt", test_halt);
     qtest_add_func("ingenic-a1-vc8000d/cache-stall", test_cache_stall);
     qtest_add_func("ingenic-a1-vc8000d/thread/smp", test_thread_smp);
     qtest_add_func("ingenic-a1-vc8000d/thread/stop", test_thread_stop);

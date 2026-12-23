@@ -52,12 +52,23 @@
 
 /* VCMD registers, in bytes */
 #define VCMD_ID         0x00
+#define VCMD_STATE      0x3c        /* [2:0] */
 #define VCMD_CTRL       0x40
 #define VCMD_STATUS     0x44
 #define VCMD_IRQ_EN     0x48
 #define VCMD_EXE_ADDR   0x50
 #define VCMD_EXE_LEN    0x58
 #define VCMD_EXE_ID     0x68
+
+/*
+ * An A1N reads 0 before the first start and 3 after a chain's end. vdec.ko
+ * stops the sequencer under a killed process's job and waits for the 0, a
+ * second at most: past it, it leaves the job's buffer behind and fails the
+ * close. What it reads at work is not measured.
+ */
+#define VCMD_ST_IDLE    0
+#define VCMD_ST_WORK    1
+#define VCMD_ST_PEND    3
 
 #define VCMD_CTRL_START BIT(0)
 #define VCMD_ST_END     BIT(1)      /* the chain ended at a JMP not ready */
@@ -138,6 +149,18 @@ static void vc8000d_update_irq(IngenicA1Vc8000dState *s)
     uint32_t en = s->vcmd[VCMD_IRQ_EN / 4];
 
     qemu_set_irq(s->irq, (st & en) != 0);
+}
+
+static void vc8000d_set_state(IngenicA1Vc8000dState *s, unsigned state)
+{
+    s->vcmd[VCMD_STATE / 4] = deposit32(s->vcmd[VCMD_STATE / 4], 0, 3, state);
+}
+
+/* The chain's end: the interrupt, and the sequencer waits for a start */
+static void vc8000d_chain_end(IngenicA1Vc8000dState *s)
+{
+    vc8000d_set_state(s, VCMD_ST_PEND);
+    vc8000d_update_irq(s);
 }
 
 static int64_t vc8000d_job_ns(IngenicA1Vc8000dState *s)
@@ -449,6 +472,16 @@ static bool vc8000d_run(IngenicA1Vc8000dState *s, uint64_t addr)
     return true;
 }
 
+/* The sequencer stops where it is; the core's job is done */
+static void vc8000d_halt(IngenicA1Vc8000dState *s)
+{
+    vc8000d_job_wait(s);
+    vc8000d_disarm(s);
+    s->stalled = false;
+    s->patch_waits = 0;
+    s->due = 0;
+}
+
 static void vc8000d_start(IngenicA1Vc8000dState *s)
 {
     uint64_t addr = s->vcmd[VCMD_EXE_ADDR / 4];
@@ -459,13 +492,10 @@ static void vc8000d_start(IngenicA1Vc8000dState *s)
         s->vcmd_latched = true;
     }
     trace_ingenic_a1_vc8000d_run(addr, len);
-    vc8000d_job_wait(s);
-    vc8000d_disarm(s);
-    s->stalled = false;
-    s->patch_waits = 0;
-    s->due = 0;
+    vc8000d_halt(s);
+    vc8000d_set_state(s, VCMD_ST_WORK);
     if (vc8000d_run(s, addr)) {
-        vc8000d_update_irq(s);
+        vc8000d_chain_end(s);
     }
 }
 
@@ -483,7 +513,7 @@ static void vc8000d_advance(IngenicA1Vc8000dState *s)
     if (s->stalled) {
         s->stalled = false;
         if (vc8000d_run(s, s->resume)) {
-            vc8000d_update_irq(s);
+            vc8000d_chain_end(s);
         }
     }
     if (s->holding) {
@@ -633,6 +663,9 @@ static void vc8000d_write(void *opaque, hwaddr off, uint64_t val,
         s->vcmd[off / 4] = val & ~VCMD_CTRL_START;
         if (val & VCMD_CTRL_START) {
             vc8000d_start(s);
+        } else {
+            vc8000d_halt(s);
+            vc8000d_set_state(s, VCMD_ST_IDLE);
         }
         return;
     default:
