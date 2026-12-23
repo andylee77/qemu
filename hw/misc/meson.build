@@ -186,7 +186,8 @@ system_ss.add(when: 'CONFIG_SSTAR_ISP', if_true: files('sstar-isp.c'))
 system_ss.add(when: 'CONFIG_SSTAR_SCL', if_true: files('sstar-scl.c'))
 system_ss.add(when: 'CONFIG_SSTAR_VPU', if_true: files('sstar-vpu.c'))
 system_ss.add(when: 'CONFIG_SSTAR_JPE', if_true: files('sstar-jpe.c'))
-system_ss.add(when: 'CONFIG_SSTAR_IPU', if_true: files('sstar-ipu.c', 'sstar-ipu-net.c'))
+system_ss.add(when: 'CONFIG_SSTAR_IPU', if_true: files('sstar-ipu.c', 'sstar-ipu-net.c',
+                                                         'sstar-ipu-run.c'))
 system_ss.add(when: 'CONFIG_SSTAR_AESDMA', if_true: files('sstar-aesdma.c'))
 # the crypto engine's RSA; it has none without GMP
 system_ss.add(when: ['CONFIG_SSTAR_AESDMA', gmp], if_true: gmp)
