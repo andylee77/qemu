@@ -2621,11 +2621,11 @@ the EMAC and its PHY (the first `-nic`), the SD host (`-drive if=sd`),
 the USB host, the RTC, the crypto engine (its RSA only in a build with
 GMP), three I2C masters, the MIU MMU, the command queues, the video input
 (VIF, ISP, scaler) fed by the image sensor model, the H.264, H.265 and
-JPEG encoders, and the audio codec's capture DMA. The IPU ends the jobs
-it is given and raises its interrupt, but computes nothing: a network's
-outputs are whatever the memory held. `-m` takes a power of two from 1 to
-256 MiB in place of the part's own size. The map and the state of each
-block are in
+JPEG encoders, and the audio codec's capture DMA. The IPU computes the
+networks that the vendor's compilers S1.0.1 and S1.0.9 made
+([The neural networks](#the-neural-networks)). `-m` takes a power of two
+from 1 to 256 MiB in place of the part's own size. The map and the state
+of each block are in
 [devices/sigmastar/](devices/sigmastar/index.md); the header of
 `hw/arm/sigmastar-i6c.c` has the map with the RIU banks.
 
@@ -2721,6 +2721,62 @@ but a picture too big for its buffer is coded again, up to four times, at
 a coarser quantizer. Noise all over, as H.264 into a buffer of 100 bytes,
 held a stop for 3 s at 3840x2160 and for 24 s at 8192x8192; H.265 took
 half of that.
+
+### The neural networks
+
+The IPU reads a network from the command stream the vendor's driver
+points it at, and computes it on the host's CPU, beside the machine.
+Known are the operators a detector has: 3x3 and 1x1 convolutions,
+depthwise 3x3, the addition of a second input, max pool, resize to twice
+the size, concatenation and transpose, on an NV12 picture.
+
+Five detectors gave a camera's output bytes, on four pictures each,
+3,591,000 values. Three share one command stream of 87 layers and have
+other weights, 3,118,500 values. The fourth, 157,500 values, has depthwise
+convolutions and uses the engine's scratch memory. These are of the vendor's
+compiler S1.0.1; the fifth, 315,000 values, is of S1.0.9, which adds in
+three steps. One of the first three also ran on one picture with two
+records of its page table exchanged, 259,875 values: this shows that a
+record is taken at its command in the stream, and not when a page is first
+needed. No other network, no other version of the compiler and no other
+vendor's camera was compared.
+
+These outputs leave open how the last step of an addition rounds a half, as
+none comes up; whether the hardware looks at the number in a record's
+command, as they always were in order; and what ten other bits of that
+command say. The model refuses numbers out of order, and ignores the bits.
+
+A job that can not be computed, one of a third compiler version among
+them, ends like any other, with its done interrupt, and leaves its
+outputs as they were: a guest then reads whatever the memory held.
+`-d unimp` says so, once a network, with the reason, and
+`-trace 'sstar_ipu_*'` shows every job and the time it took. A stream
+that takes too long to read, or asks for too much memory or arithmetic,
+is refused too: the longest that passes takes a second or so. So is one in
+which a layer reads what no layer before it wrote, or not all of a tensor,
+and one with a packet that no known stream has, or with another value in a
+field that is the same in all of them, or that follows from others. Fields
+that vary there and are not understood are ignored; the head of
+`hw/misc/sstar-ipu-net.c` lists them.
+
+A camera computes a layer tile by tile, the model computes it whole. So it
+checks that the tiles say the same as the whole: each has the input, the
+padding and the place in the engine's memory that belong to it. About half
+of the known layers write over some of their own input. The model reads all
+of the input first, which is the same as long as no tile needs what an
+earlier one of its layer wrote. A network in which one does is refused, and
+so is one with a copy that reads what its layer wrote; no known network has
+either.
+
+A job takes 43 ms of the guest's time; cameras took 23 to 44 ms, by model
+and unit. It takes longer if the host does: about 65 ms a picture for a
+detector of either on one performance core of an i9-14900K. The driver gives
+up after 3 s. `-global sstar-ipu.delay-us=N` sets the 43 ms. When a guest
+sees the end of a job depends on the host's load, so with `-icount` two runs
+may differ there, and record/replay may not follow a guest that uses the
+IPU. With `-icount shift=N,sleep=off` the virtual clock does not wait for the
+host, so the driver's 3 s are over before the network is computed, every
+time.
 
 ### Its qtests
 
