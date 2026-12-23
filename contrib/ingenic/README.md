@@ -1416,23 +1416,31 @@ OTG port, with `port=1` so no hub comes between:
 | `wq9001` | USB | wq9001 (its own access point is wlan1) |
 | `ws73v100` | USB | ws73v100 (its boot ROM leaves the bus on QUIT, back with five endpoints) |
 
-The Bluetooth LE controller of the `atbm6031x`, `atbm6062s` and `atbm6162s`
-answers the HCI packets the driver's BLE host (NimBLE in user space, over
-`/dev/atbm_ioctl`) sends in WSM request 0x900, with command complete and
-status events in 0x904 and events and ACL data in 0x903, each led by the HCI
-packet type. It takes the host's start-up commands (reset, event masks,
-local version and features, buffer sizes, LE features, BD_ADDR, the last the
-chip's MAC reversed), legacy advertising (random address, parameters, data,
-scan response, enable) and a disconnect, and it sends a credit back for
-every ACL packet. Its version (5.0), features, buffer sizes (251 bytes, 8
-packets) and connection parameters (30 ms, 2 s timeout) are assumed, not
-measured. With `ble-phone-ssid=` (and `ble-phone-psk=`, `ble-phone-mac=`,
-else the chip's MAC plus one) a phone connects 500 ms after the host starts
-advertising the Improv Wi-Fi service's UUID, finds the service by ATT
-discovery, subscribes to its state, error and result, writes the Wi-Fi
-settings command, and disconnects once the state turns to provisioned. What
-a phone's own stack would add (pairing, fragmented ATT PDUs, scanning,
-several connections, connection updates) is not modelled.
+The Bluetooth LE controller of the `atbm6031x` and of the Wi-Fi 6 parts
+(`atbm6062s`, `atbm6162s`, `atbm6062u`, `atbm6062cu`, `atbm6132cu`,
+`atbm6132cu-6162`) answers the HCI packets the driver's BLE host (NimBLE in
+user space, over `/dev/atbm_ioctl`) sends in WSM request 0x900, with command
+complete and status events in 0x904 and events and ACL data in 0x903, each
+led by the HCI packet type. It takes the host's start-up commands (reset,
+event masks, local version and features, buffer sizes, LE features, BD_ADDR,
+the last the chip's MAC reversed), legacy advertising (random address,
+parameters, data, scan response, enable), scan parameters and enable (no
+device is ever reported), the address resolution enable and clear, any
+vendor command (accepted: the stock Wyze Bulb Cam's host sends two, 0xff01
+and 0xff05, and scans every few seconds) and a disconnect, and it sends a
+credit back for every ACL packet. The 6031X's driver waits for a confirm of
+each packet; the Wi-Fi 6 drivers do not, and a confirm makes them warn. Its
+version (5.0), features, buffer sizes (251 bytes, 8 packets) and connection
+parameters (30 ms, 2 s timeout) are assumed, not measured. With
+`ble-phone-ssid=` (and `ble-phone-psk=`, `ble-phone-mac=`, else the chip's
+MAC plus one) a phone connects 500 ms after the host starts advertising,
+finds the Improv Wi-Fi service (its UUID) by ATT discovery, or leaves a
+device that has none (the stock bulb's advertising has a name and a
+manufacturer field only), subscribes to its state, error and result, writes
+the Wi-Fi settings command, and disconnects once the state turns to
+provisioned. What a phone's own stack would add (pairing, fragmented ATT
+PDUs, scan reports, several connections, connection updates) is not
+modelled.
 
 `atbm6132cu-6162` is the ATBM6132CU part paired with Bluetooth, which
 takes USB id 0x6162 in place of 0x6055 (the atbm6132cu package with its
