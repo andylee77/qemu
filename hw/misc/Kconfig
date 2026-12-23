@@ -417,6 +417,7 @@ config INGENIC_A1_VC8000D
 
 config INGENIC_A1_IPU
     bool
+    select INGENIC_HOLD
 
 config INGENIC_BSCALER
     bool

@@ -36,6 +36,8 @@ struct IngenicA1IpuState {
     uint32_t chain;             /* +0x14: the descriptor to run at +0x10 */
     int64_t busy_ns;            /* how long the descriptor in flight takes */
     bool running;
+    bool hold;                  /* the guest's clock waits for the host */
+    uint32_t host_delay_ms;     /* tests: the host is this slow */
 };
 
 #endif

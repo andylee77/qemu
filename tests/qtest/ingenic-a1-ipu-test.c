@@ -13,6 +13,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
 #include "libqtest.h"
 
 #define IPU             0x13080000
@@ -905,6 +906,77 @@ static void test_job_time(void)
     job_time_case(256, 128, 32, 16, 30000, 40000);
 }
 
+/*
+ * With the guest's clock the host's (TCG), a host that takes 300 ms over a
+ * job of 55 us, in the guest's write of GO: the write takes the guest no
+ * time to speak of, and the job is done in its own. The guest times both by
+ * the 24 MHz OST.
+ */
+static void test_slow_host(void)
+{
+    static const uint32_t code[] = {
+        0x3c10a040,     /* 00: lui s0, 0xa040 */
+        0x8e080000,     /* 04: lw t0, 0(s0) */
+        0x1100fffe,     /* 08: beqz t0, 04 */
+        0x00000000,     /* 0c: nop */
+        0x3c11b308,     /* 10: lui s1, 0xb308 */
+        0x3c12b200,     /* 14: lui s2, 0xb200 */
+        0x240b0001,     /* 18: li t3, 1 */
+        0x8e480010,     /* 1c: lw t0, 16(s2) */
+        0xae2b0010,     /* 20: sw t3, 16(s1) */
+        0x8e490010,     /* 24: lw t1, 16(s2) */
+        0x8e2a0020,     /* 28: lw t2, 32(s1) */
+        0x1140fffe,     /* 2c: beqz t2, 28 */
+        0x00000000,     /* 30: nop */
+        0x8e4a0010,     /* 34: lw t2, 16(s2) */
+        0x01284823,     /* 38: subu t1, t1, t0 */
+        0x01485023,     /* 3c: subu t2, t2, t0 */
+        0xae090004,     /* 40: sw t1, 4(s0) */
+        0xae0a0008,     /* 44: sw t2, 8(s0) */
+        0x1000ffff,     /* 48: b 48 */
+        0x00000000,     /* 4c: nop */
+    };
+    uint8_t img[64 + sizeof(code)] = { 0 };
+    g_autofree char *path = NULL;
+    int fd = g_file_open_tmp("ingenic-a1-ipu-XXXXXX", &path, NULL);
+    const uint32_t mb = 0x00400000;
+    uint32_t go, done = 0;
+    QTestState *qts;
+    Desc d;
+
+    stl_be_p(img, 0x27051956);
+    stl_be_p(img + 12, sizeof(code));
+    stl_be_p(img + 16, 0x80010000);
+    stl_be_p(img + 20, 0x80010000);
+    img[28] = 5;                        /* Linux */
+    img[29] = 5;                        /* MIPS */
+    img[30] = 2;                        /* kernel */
+    for (unsigned i = 0; i < ARRAY_SIZE(code); i++) {
+        stl_le_p(img + 64 + 4 * i, code[i]);
+    }
+    g_assert(write(fd, img, sizeof(img)) == sizeof(img));
+    close(fd);
+    qts = qtest_initf("-machine ingenic-a1 -accel tcg -kernel %s "
+                      "-global ingenic-a1-ipu.x-host-delay-ms=300", path);
+    qtest_writel(qts, CPM_CLKGR0, qtest_readl(qts, CPM_CLKGR0) & ~GATE_IPU);
+    job_fg_ot(&d, 2, 256, 128, SRC, 1024, INFO(T_ARGB8888, 0),
+              DST, 1024, INFO(T_ARGB8888, 0));
+    desc_put(&d, qts, DESC);
+    qtest_writel(qts, IPU + CHAIN, DESC);
+    qtest_writel(qts, mb, 1);
+    for (int i = 0; i < 5000 && !done; i++) {
+        g_usleep(1000);
+        done = qtest_readl(qts, mb + 8);
+    }
+    go = qtest_readl(qts, mb + 4);
+    g_test_message("GO %u us, done after %u us", go / 24, done / 24);
+    g_assert_cmpuint(done / 24, >=, 54);
+    g_assert_cmpuint(go / 24, <, 100000);
+    g_assert_cmpuint(done / 24, <, 150000);
+    qtest_quit(qts);
+    unlink(path);
+}
+
 /* A job the model does not run (a mismatch of sizes) raises an error bit */
 static void test_bad_job(void)
 {
@@ -954,6 +1026,7 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic/a1-ipu/chain", test_chain);
     qtest_add_func("ingenic/a1-ipu/done-bits", test_done_bits);
     qtest_add_func("ingenic/a1-ipu/job-time", test_job_time);
+    qtest_add_func("ingenic/a1-ipu/slow-host", test_slow_host);
     qtest_add_func("ingenic/a1-ipu/bad-job", test_bad_job);
     return g_test_run();
 }

@@ -43,11 +43,14 @@
 #include "qemu/log.h"
 #include "qemu/bitops.h"
 #include "qemu/units.h"
+#include "exec/icount.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/misc/ingenic-a1-ipu.h"
+#include "hw/misc/ingenic-hold.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
+#include "system/qtest.h"
 #include "trace.h"
 
 #define REG_VERSION     0x00
@@ -892,12 +895,26 @@ static void ipu_go(IngenicA1IpuState *s)
     uint32_t addr = s->chain;
     unsigned guard = 0;
 
+    /*
+     * The host takes longer over a big picture than the part (60 ms for a
+     * 4K scale's 14), here in the guest's write: that takes no guest time,
+     * and the job its own from here
+     */
+    if (s->hold) {
+        ingenic_hold();
+    }
     s->busy_ns = 1000;
     while (addr != DESC_NONE && addr && guard++ < 64) {
         addr = ipu_run_desc(s, addr);
     }
+    if (s->host_delay_ms) {
+        g_usleep(s->host_delay_ms * 1000);
+    }
     s->running = true;
     timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->busy_ns);
+    if (s->hold) {
+        ingenic_hold_release();
+    }
 }
 
 static void ipu_reset_regs(IngenicA1IpuState *s)
@@ -1013,6 +1030,7 @@ static void ipu_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
 static const Property ipu_props[] = {
     DEFINE_PROP_LINK("cpm", IngenicA1IpuState, cpm, TYPE_INGENIC_A1_CPM,
                      IngenicA1CpmState *),
+    DEFINE_PROP_UINT32("x-host-delay-ms", IngenicA1IpuState, host_delay_ms, 0),
 };
 
 static const MemoryRegionOps ipu_ops = {
@@ -1037,6 +1055,7 @@ static void ipu_realize(DeviceState *dev, Error **errp)
     IngenicA1IpuState *s = INGENIC_A1_IPU(dev);
 
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ipu_timer_cb, s);
+    s->hold = !qtest_enabled() && !icount_enabled();
 }
 
 static void ipu_init(Object *obj)
