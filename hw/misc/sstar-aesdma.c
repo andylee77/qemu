@@ -46,12 +46,14 @@
  * Every operation ends at the write that starts it. Addresses are bus
  * addresses, CPU addresses less 0x20000000. The RSA memory holds E at
  * word 0x00, N at 0x40, the base A at 0x80 and the result Z at 0xC0,
- * least significant word first; the engine computes Z = A^E mod N.
+ * least significant word first; the engine computes Z = A^E mod N. That
+ * takes GMP: in a build without it Z is 0, with a warning.
  */
 
 #include "qemu/osdep.h"
 #include "qemu/bitops.h"
 #include "qemu/bswap.h"
+#include "qemu/error-report.h"
 #include "qemu/guest-random.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
@@ -65,7 +67,9 @@
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
 #include "system/dma.h"
+#ifdef CONFIG_GMP
 #include <gmp.h>
+#endif
 
 #define R_RNG_CTRL      0x00
 #define R_RNG_DATA      0x02
@@ -374,19 +378,12 @@ out:
 
 /* RSA */
 
-static void aesdma_rsa(SStarAesdmaState *s)
+#ifdef CONFIG_GMP
+static void aesdma_rsa_exp(SStarAesdmaState *s, int n)
 {
-    uint16_t ctl = s->regs[R_RSA_CTRL];
-    int n = MIN(extract32(ctl, 8, 7) + 1, RSA_MAX_WORDS);
     mpz_t e, mod, a, z;
     size_t count = 0;
 
-    memset(&s->rsa_mem[RSA_Z], 0, RSA_MAX_WORDS * sizeof(uint32_t));
-    if (ctl & RSA_HW_KEY) {
-        qemu_log_mask(LOG_UNIMP, "%s: the RSA key in OTP is not modelled\n",
-                      TYPE_SSTAR_AESDMA);
-        goto out;
-    }
     mpz_inits(e, mod, a, z, NULL);
     mpz_import(e, n, -1, 4, 0, 0, &s->rsa_mem[RSA_E]);
     mpz_import(mod, n, -1, 4, 0, 0, &s->rsa_mem[RSA_N]);
@@ -399,7 +396,28 @@ static void aesdma_rsa(SStarAesdmaState *s)
                       TYPE_SSTAR_AESDMA);
     }
     mpz_clears(e, mod, a, z, NULL);
-out:
+}
+#else
+static void aesdma_rsa_exp(SStarAesdmaState *s, int n)
+{
+    warn_report_once("%s: this QEMU was built without GMP, so the crypto "
+                     "engine has no RSA: every result is 0",
+                     TYPE_SSTAR_AESDMA);
+}
+#endif
+
+static void aesdma_rsa(SStarAesdmaState *s)
+{
+    uint16_t ctl = s->regs[R_RSA_CTRL];
+    int n = MIN(extract32(ctl, 8, 7) + 1, RSA_MAX_WORDS);
+
+    memset(&s->rsa_mem[RSA_Z], 0, RSA_MAX_WORDS * sizeof(uint32_t));
+    if (ctl & RSA_HW_KEY) {
+        qemu_log_mask(LOG_UNIMP, "%s: the RSA key in OTP is not modelled\n",
+                      TYPE_SSTAR_AESDMA);
+    } else {
+        aesdma_rsa_exp(s, n);
+    }
     s->regs[R_RSA_STS] = RSA_DONE;
 }
 

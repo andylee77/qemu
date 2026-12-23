@@ -14,7 +14,7 @@
  * SHA-256 of "abc" and SHA-256 of the 448-bit message (FIPS 180-4
  * examples), the last also as two manual blocks padded by software and
  * chained through the initial hash; RSA-2048, a private-key operation
- * and the public one that undoes it.
+ * and the public one that undoes it, in a build with GMP.
  */
 
 #include "qemu/osdep.h"
@@ -387,11 +387,17 @@ static void rsa_run(QTestState *qts, const uint32_t *e, int elen,
 
 static void test_rsa(void)
 {
-    QTestState *qts = qtest_init("-machine ssc377d");
+    QTestState *qts;
     uint32_t a[RSA_WORDS], d[RSA_WORDS], s[RSA_WORDS];
     uint32_t z[RSA_WORDS], back[RSA_WORDS];
     uint32_t e = 65537;
     uint8_t ab[RSA_WORDS * 4];
+
+#ifndef CONFIG_GMP
+    g_test_skip("a build without GMP has no RSA");
+    return;
+#endif
+    qts = qtest_init("-machine ssc377d");
 
     /* A: 00 01, 200 bytes of ff, then 00 01 02 ... 35 */
     ab[0] = 0;

@@ -187,16 +187,9 @@ system_ss.add(when: 'CONFIG_SSTAR_SCL', if_true: files('sstar-scl.c'))
 system_ss.add(when: 'CONFIG_SSTAR_VPU', if_true: files('sstar-vpu.c'))
 system_ss.add(when: 'CONFIG_SSTAR_JPE', if_true: files('sstar-jpe.c'))
 system_ss.add(when: 'CONFIG_SSTAR_IPU', if_true: files('sstar-ipu.c'))
-if config_all_devices.has_key('CONFIG_SSTAR_AESDMA')
-  # the RSA engine's modular exponentiation
-  sstar_gmp_dep = dependency('gmp', required: false)
-  if not sstar_gmp_dep.found()
-    error('the SigmaStar crypto engine model needs GMP ' +
-          '(libgmp-dev, gmp-devel, mingw64-gmp or Homebrew gmp)')
-  endif
-  system_ss.add(when: 'CONFIG_SSTAR_AESDMA',
-                if_true: [files('sstar-aesdma.c'), sstar_gmp_dep])
-endif
+system_ss.add(when: 'CONFIG_SSTAR_AESDMA', if_true: files('sstar-aesdma.c'))
+# the crypto engine's RSA; it has none without GMP
+system_ss.add(when: ['CONFIG_SSTAR_AESDMA', gmp], if_true: gmp)
 system_ss.add(when: 'CONFIG_INGENIC_A1_CPM', if_true: files('ingenic-a1-cpm.c'))
 system_ss.add(when: 'CONFIG_INGENIC_A1_RTC', if_true: files('ingenic-a1-rtc.c'))
 system_ss.add(when: 'CONFIG_INGENIC_A1_VDAC', if_true: files('ingenic-a1-vdac.c'))
