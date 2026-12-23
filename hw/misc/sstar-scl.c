@@ -508,14 +508,20 @@ static void scl_reset_hold(Object *obj, ResetType type)
     s->pending = 0;
     s->frames = 0;
     scl_drop_ring(s);
-    /* not confirmed on silicon: everything masked, the locks all ones */
+    /* not confirmed on silicon: everything masked */
     for (int i = 0; i < SSTAR_SCL_INSTANCES; i++) {
         s->regs[BANK_TOP][top_mask_reg[i]] = 0x00ff;
         for (int k = 0; k < 3; k++) {
             s->regs[BANK_IRQ][irq_mask_reg[i] + k] = 0xffff;
         }
     }
-    s->regs[BANK_IRQ][R_LOCK] = 0xffff;
+    /*
+     * Not confirmed on silicon either: not read on a camera. The driver
+     * reads the locks once as it sets the scaler up. With all ones it says
+     * "jpe set lock fail, already be used [15]"; with 0 it does not, and
+     * the streams run.
+     */
+    s->regs[BANK_IRQ][R_LOCK] = 0;
 }
 
 static void scl_reset_exit(Object *obj, ResetType type)

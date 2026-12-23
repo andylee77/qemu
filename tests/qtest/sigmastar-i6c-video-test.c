@@ -66,6 +66,7 @@
 #define SCL_IRQ(r)          REG(0x1211, (r))
 #define SCL_TRIG_MASK       0x20
 #define SCL_TRIG_STATUS     0x21
+#define SCL_LOCK            0x10
 #define SCL_CLEAR           0x40
 #define SCL_MASK            0x43
 #define SCL_STATUS          0x49
@@ -235,6 +236,19 @@ static void test_sensor_mask(void)
             g_assert_cmphex(qtest_readw(qts, REG(b, r)), ==, 0x0001);
         }
     }
+    qtest_quit(qts);
+}
+
+/* The encoders' ring locks reset to 0 */
+static void test_ring_locks(void)
+{
+    QTestState *qts = qtest_init("-machine ssc377d");
+
+    g_assert_cmphex(qtest_readw(qts, SCL_IRQ(SCL_LOCK)), ==, 0);
+    qtest_writew(qts, SCL_IRQ(SCL_LOCK), 0x00ff);
+    g_assert_cmphex(qtest_readw(qts, SCL_IRQ(SCL_LOCK)), ==, 0x00ff);
+    qtest_system_reset(qts);
+    g_assert_cmphex(qtest_readw(qts, SCL_IRQ(SCL_LOCK)), ==, 0);
     qtest_quit(qts);
 }
 
@@ -731,6 +745,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/video/rate", test_rate);
     qtest_add_func("/sigmastar-i6c/video/gates", test_gates);
     qtest_add_func("/sigmastar-i6c/video/sensor_mask", test_sensor_mask);
+    qtest_add_func("/sigmastar-i6c/video/ring_locks", test_ring_locks);
     qtest_add_func("/sigmastar-i6c/video/cmdq_trigger", test_cmdq_trigger);
     qtest_add_func("/sigmastar-i6c/video/output", test_output);
     qtest_add_func("/sigmastar-i6c/video/frame_port", test_frame_port);
