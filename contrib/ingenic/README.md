@@ -2647,7 +2647,8 @@ IPL, IPL_CUST and U-Boot then run from the image as on the part, so the
 image has to hold them where a camera's flash does. Only a SPI NOR boots
 this way: with a SPI NAND the machine says that booting from it is not
 modelled, and the NAND serves a kernel started with `-kernel`. `-bios`
-loads a raw image into the IMI and starts it the same way.
+loads a raw image into the IMI and starts it the same way; it does not go
+with `-kernel`.
 
 With `-kernel`, the kernel starts directly, in Secure SVC as the vendor
 boot chain leaves it, after the Secure set-up the IPL would make; the

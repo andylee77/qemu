@@ -48,6 +48,7 @@
  * the IMI; else, with a flash drive, the ROM reads the boot straps and
  * copies the IPL from the flash into the IMI. Either way the CPU leaves
  * reset at the IMI's first word, in ARM state, Monitor mode, MMU off.
+ * -kernel and -bios together are refused.
  */
 
 #include "qemu/osdep.h"
@@ -954,6 +955,13 @@ static void i6c_init(MachineState *machine)
                      " to %" PRIu64 " MiB", sc->part,
                      (uint64_t)(I6C_DRAM_MIN / MiB),
                      (uint64_t)(I6C_DRAM_MAX / MiB));
+        exit(1);
+    }
+
+    /* Each says what the CPU starts in, and in which mode */
+    if (machine->kernel_filename && machine->firmware) {
+        error_report("%s: -kernel and -bios both name what the CPU starts "
+                     "in; give one of them", sc->part);
         exit(1);
     }
 

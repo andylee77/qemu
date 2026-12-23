@@ -7,10 +7,11 @@
  */
 
 /*
- * The DRAM sizes and the CPU models the machine takes and refuses, and
- * the state it starts software in, read by a few instructions of the
- * test's own under TCG: an image for the boot ROM's place in Monitor mode
- * with TIMER0 running, a kernel in Secure SVC with what the IPL leaves.
+ * The DRAM sizes, the CPU models and the images to start that the machine
+ * takes and refuses, and the state it starts software in, read by a few
+ * instructions of the test's own under TCG: an image for the boot ROM's
+ * place in Monitor mode with TIMER0 running, a kernel in Secure SVC with
+ * what the IPL leaves.
  */
 
 #include "qemu/osdep.h"
@@ -145,6 +146,17 @@ static void test_rom_timer(void)
     unlink(path);
 }
 
+/* An image for the ROM's place and a kernel: which one is not guessed */
+static void test_bios_kernel(void)
+{
+    g_autofree char *path = write_code(rom_code, ARRAY_SIZE(rom_code));
+    g_autofree char *args = g_strdup_printf("-machine ssc377d -kernel %s "
+                                            "-bios %s", path, path);
+
+    i6c_refused(args, "-kernel and -bios both name what the CPU starts in");
+    unlink(path);
+}
+
 static const uint32_t kernel_code[] = {
     0xe3004000, /* movw  r4, #0x0000 */
     0xe3424010, /* movt  r4, #0x2010 */
@@ -212,6 +224,7 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/boot/dram-size", test_dram_size);
     qtest_add_func("sigmastar-i6c/boot/cpu-type", test_cpu_type);
     qtest_add_func("sigmastar-i6c/boot/rom-timer", test_rom_timer);
+    qtest_add_func("sigmastar-i6c/boot/bios-kernel", test_bios_kernel);
     if (qtest_has_accel("tcg")) {
         qtest_add_func("sigmastar-i6c/boot/rom-mode", test_rom_mode);
         qtest_add_func("sigmastar-i6c/boot/kernel-entry", test_kernel_entry);
