@@ -2693,6 +2693,11 @@ The gc8613a's SigmaStar mode (0x0114 = 0x03 at a line length of 800) is
 looked up for the Infinity6C alone, so the Ingenic drivers' 4-lane mode,
 which writes the same 0x0114, keeps its own rate.
 
+No overlay is drawn. A guest sets up its on-screen regions (raptor's
+timestamp, say) without an error, and the pictures come without them; the
+privacy cover is made by the same vendor module and was not tried. So a
+test of either has to look at a camera's picture, not at this machine's.
+
 The scaler writes no picture over 8192 pixels a side; its interrupts come
 all the same. An encoder channel cascaded from another codes the picture
 that one was given, as its command names it, and gets none if there is

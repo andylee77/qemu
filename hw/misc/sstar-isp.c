@@ -37,6 +37,10 @@
  *           (ISP_CMDQ_DONE, ISP0_GP_INT0 to 4, CMDQ_ISP0_INT2) once; then
  *           the scaler's end
  *
+ * The groups' other sources are never raised, though the driver leaves many
+ * of them unmasked: a camera takes 10 of these interrupts a frame, and a
+ * guest here 2.
+ *
  * At a frame's end, before the output done, the ISP writes its 3A
  * statistics from the image sensor's picture of the frame, each when the
  * sta bank (0x131B, RIU storage) enables it in reg 0x02, at the base its

@@ -130,6 +130,7 @@ static const struct {
     { IDX(BANK_PMTOP, 0x01), 0x0000 },          /* chip version U01 */
     { IDX(BANK_PMTOP, 0x67), 0x0000 },          /* revision 1 */
     { IDX(BANK_DIDKEY, 0x70), 0x0a02 },
+    /* One unit's trim values; they differ from part to part */
     { IDX(BANK_OTP2, 0x0a), 0x011e },
     { IDX(BANK_OTP2, 0x0b), 0x00e4 },
     /* DDR frequency set, spread spectrum off: nonzero, the MI divides */

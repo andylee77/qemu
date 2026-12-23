@@ -63,6 +63,10 @@
  * frame ports (raptor's JPEG snapshot takes port 1) get each frame the
  * job gives them whole, in the buffer its blocks name.
  *
+ * No overlay is drawn: the guest sets up its on-screen regions without an
+ * error, and the pictures come without them. The privacy cover is of the
+ * same vendor module; it was not tried.
+ *
  * Port 0 feeds the encoder through a ring. A port is the ring when block
  * 0 has bit 15 of reg 0x00 or of reg 0x19: one HAL sets both, another
  * only the latter. The HAL sizes the ring as a whole frame or as a
