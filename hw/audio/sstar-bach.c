@@ -288,7 +288,9 @@ static void bach_schedule(SStarBachState *s)
                                          NANOSECONDS_PER_SECOND, s->rate) + 1);
 }
 
-static void bach_reg_write(SStarBachState *s, unsigned reg, uint16_t v)
+/* @v is the register's new value, @bits what the access itself writes */
+static void bach_reg_write(SStarBachState *s, unsigned reg, uint16_t v,
+                           uint16_t bits)
 {
     uint16_t old = s->regs[reg];
 
@@ -306,13 +308,13 @@ static void bach_reg_write(SStarBachState *s, unsigned reg, uint16_t v)
         return;
     case R_DMA_CTRL:
         s->regs[reg] = v;
-        if (v & CTRL_WR_FULL_CLR) {
+        if (bits & CTRL_WR_FULL_CLR) {
             s->full = false;
         }
         return;
     case R_WR_CTRL:
         s->regs[reg] = v;
-        if (v & WR_INIT) {
+        if (bits & WR_INIT) {
             bach_ring_reset(s);
         }
         if ((old ^ v) & WR_TRIG) {
@@ -374,7 +376,8 @@ static void bach_write(void *opaque, hwaddr addr, uint64_t value,
     /* What came before the write is written under the old settings */
     bach_ring_fill_to_now(s);
     bach_reg_write(s, reg, sstar_riu_slot_write(s->regs[reg], addr, size,
-                                                value));
+                                                value),
+                   sstar_riu_slot_write(0, addr, size, value));
     bach_irq_line_update(s);
     bach_schedule(s);
 }

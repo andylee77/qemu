@@ -257,6 +257,31 @@ static void test_full(void)
 }
 
 /*
+ * A byte write acts with the bits it holds: the flag's clear and the ring's
+ * init, left set in the other half, do not act again
+ */
+static void test_byte_write(void)
+{
+    QTestState *qts = qtest_init("-machine ssc377d");
+
+    open_ring(qts, 0x100, 1, 0x40);
+    qtest_writew(qts, BACH(DMA_CTRL), FULL_FLAG_CLR);
+    qtest_writew(qts, BACH(WR_CTRL),
+                 qtest_readw(qts, BACH(WR_CTRL)) | WR_INIT);
+    qtest_clock_step(qts, 5 * MS);
+    g_assert_cmphex(qtest_readw(qts, BACH(FLAGS)) & FL_FULL, ==, FL_FULL);
+    qtest_writeb(qts, BACH(DMA_CTRL), 0);
+    g_assert_cmphex(qtest_readw(qts, BACH(FLAGS)) & FL_FULL, ==, FL_FULL);
+    qtest_writeb(qts, BACH(WR_CTRL), RING >> 4 & 0xff);
+    g_assert_cmphex(qtest_readw(qts, BACH(FLAGS)) & FL_FULL, ==, FL_FULL);
+    /* Their own half does */
+    qtest_writeb(qts, BACH(WR_CTRL) + 1,
+                 qtest_readb(qts, BACH(WR_CTRL) + 1));
+    g_assert_cmphex(qtest_readw(qts, BACH(FLAGS)) & FL_FULL, ==, 0);
+    qtest_quit(qts);
+}
+
+/*
  * The mono mode turned off after an odd number of frames: the ring's end is
  * then half a frame off, and the capture still goes round it
  */
@@ -427,6 +452,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/audio/rate", test_rate);
     qtest_add_func("/sigmastar-i6c/audio/level", test_level);
     qtest_add_func("/sigmastar-i6c/audio/full", test_full);
+    qtest_add_func("/sigmastar-i6c/audio/byte_write", test_byte_write);
     qtest_add_func("/sigmastar-i6c/audio/mono_change", test_mono_change);
     qtest_add_func("/sigmastar-i6c/audio/irq", test_irq);
     qtest_add_func("/sigmastar-i6c/audio/tone", test_tone);

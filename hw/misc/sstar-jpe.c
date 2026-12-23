@@ -420,13 +420,13 @@ static void jpe_reg_write(SStarJpeState *s, unsigned reg, uint16_t v,
             s->regs[reg] = v & ~CTRL_START;
             return;
         }
-        if ((v & CTRL_START) && s->busy) {
-            qemu_log_mask(LOG_GUEST_ERROR, "sstar-jpe: start while busy\n");
-            s->regs[reg] = v;
+        s->regs[reg] = v;
+        if (!(bits & CTRL_START)) {
             return;
         }
-        s->regs[reg] = v;
-        if (v & CTRL_START) {
+        if (s->busy) {
+            qemu_log_mask(LOG_GUEST_ERROR, "sstar-jpe: start while busy\n");
+        } else {
             jpe_fire(s);
         }
         return;
