@@ -323,8 +323,12 @@ config INGENIC_ISP
     bool
     select IMAGE_SENSOR
 
+config INGENIC_HOLD
+    bool
+
 config INGENIC_AVPU
     bool
+    select INGENIC_HOLD
 
 config INGENIC_HELIX
     bool

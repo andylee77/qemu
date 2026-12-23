@@ -79,8 +79,6 @@
 #include "qemu/aio-wait.h"
 #include "qemu/error-report.h"
 #include "system/runstate.h"
-#include "system/cpus.h"
-#include "system/cpu-timers.h"
 #include "system/qtest.h"
 #include "exec/icount.h"
 #include "qemu/main-loop.h"
@@ -88,6 +86,7 @@
 #include "qemu/timer.h"
 #include "system/address-spaces.h"
 #include "hw/misc/ingenic-avpu.h"
+#include "hw/misc/ingenic-hold.h"
 #include "trace.h"
 #include "hw/misc/ingenic-enc-capture.h"
 #include "hw/misc/ingenic-enc-tap.h"
@@ -787,7 +786,6 @@ static void avpu_jpeg_done(IngenicAvpuState *s, IngenicAvpuJob *j)
 }
 
 static bool avpu_due_cancel(IngenicAvpuState *s, unsigned core);
-static void avpu_release(void);
 
 /* The job's results reach the guest and its interrupt rises */
 static void avpu_complete(IngenicAvpuJob *j)
@@ -906,7 +904,7 @@ static void avpu_complete(IngenicAvpuJob *j)
     R(AVPU_INT) |= BIT(j->core * avpu_layout(s)->irq_stride);
     avpu_update(s);
     if (avpu_due_cancel(s, j->core)) {
-        avpu_release();                 /* done before avpu_due_bh came */
+        ingenic_hold_release();         /* done before avpu_due_bh came */
     }
     avpu_job_free(j);
 }
@@ -922,47 +920,9 @@ static void avpu_complete(IngenicAvpuJob *j)
  * pause_all_vcpus() waits for the timers' callbacks to return, a timer's
  * callback cannot do it: it schedules a bottom half.
  */
-/* One guest clock: the holds are shared by every AVPU instance */
-static QemuMutex avpu_hold_lock;   /* the due thread holds without the BQL */
-static bool avpu_hold_lock_init;
-static int avpu_holds;
-
-static void avpu_hold(void)
-{
-    qemu_mutex_lock(&avpu_hold_lock);
-    if (avpu_holds++ == 0 && runstate_is_running()) {
-        cpu_disable_ticks();
-    }
-    qemu_mutex_unlock(&avpu_hold_lock);
-}
-
-/*
- * Whether avpu_hold_bh() paused the vCPUs (the main loop's, under the BQL):
- * cpu_resume() resets a vCPU's pending exception, so one still running must
- * not be resumed
- */
-static bool avpu_paused;
-
-static void avpu_release(void)
-{
-    qemu_mutex_lock(&avpu_hold_lock);
-    /* a stop in the meantime has the clock and the vCPUs: cont restarts them */
-    if (--avpu_holds == 0 && runstate_is_running()) {
-        cpu_enable_ticks();
-        if (avpu_paused) {
-            avpu_paused = false;
-            resume_all_vcpus();
-        }
-    }
-    qemu_mutex_unlock(&avpu_hold_lock);
-}
-
 static void avpu_hold_bh(void *opaque)
 {
-    if (qatomic_read(&avpu_holds) && runstate_is_running() && !avpu_paused) {
-        avpu_paused = true;
-        pause_all_vcpus();
-    }
+    ingenic_hold_pause();
 }
 
 /* The job completes, and the hold it had on the guest's clock ends */
@@ -972,7 +932,7 @@ static void avpu_finish(IngenicAvpuJob *j)
 
     avpu_complete(j);
     if (held) {
-        avpu_release();
+        ingenic_hold_release();
     }
 }
 
@@ -983,14 +943,14 @@ static void avpu_time_up(IngenicAvpuJob *j, bool held)
     if (j->coded) {
         avpu_complete(j);
         if (held) {
-            avpu_release();
+            ingenic_hold_release();
         }
         return;
     }
     j->late = true;
     j->held = true;
     if (!held) {
-        avpu_hold();
+        ingenic_hold();
     }
     if (!j->s->due_ctx) {
         qemu_bh_schedule(j->s->hold_bh);
@@ -1025,7 +985,7 @@ static void avpu_due_fire(void *opaque)
     if (d->armed) {
         d->armed = false;
         d->held = true;
-        avpu_hold();
+        ingenic_hold();
         d->t_up = g_get_monotonic_time();
         qemu_bh_schedule(s->due_bh);
     }
@@ -1107,7 +1067,7 @@ static void avpu_due_run(IngenicAvpuState *s)
         if (held && j) {
             avpu_time_up(j, true);
         } else if (held) {
-            avpu_release();
+            ingenic_hold_release();
         } else if (j && j->coded) {
             avpu_coded(j);
         }
@@ -1674,14 +1634,14 @@ static void avpu_drop_jobs(IngenicAvpuState *s)
         IngenicAvpuJob *j = s->job[c];
 
         if (avpu_due_cancel(s, c)) {
-            avpu_release();
+            ingenic_hold_release();
         }
         if (j) {
             if (j->due) {
                 timer_del(j->due);
             }
             if (j->held) {
-                avpu_release();
+                ingenic_hold_release();
             }
             if (j->coded || j->wait_isp) {
                 avpu_job_free(j);
@@ -1748,7 +1708,7 @@ static void avpu_vm_change(void *opaque, bool running, RunState state)
     IngenicAvpuState *s = opaque;
 
     if (!running) {
-        avpu_paused = false;            /* the stop has the vCPUs now */
+        ingenic_hold_stopped();
         avpu_isp_bh(s);
         for (int c = 0; c < INGENIC_AVPU_CORES; c++) {
             if (s->job[c] && s->job[c]->coded) {
@@ -1787,10 +1747,6 @@ static void ingenic_avpu_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "silicon-time: no job time is measured for this "
                    "encoder");
         return;
-    }
-    if (!avpu_hold_lock_init) {
-        qemu_mutex_init(&avpu_hold_lock);
-        avpu_hold_lock_init = true;
     }
     s->hold_bh = qemu_bh_new(avpu_hold_bh, s);
     s->isp_bh = aio_bh_new(iohandler_get_aio_context(), avpu_isp_bh, s);
@@ -1834,7 +1790,7 @@ static void ingenic_avpu_unrealize(DeviceState *dev)
     for (unsigned c = 0; c < INGENIC_AVPU_CORES; c++) {
         /* a time that came as its job was dropped may hold the clock */
         if (avpu_due_cancel(s, c)) {
-            avpu_release();
+            ingenic_hold_release();
         }
         timer_free(s->due[c].timer);
     }
