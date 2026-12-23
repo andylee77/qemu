@@ -220,6 +220,21 @@ void sstar_miu_write(AddressSpace *as, hwaddr addr, const void *buf,
     }
 }
 
+bool sstar_miu_backed(AddressSpace *as, hwaddr addr, hwaddr len, bool write)
+{
+    RCU_READ_LOCK_GUARD();
+    while (len) {
+        hwaddr n = len;
+
+        if (!miu_span(as, addr, &n, write)) {
+            return false;
+        }
+        addr += n;
+        len -= n;
+    }
+    return true;
+}
+
 static uint64_t mmu_read(void *opaque, hwaddr addr, unsigned size)
 {
     SStarMiuMmuState *s = SSTAR_MIU_MMU(opaque);

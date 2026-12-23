@@ -60,4 +60,10 @@ void sstar_miu_read(AddressSpace *as, hwaddr addr, void *buf, hwaddr len);
 void sstar_miu_write(AddressSpace *as, hwaddr addr, const void *buf,
                      hwaddr len);
 
+/*
+ * Whether the DRAM answers all of the @len bytes at MIU address @addr. What
+ * it does not is an access that missed, as one of the above
+ */
+bool sstar_miu_backed(AddressSpace *as, hwaddr addr, hwaddr len, bool write);
+
 #endif /* HW_MISC_SSTAR_MIU_MMU_H */
