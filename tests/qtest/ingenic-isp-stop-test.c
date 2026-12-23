@@ -4,9 +4,12 @@
  * tx-isp takes a T40's ISP down at the last close with the sensor still
  * sending: the CSI receiver into reset, the idle request (0x200 bit 0,
  * acknowledged at 0x204 bit 0), 0x24 bit 0 set and cleared, and the clock
- * gated. As a T40XP with a gc4653 has it, nothing is written after the clock
- * is back, and the registers, the buffers' addresses among them, read as out
- * of reset, 0x14010 and 0x14410 0x022d0000.
+ * gated. As T40XPs with a gc4653 have it, the statistics (AE, AWB, ADR,
+ * defog and AF) of the frame on its way in are in memory as far as the data
+ * had come, with 10 of 15 rows of zones in 600 words of AE's, 4800 of AWB's,
+ * 128 of the ADR's, 192 of the defog's and 640 of AF's; nothing is written
+ * after the clock is back, and the registers, the buffers' addresses among
+ * them, read as out of reset, 0x14010 and 0x14410 0x022d0000.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -23,6 +26,7 @@
 #define VIC             0x80000
 #define CSI             0x10054000
 #define CPM_CLKGR0      0x10000020
+#define I2C0            0x10050000
 #define ISP_GATE        BIT(23)
 #define INT_STA         0x40028
 #define FRAME_NS        40000000LL      /* fps=25 */
@@ -36,17 +40,18 @@ typedef struct Stat {
     const char *name;
     uint32_t regs, bufs, step;
     uint32_t full;                      /* the words of a whole frame */
+    uint32_t two_thirds;                /* and of 10 of its 15 rows */
 } Stat;
 
 enum { AE, HIST, AWB, ADR, DEFOG, AF, NSTATS };
 
 static const Stat stats[NSTATS] = {
-    [AE] = { "AE", 0x1902c, 0x01000000, 0x1000, 900 },
-    [HIST] = { "AE histogram", 0x1903c, 0x01004000, 0x800, 256 },
-    [AWB] = { "AWB", 0x1803c, 0x01010000, 0x8000, 7200 },
-    [ADR] = { "ADR", 0x9514, 0x01030000, 0x1000, 682 },
-    [DEFOG] = { "defog", 0xc290, 0x01034000, 0x800, 364 },
-    [AF] = { "AF", 0x1a0cc, 0x01038000, 0x1000, 960 },
+    [AE] = { "AE", 0x1902c, 0x01000000, 0x1000, 900, 600 },
+    [HIST] = { "AE histogram", 0x1903c, 0x01004000, 0x800, 256, 0 },
+    [AWB] = { "AWB", 0x1803c, 0x01010000, 0x8000, 7200, 4800 },
+    [ADR] = { "ADR", 0x9514, 0x01030000, 0x1000, 682, 128 },
+    [DEFOG] = { "defog", 0xc290, 0x01034000, 0x800, 364, 192 },
+    [AF] = { "AF", 0x1a0cc, 0x01038000, 0x1000, 960, 640 },
 };
 
 static uint32_t rd(QTestState *qts, uint32_t off)
@@ -78,9 +83,10 @@ static void poison(QTestState *qts)
 
 /*
  * The words of buffer @n of @t from its start that are not poison; what
- * follows them and its three neighbours have to be
+ * follows them has to be, and so do the buffer's three neighbours if @alone
  */
-static uint32_t written(QTestState *qts, const Stat *t, unsigned n)
+static uint32_t written(QTestState *qts, const Stat *t, unsigned n,
+                        bool alone)
 {
     g_autofree uint32_t *p = g_malloc(t->step * 4);
     uint32_t words = t->step / 4, len = 0;
@@ -90,7 +96,7 @@ static uint32_t written(QTestState *qts, const Stat *t, unsigned n)
         len++;
     }
     for (uint32_t i = 0; i < words * 4; i++) {
-        if (i / words != n || i % words >= len) {
+        if (i / words == n ? i % words >= len : alone) {
             g_assert_cmphex(le32_to_cpu(p[i]), ==, POISON);
         }
     }
@@ -141,11 +147,11 @@ static void setup(QTestState *qts)
 }
 
 /* A sensor its driver leaves sending, over the CSI, with one frame made */
-static QTestState *start(void)
+static QTestState *start_on(const char *model)
 {
-    QTestState *qts = qtest_init("-machine ingenic-t40 -device image-sensor,"
-                                 "model=gc4653,bus=i2c0,fps=25,motion=off,"
-                                 "mclk-gate=off");
+    QTestState *qts = qtest_initf("-machine ingenic-t40 -device image-sensor,"
+                                  "model=%s,bus=i2c0,fps=25,motion=off,"
+                                  "mclk-gate=off", model);
 
     qtest_writel(qts, CPM_CLKGR0, 0);
     poison(qts);
@@ -154,6 +160,11 @@ static QTestState *start(void)
     wr(qts, VIC + 0xc, 2);
     wr(qts, VIC, 1);
     return qts;
+}
+
+static QTestState *start(void)
+{
+    return start_on("gc4653");
 }
 
 static void test_frame(void)
@@ -167,19 +178,19 @@ static void test_frame(void)
 
     /* a whole frame's sizes, in the first of the buffers or the second */
     g_assert_cmphex(rd(qts, INT_STA) & 0x38, ==, 0x38);
-    g_assert_cmpuint(written(qts, &stats[AE], rd(qts, 0x19050) >> 4 & 3),
+    g_assert_cmpuint(written(qts, &stats[AE], rd(qts, 0x19050) >> 4 & 3, true),
                      ==, stats[AE].full);
-    g_assert_cmpuint(written(qts, &stats[HIST], ae), ==,
+    g_assert_cmpuint(written(qts, &stats[HIST], ae, true), ==,
                      stats[HIST].full);
-    g_assert_cmpuint(written(qts, &stats[AWB], rd(qts, 0x18050)), ==,
+    g_assert_cmpuint(written(qts, &stats[AWB], rd(qts, 0x18050), true), ==,
                      stats[AWB].full);
-    g_assert_cmpuint(written(qts, &stats[AF], rd(qts, 0x1a0e0)), ==,
+    g_assert_cmpuint(written(qts, &stats[AF], rd(qts, 0x1a0e0), true), ==,
                      stats[AF].full);
     for (int s = ADR; s <= DEFOG; s++) {
         uint32_t addr = rd(qts, last[s]);
 
         g_assert_cmpuint(written(qts, &stats[s],
-                                 (addr - stats[s].bufs) / stats[s].step),
+                                 (addr - stats[s].bufs) / stats[s].step, true),
                          ==, stats[s].full);
         v = qtest_readl(qts, addr);
         g_assert_cmphex(v, ==, tag);
@@ -190,7 +201,7 @@ static void test_frame(void)
     qtest_quit(qts);
 }
 
-/* The frame's data end 2/3 in, and nothing follows */
+/* The frame's data end 2/3 in: its rows are there, and nothing follows */
 static void test_stop(void)
 {
     QTestState *qts = start();
@@ -202,6 +213,15 @@ static void test_stop(void)
     span = H * NANOSECONDS_PER_SECOND / LINE_RATE;
     qtest_clock_step(qts, FRAME_NS - span + span * 69 / 100);
     csi(qts, false);
+    for (int s = 0; s < NSTATS; s++) {
+        uint32_t most = 0;
+
+        for (unsigned n = 0; n < 4; n++) {
+            most = MAX(most, written(qts, &stats[s], n, false));
+        }
+        g_test_message("%s: %u words", stats[s].name, most);
+        g_assert_cmpuint(most, ==, stats[s].two_thirds);
+    }
     /* no buffer is done with: no bit, and the last one's index stands */
     g_assert_cmphex(rd(qts, INT_STA), ==, 0);
 
@@ -222,7 +242,7 @@ static void test_stop(void)
     csi(qts, true);
     qtest_clock_step(qts, FRAME_NS * 3);
     for (int s = 0; s < NSTATS; s++) {
-        g_assert_cmpuint(written(qts, &stats[s], 0), ==, 0);
+        g_assert_cmpuint(written(qts, &stats[s], 0, true), ==, 0);
     }
     g_assert_cmphex(rd(qts, INT_STA) & 0x38, ==, 0);
 
@@ -248,7 +268,29 @@ static void test_held(void)
     csi(qts, false);
     wr(qts, 0x24, 1);
     for (int s = 0; s < NSTATS; s++) {
-        g_assert_cmpuint(written(qts, &stats[s], 0), ==, 0);
+        g_assert_cmpuint(written(qts, &stats[s], 0, true), ==, 0);
+    }
+    qtest_quit(qts);
+}
+
+/* A sensor its driver puts in standby first, as an imx307's: none either */
+static void test_standby(void)
+{
+    static const uint32_t stop[] = { 0x30, 0x00, 0x200 | 1 };
+    QTestState *qts = start_on("imx307");
+
+    qtest_clock_step(qts, FRAME_NS / 2);
+    qtest_writel(qts, I2C0 + 0x6c, 0);
+    qtest_writel(qts, I2C0 + 0x04, 0x1a);
+    qtest_writel(qts, I2C0 + 0x6c, 1);
+    for (int i = 0; i < ARRAY_SIZE(stop); i++) {
+        qtest_writel(qts, I2C0 + 0x10, stop[i]);
+    }
+    poison(qts);
+    qtest_clock_step(qts, FRAME_NS / 4);
+    csi(qts, false);
+    for (int s = 0; s < NSTATS; s++) {
+        g_assert_cmpuint(written(qts, &stats[s], 0, true), ==, 0);
     }
     qtest_quit(qts);
 }
@@ -302,6 +344,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ingenic-isp-stop/t40/frame", test_frame);
     qtest_add_func("/ingenic-isp-stop/t40/stop", test_stop);
     qtest_add_func("/ingenic-isp-stop/t40/held", test_held);
+    qtest_add_func("/ingenic-isp-stop/t40/standby", test_standby);
     qtest_add_func("/ingenic-isp-stop/t40/reset", test_reset);
     return g_test_run();
 }

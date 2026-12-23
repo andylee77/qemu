@@ -141,6 +141,8 @@ struct IngenicIspState {
     int64_t shadow_idle_until;          /* the MSCA between frames until */
     int64_t msca_busy_at[INGENIC_ISP_PIPES];    /* its busy bits set at */
     bool rcfg_running;                  /* in a register list */
+    uint32_t cut;                       /* the statistics being made are of */
+                                        /* so much of a frame; 0: all */
     bool gated;                         /* its clock is off */
     int64_t gated_at;                   /* since */
     int64_t vic_due[INGENIC_ISP_VICS];  /* a VIC's next frame as it was */

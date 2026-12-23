@@ -490,6 +490,7 @@ ingenic_isp_chan_clear(unsigned pipe, unsigned ch, const char *fifo) "pipeline %
 ingenic_isp_ivdc(unsigned pipe, unsigned ch, uint32_t frame, unsigned sensor, unsigned input) "pipeline %u channel %u: frame %u over IVDC as sensor %u, input %u"
 ingenic_isp_clock(int on) "clock %d"
 ingenic_isp_reset(void) "soft reset"
+ingenic_isp_cut(unsigned vic, uint32_t frame, unsigned percent) "VIC %u frame %u ends %u%% in"
 ingenic_isp_csi(int held) "CSI receiver reset %d"
 ingenic_isp_mclk(int on) "sensor clock %d"
 ingenic_isp_switch(unsigned input) "MIPI switch: input %u"

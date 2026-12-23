@@ -262,7 +262,8 @@
  *   theirs, as a T41's do. What the idle request stops there on its own is
  *   not measured, and the model has it stop nothing. Reset values are known
  *   of its core window, MDNS, VICs and a few more words; the others read 0
- *   here.
+ *   here. The statistics of the frame on its way in as the CSI went down are
+ *   in memory as far as it had come (isp_data_end()).
  *
  * - Some of a T41's words take a write only when the ISP latches them, and
  *   read what it latched last (ingenic_t41_isp_latched): 0x40 at the end
@@ -617,7 +618,8 @@ typedef struct IngenicIspStats {
     bool t41;                       /* T41: its AF, GSM, LCE, ADR, defog */
                                     /* and TMO blocks */
     bool t33_defog;                 /* T33 / T32 Pro: defog sums, bit 10 */
-    bool t40;                       /* T40: the T41's AF, ADR and defog */
+    bool t40;                       /* T40: the T41's AF, ADR and defog, and */
+                                    /* zones written row by row */
 } IngenicIspStats;
 
 static const IngenicIspStats ingenic_isp_stats = {
@@ -7552,6 +7554,7 @@ static void isp_msca_sync(IngenicIspState *s, unsigned p)
 }
 
 #define STATS_GRID_MAX  15
+#define ISP_CUT_WHOLE   (1 << 16)   /* a whole frame, as @cut counts it */
 #define STATS_ZONES     (STATS_GRID_MAX * STATS_GRID_MAX)
 /*
  * The T33's and T32 Pro's AWB zones: their tx-isp lays them out 32 to a
@@ -7566,6 +7569,7 @@ static void isp_msca_sync(IngenicIspState *s, unsigned p)
 typedef struct IspStatsGrid {
     unsigned cols, rows;
     int8_t *col, *row;
+    uint32_t qh;                /* the rows of quads in @row */
     unsigned rows_out;          /* T32 AWB: the rows the buffer gets */
     bool fault;                 /* T32 AWB: a grid the hardware refuses */
 } IspStatsGrid;
@@ -7591,6 +7595,7 @@ static void isp_stats_grid(IngenicIspState *s, hwaddr b, IspStatsGrid *g,
     g->rows = MIN(extract32(R(b + 0x4), 12, 4), STATS_GRID_MAX);
     g->col = g_malloc(qw);
     g->row = g_malloc(qh);
+    g->qh = qh;
     isp_stats_map(s, b + 0x8, g->cols, g->col, qw);
     isp_stats_map(s, b + 0x18, g->rows, g->row, qh);
 }
@@ -7606,6 +7611,7 @@ static void isp_stats_grid_even(IngenicIspState *s, hwaddr zone,
     g->rows = zh ? MIN(qh / zh, max) : 0;
     g->col = g_malloc(qw);
     g->row = g_malloc(qh);
+    g->qh = qh;
     for (uint32_t x = 0; x < qw; x++) {
         g->col[x] = zw && x / zw < g->cols ? x / zw : -1;
     }
@@ -7638,6 +7644,7 @@ static void isp_stats_grid_t32(IngenicIspState *s, hwaddr b, IspStatsGrid *g,
     g->rows = MIN(rows, STATS_GRID_MAX);
     g->col = g_malloc(qw);
     g->row = g_malloc(qh);
+    g->qh = qh;
     isp_stats_map(s, b + 0x8, MIN(g->cols, STATS_GRID_MAX), g->col, qw);
     isp_stats_map(s, b + 0x18, g->rows, g->row, qh);
     g->rows_out = g->rows;
@@ -7686,6 +7693,31 @@ typedef struct IspStatsSums {
 static uint8_t isp_linear[256];
 /* The same in 1/256ths, which the AWB sums keep (see isp_awb_sums_round()) */
 static uint32_t isp_linear_fine[256];
+
+/*
+ * The rows of zones, of those @row gives each of the frame's @len lines, that
+ * have come of the frame being cut
+ */
+static unsigned isp_cut_rows(IngenicIspState *s, const int8_t *row,
+                             uint32_t len)
+{
+    uint32_t in = muldiv64(len, s->cut, ISP_CUT_WHOLE);
+    int last = -1;
+
+    for (uint32_t y = 0; y < in; y++) {
+        last = MAX(last, row[y]);
+    }
+    return in < len && last >= 0 && row[in] == last ? last : last + 1;
+}
+
+/*
+ * The words of a buffer that the ADR and the defog have written of a frame
+ * being cut, @head and @rows rows of @words on: they go out 256 bytes at once
+ */
+static unsigned isp_cut_words(unsigned head, unsigned rows, unsigned words)
+{
+    return (head + rows * words) & ~63;
+}
 
 static void isp_stats_dma(hwaddr addr, const void *buf, hwaddr len)
 {
@@ -7820,6 +7852,11 @@ static void isp_ae_write(IngenicIspState *s, unsigned pipe, hwaddr b,
         if (st->hist_ir) {
             hist[256] = cpu_to_le32(MIN(quads, 0x1fffff));
         }
+    }
+    if (s->cut) {
+        isp_stats_dma(R(b + 0x2c + zbuf * 4), zone,
+                      isp_cut_rows(s, g->row, g->qh) * g->cols * 16);
+        return;
     }
     if (R(b + 0x2c + zbuf * 4)) {
         isp_stats_dma(R(b + 0x2c + zbuf * 4) + st->head, zone,
@@ -8084,6 +8121,11 @@ static void isp_awb_write_pairs(IngenicIspState *s, unsigned pipe,
     for (unsigned i = 0; i < zones * pairs * 8; i++) {
         w[i] = cpu_to_le32(w[i]);
     }
+    if (s->cut) {
+        isp_stats_dma(R(b + 0x3c + buf * 4), w,
+                      isp_cut_rows(s, g->row, g->qh) * g->cols * pairs * 32);
+        return;
+    }
     isp_stats_dma(R(b + 0x3c + buf * 4), w, zones * pairs * 32);
     R(b + 0x50) = buf;
     isp_raise(s, isp_layout(s)->pipe[pipe].int_sta, st->int_awb);
@@ -8161,7 +8203,9 @@ static hwaddr isp_t31_next(IngenicIspState *s, hwaddr count, hwaddr bufs,
             }
         }
     }
-    R(last) = index ? i : R(bufs + i * 4);
+    if (!s->cut) {
+        R(last) = index ? i : R(bufs + i * 4);
+    }
     return R(bufs + i * 4);
 }
 
@@ -8919,7 +8963,8 @@ static void isp_t41_hist(uint32_t *restrict h, const uint8_t *restrict l,
 }
 
 static void isp_t41_af_write(IngenicIspState *s, const IspT41Sums *sum,
-                             unsigned cols, unsigned rows, uint32_t frame)
+                             unsigned cols, unsigned rows, uint32_t frame,
+                             const int8_t *map, uint32_t fh)
 {
     bool padded = cols * T41_AF_BYTES % 8;
     /* a row of zones, 17 bytes each, padded to 8 bytes */
@@ -8946,7 +8991,9 @@ static void isp_t41_af_write(IngenicIspState *s, const IspT41Sums *sum,
         }
     }
     addr = isp_t31_next(s, 0x1a0dc, 0x1a0cc, 0x1a0e0, true);
-    if (isp_layout(s)->stats->t41) {
+    if (s->cut) {
+        rows = MIN(rows, isp_cut_rows(s, map, fh));
+    } else if (isp_layout(s)->stats->t41) {
         R(0x1a120) = frame & 0xffff;
     }
     if (addr) {
@@ -9026,7 +9073,12 @@ static void isp_t41_adr(IngenicIspState *s, const uint8_t *pic, uint32_t qw,
     }
     w[T41_ADR_WORDS - 1] = tag;
     addr = isp_t31_next(s, 0x9510, 0x9514, 0x9540, false);
-    R(0x9544) = tag;
+    if (s->cut) {
+        words = isp_cut_words(2, isp_cut_rows(s, row, qh * 2),
+                              T41_ADR_COLS * T41_ADR_ZONE_WORDS);
+    } else {
+        R(0x9544) = tag;
+    }
     if (addr) {
         isp_t31_dma(addr, w, words);
     }
@@ -9075,7 +9127,7 @@ static void isp_t41_lce_tmo_write(IngenicIspState *s, const IspT41Sums *sum,
 }
 
 static void isp_t41_defog_write(IngenicIspState *s, const IspT41Sums *sum,
-                                uint32_t tag)
+                                uint32_t tag, const int8_t *map, uint32_t fh)
 {
     uint32_t w[T41_DEFOG_WORDS + 1] = { tag };
     unsigned words = T41_DEFOG_WORDS + isp_layout(s)->stats->t40;
@@ -9090,7 +9142,12 @@ static void isp_t41_defog_write(IngenicIspState *s, const IspT41Sums *sum,
     }
     w[T41_DEFOG_WORDS - 1] = tag;
     addr = isp_t31_next(s, 0xc28c, 0xc290, 0xc2b4, false);
-    R(0xc2b0) = tag;
+    if (s->cut) {
+        words = isp_cut_words(2, isp_cut_rows(s, map, fh),
+                              T41_DEFOG_COLS * 2);
+    } else {
+        R(0xc2b0) = tag;
+    }
     if (addr) {
         isp_t31_dma(addr, w, words);
     }
@@ -9453,7 +9510,7 @@ static void isp_stats_t41(IngenicIspState *s, ImageSensorState *sensor,
     isp_t41_sum(ref, fw, fh, afc, afr, dfc, dfr, lcc, lcr, tmc, tmr, af_cols,
                 extract32(R(0x1a038), 8, 8), gsm, lce, tmo, sum);
     if (af) {
-        isp_t41_af_write(s, sum, af_cols, af_rows, frame);
+        isp_t41_af_write(s, sum, af_cols, af_rows, frame, afr, fh);
         bits |= BIT(6);
     }
     if (gsm) {
@@ -9468,7 +9525,7 @@ static void isp_stats_t41(IngenicIspState *s, ImageSensorState *sensor,
         bits |= (lce ? BIT(8) : 0) | (tmo ? BIT(17) : 0);
     }
     if (defog) {
-        isp_t41_defog_write(s, sum, tag);
+        isp_t41_defog_write(s, sum, tag, dfr, fh);
         bits |= BIT(10);
     }
     isp_raise(s, isp_layout(s)->pipe[0].int_sta, t41 ? bits : 0);
@@ -11625,8 +11682,57 @@ static void isp_due_bh(void *opaque)
     isp_run_due(opaque);
 }
 
+/*
+ * The data of the frame on its way in ends, the CSI receiver, the VIC or the
+ * core going down. A T40's statistics are in memory up to there and no
+ * further, not when the clock returns either: seven stops of a T40XP (its
+ * gc4653, which the driver leaves sending) had 10, 14 or 15 of the 15 rows
+ * of AE's, AWB's and AF's zones, by the time since the last frame, and of the
+ * ADR's and the defog's as much in whole 256 bytes. The model makes a frame
+ * as its last line is in, so the rows of the next are written here, all of
+ * them at once; a guest that has given their buffer back meanwhile finds it
+ * written from the start, and the part's from the row it had come to.
+ */
+static void isp_data_end(IngenicIspState *s, unsigned vic)
+{
+    const IngenicIspLayout *l = isp_layout(s);
+    IngenicIspVic *v = &s->vic[vic];
+    ImageSensorState *sensor;
+    int64_t due, left, span;
+    uint32_t rate, fw, fh, sta;
+
+    if (!l->stats || !l->stats->t40 || vic >= l->pipes || s->gated ||
+        !(s->vic_running & BIT(vic)) || v->waiting || s->mclk_stopped ||
+        isp_csi_held(s, vic)) {
+        return;
+    }
+    sensor = isp_vic_sensor(s, vic);
+    due = timer_expire_time_ns(v->timer);
+    if (!sensor || !image_sensor_streaming(sensor) || due < 0) {
+        return;
+    }
+    left = MAX(due - qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), 0);
+    rate = image_sensor_line_rate(sensor, l->raw_part);
+    isp_frame_size(s, &fw, &fh);
+    span = isp_period(s, sensor) * 15 / 16;
+    if (rate && fh) {
+        span = MIN(span, (int64_t)fh * NANOSECONDS_PER_SECOND / rate);
+    }
+    if (left >= span) {
+        return;
+    }
+    s->cut = MAX((span - left) * ISP_CUT_WHOLE / span, 1);
+    trace_ingenic_isp_cut(vic, v->frame + 1, s->cut * 100 / ISP_CUT_WHOLE);
+    /* no buffer is done with, and no bit rises */
+    sta = R(l->pipe[vic].int_sta);
+    isp_stats(s, sensor, v->frame + 1, vic);
+    R(l->pipe[vic].int_sta) = sta;
+    s->cut = 0;
+}
+
 static void isp_vic_stop(IngenicIspState *s, int vic)
 {
+    isp_data_end(s, vic);
     if (s->vic_running & BIT(vic)) {
         trace_ingenic_isp_vic(vic, "stop");
     }
@@ -12432,6 +12538,9 @@ static void isp_core_reset(IngenicIspState *s)
     hwaddr vic_end = l->vic + l->vics * l->vic_stride;
 
     trace_ingenic_isp_reset();
+    for (unsigned v = 0; v < l->pipes; v++) {
+        isp_data_end(s, v);
+    }
     for (hwaddr off = 0; off < INGENIC_ISP_IOSIZE; off += 4) {
         if ((off < l->vic || off >= vic_end) &&
             !(l->shadow_last && off == l->shadow_last)) {
@@ -13282,9 +13391,15 @@ static void ingenic_isp_reset_exit(Object *obj, ResetType type)
 static void isp_csi_reset_now(void *opaque, int n, int level)
 {
     IngenicIspState *s = opaque;
+    const IngenicIspLayout *l = isp_layout(s);
 
     if (s->csi_reset != !!level) {
         trace_ingenic_isp_csi(level);
+        for (unsigned v = 0; level && v < l->pipes && v < l->vics; v++) {
+            if (VIC(v, VIC_INPUT) == VIC_MODE_MIPI) {
+                isp_data_end(s, v);
+            }
+        }
     }
     s->csi_reset = level;
     s->csi_up |= !level;

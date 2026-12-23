@@ -533,9 +533,13 @@ modelled), in the T41's layout: its driver unpacks them the same way and
 a T40XP's buffers have those sizes, but what is in them was not compared.
 Their interrupts (bits 6, 9 and 10) are not raised: they are not measured,
 and the driver's work on them slows a guest on a busy host.
-When its driver stops the ISP it sets 0x24 bit 0, which puts every
-register but the VICs' back, so that a frame after the next clock-on
-finds no buffer (`ingenic-isp-stop-test`).
+When its driver stops the ISP with the sensor still sending, as the
+gc4653's does, the rows of zones that had come of the last frame are in
+memory and nothing follows: 0x24 bit 0 puts every register but the VICs'
+back, so that a frame after the next clock-on finds no buffer
+(`ingenic-isp-stop-test`). A driver that gives the buffers back before it
+stops the ISP, as tx-isp does, has its next owner's memory written to
+there, on the camera as here.
 
 A T23 runs two or three sensors through its one VIC behind a MIPI switch,
 the sensors taking turns frame by frame. Its dual-sensor tx-isp has the
