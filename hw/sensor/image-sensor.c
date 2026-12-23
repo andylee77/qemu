@@ -1213,6 +1213,7 @@ typedef struct ImageSensorLineMode {
 typedef struct ImageSensorLineTime {
     uint16_t hts[2];            /* the line length's registers, high first */
     uint16_t vts[2];            /* the frame length's, 0: not modelled */
+    ImageSensorRawPart vts_part;    /* only this part's follow it, 0: all */
     uint8_t vts_mul;            /* lines to a count of it, 0: 1 */
     /*
      * A write of via[i][1] lands in the register that via[i][0] holds, for
@@ -2168,7 +2169,7 @@ int64_t image_sensor_frame_ns(ImageSensorState *s, ImageSensorRawPart part)
     if (part != IMAGE_SENSOR_PART_NONE) {
         s->part = part;
     }
-    if (!lt || !lt->vts[0]) {
+    if (!lt || !lt->vts[0] || (lt->vts_part && lt->vts_part != part)) {
         return ns;
     }
     vts = (s->regs[lt->vts[0]] << 8 | s->regs[lt->vts[1]]) *

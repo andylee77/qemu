@@ -8,9 +8,9 @@
 
 /*
  * Each sensor on MIIC1 of the machine its board has, as the SigmaStar
- * driver sets it up: the IMX335 on an SSC377D, the GC8613 (the gc8613a
- * model) on an SSC378DE, the IMX415 on an SSC378QE and the SC438HAI on an
- * SSC377.
+ * driver sets it up: the GC4653 (ID and rate only) and the IMX335 on an
+ * SSC377D, the GC8613 (the gc8613a model) on an SSC378DE, the IMX415 on an
+ * SSC378QE and the SC438HAI on an SSC377.
  *
  * - The ID registers the driver reads answer its values over the bus.
  * - With the registers the driver's table leaves that fix the pixel clock
@@ -79,12 +79,18 @@ typedef struct SensorRow {
     } it[3];
     int frac_bits;
     bool shutter;               /* the field is the frame length less it */
-    uint32_t ref;               /* lines at 1x that show the scene as is */
+    /* lines at 1x that show the scene as is, 0: no exposure case */
+    uint32_t ref;
     Reg gain1[4], gain2[4];     /* 1x, and a step of the driver's table */
     double gain2_f;
 } SensorRow;
 
 static const SensorRow rows[] = {
+    { "gc4653", "ssc377d", "gc4653", 0x29,
+      .id = { { 0x03f0, 0x46 }, { 0x03f1, 0x53 } },
+      .mode = { { 0x0324, 0xc8 }, { 0x0326, 0x6c }, { 0x0335, 0x00 },
+                { 0x0336, 0x6c }, { 0x0342, 0x06 }, { 0x0343, 0x40 } },
+      .vts_reg = { 0x0340, 0x0341 }, .rate = 45000, .vts = { 1500, 1800 } },
     { "imx335", "ssc377d", "imx335", 0x1a,
       .id = { { 0x3003, 0x00 }, { 0x3033, 0x00 } },
       .mode = { { 0x314c, 0xb0 }, { 0x315a, 0x02 }, { 0x3168, 0x8f },
@@ -336,6 +342,9 @@ int main(int argc, char **argv)
                 g_strdup_printf("/sigmastar-i6c/sensor/%s/%s", rows[i].name,
                                 tests[j].what);
 
+            if (tests[j].fn == test_exposure && !rows[i].ref) {
+                continue;
+            }
             qtest_add_data_func(path, &rows[i], tests[j].fn);
         }
     }

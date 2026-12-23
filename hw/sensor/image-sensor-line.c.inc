@@ -33,8 +33,14 @@ static const ImageSensorLineMode image_sensor_gc4653_line_modes[] = {
     { IMAGE_SENSOR_PART_NONE, 1600, 45000, { 0xc8, 0x6c, 0x00, 0x6c } },
 };
 
+/*
+ * The frame length is known from the SigmaStar Infinity6C driver's writes.
+ * No Ingenic board with this sensor has had its frame rate measured, so
+ * under those drivers the sensor keeps its fps
+ */
 static const ImageSensorLineTime image_sensor_gc4653_line = {
     .hts = { 0x342, 0x343 }, .vts = { 0x340, 0x341 },
+    .vts_part = IMAGE_SENSOR_PART_I6C,
     .sig = { 0x324, 0x326, 0x335, 0x336 }, .nsig = 4,
     .modes = image_sensor_gc4653_line_modes,
     .n = ARRAY_SIZE(image_sensor_gc4653_line_modes),

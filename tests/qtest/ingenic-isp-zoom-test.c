@@ -1258,9 +1258,26 @@ static void test_vts_frame_rate(void)
     static const SensorReg jxh_15[] = {
         { 0xc0, 0x22 }, { 0xc1, 0xdc }, { 0xc2, 0x23 }, { 0xc3, 0x05 },
     };
+    static const SensorReg gc46_mode[] = {
+        { 0x0324, 0xc8 }, { 0x0326, 0x60 }, { 0x0335, 0x00 },
+        { 0x0336, 0x60 }, { 0x0342, 0x05 }, { 0x0343, 0xdc },
+    };
+    static const SensorReg gc46_25[] = { { 0x0340, 0x07 }, { 0x0341, 0x80 } };
+    static const SensorReg gc46_15[] = { { 0x0340, 0x0c }, { 0x0341, 0x80 } };
     QTestState *qts;
 
+    /* a gc4653 keeps its fps here, whatever frame length it is given */
     part = &t31;
+    qts = start_on("gc4653", 30);
+    qtest_writel(qts, ISP + 0xe0000, 1);
+    set_clock(qts, 200);
+    sensor_write(qts, 0x29, true, gc46_mode, ARRAY_SIZE(gc46_mode));
+    sensor_write(qts, 0x29, true, gc46_25, ARRAY_SIZE(gc46_25));
+    frames_between(ch0_frames(qts, 128, 64), 23, 24);
+    sensor_write(qts, 0x29, true, gc46_15, ARRAY_SIZE(gc46_15));
+    frames_between(ch0_frames(qts, 128, 64), 23, 24);
+    qtest_quit(qts);
+
     qts = start_on("gc2053", 30);
     qtest_writel(qts, ISP + 0xe0000, 1);
     set_clock(qts, 200);
