@@ -14,6 +14,8 @@
  * bank:
  *
  *   0x00  bit 15 the channel's enable
+ *   0x08  bit 0 a sensor mask, bit 15 reads it back as in force; 0x09 the
+ *         same. The driver asks 0x0A and 0x0B for theirs at bit 0 itself
  *   0x60  mask, 1 masking a source
  *   0x6A  clear: a 1 clears that source (W1C, reads 0)
  *   0x70  final status: raw and not masked
@@ -46,12 +48,15 @@
 #include "trace.h"
 
 #define R_CTRL          0x00
+#define R_SENSOR_MASK   0x08        /* and 0x09 */
 #define R_IRQ_MASK      0x60
 #define R_IRQ_CLR       0x6a
 #define R_IRQ_FINAL     0x70
 #define R_IRQ_RAW       0x75
 
 #define CTRL_CH_EN      BIT(15)
+#define MASK_SET        BIT(0)
+#define MASK_STATUS     BIT(15)
 #define SRC_FRAME_START BIT(0)
 #define SRC_FRAME_LATE  BIT(1)
 
@@ -122,7 +127,12 @@ static void vif_frame(void *opaque)
 
 static uint16_t vif_reg_read(SStarVifState *s, int b, unsigned reg)
 {
+    uint16_t v = s->regs[b][reg];
+
     switch (reg) {
+    case R_SENSOR_MASK:
+    case R_SENSOR_MASK + 1:
+        return (v & ~MASK_STATUS) | (v & MASK_SET ? MASK_STATUS : 0);
     case R_IRQ_CLR:
         return 0;
     case R_IRQ_FINAL:
@@ -130,7 +140,7 @@ static uint16_t vif_reg_read(SStarVifState *s, int b, unsigned reg)
     case R_IRQ_RAW:
         return s->pending[b];
     default:
-        return s->regs[b][reg];
+        return v;
     }
 }
 

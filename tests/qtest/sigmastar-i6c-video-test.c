@@ -217,6 +217,27 @@ static void test_gates(void)
     qtest_quit(qts);
 }
 
+/* A sensor mask's status, bit 15, follows its bit 0 in every bank */
+static void test_sensor_mask(void)
+{
+    QTestState *qts = qtest_init("-machine ssc377d");
+
+    for (int b = 0x1308; b <= 0x130a; b++) {
+        for (int r = 0x08; r <= 0x09; r++) {
+            g_assert_cmphex(qtest_readw(qts, REG(b, r)), ==, 0);
+            qtest_writew(qts, REG(b, r), 0x0001);
+            g_assert_cmphex(qtest_readw(qts, REG(b, r)), ==, 0x8001);
+            qtest_writew(qts, REG(b, r), 0x8002);
+            g_assert_cmphex(qtest_readw(qts, REG(b, r)), ==, 0x0002);
+        }
+        for (int r = 0x0a; r <= 0x0b; r++) {
+            qtest_writew(qts, REG(b, r), 0x0001);
+            g_assert_cmphex(qtest_readw(qts, REG(b, r)), ==, 0x0001);
+        }
+    }
+    qtest_quit(qts);
+}
+
 static void test_cmdq_trigger(void)
 {
     QTestState *qts = video_start();
@@ -709,6 +730,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/video/frame", test_frame);
     qtest_add_func("/sigmastar-i6c/video/rate", test_rate);
     qtest_add_func("/sigmastar-i6c/video/gates", test_gates);
+    qtest_add_func("/sigmastar-i6c/video/sensor_mask", test_sensor_mask);
     qtest_add_func("/sigmastar-i6c/video/cmdq_trigger", test_cmdq_trigger);
     qtest_add_func("/sigmastar-i6c/video/output", test_output);
     qtest_add_func("/sigmastar-i6c/video/frame_port", test_frame_port);
