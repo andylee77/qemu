@@ -202,6 +202,28 @@ static void test_timeout(void)
     qtest_quit(r.qts);
 }
 
+/* A command that puts its own engine in reset leaves it at the start */
+static void test_self_reset(void)
+{
+    Ring r;
+
+    ring_init(&r);
+    ring_put(&r, WRITE(FIELD(0x1120, RESET), 0, 0));
+    ring_put(&r, WRITE(FIELD(JOB, DONE), 0x2222, 0));
+    ring_kick(&r);
+    g_assert_cmphex(job(&r, DONE), ==, 0);
+    g_assert_cmphex(rp(&r), ==, RING_MIU);
+    g_assert_cmphex(qtest_readw(r.qts, CMDQ(RAW)) & STS_IDLE, ==, STS_IDLE);
+
+    qtest_writew(r.qts, CMDQ(RESET), 1);
+    r.wp = RING_MIU;
+    ring_put(&r, WRITE(FIELD(JOB, FENCE), 0x7777, 0));
+    ring_kick(&r);
+    g_assert_cmphex(job(&r, FENCE), ==, 0x7777);
+    g_assert_cmphex(rp(&r), ==, r.wp);
+    qtest_quit(r.qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -209,6 +231,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/cmdq/write", test_write);
     qtest_add_func("/sigmastar-i6c/cmdq/wait", test_wait);
     qtest_add_func("/sigmastar-i6c/cmdq/timeout", test_timeout);
+    qtest_add_func("/sigmastar-i6c/cmdq/self_reset", test_self_reset);
 
     return g_test_run();
 }

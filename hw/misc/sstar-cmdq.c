@@ -371,6 +371,10 @@ static bool cmdq_run(SStarCmdqEngine *e)
         if (!cmdq_exec(e, ldl_le_p(buf), ldl_le_p(buf + 4))) {
             return false;
         }
+        if (e->state != CMDQ_RUN) {
+            /* it reset its own engine: the ring's start stands */
+            return false;
+        }
         cmdq_advance(e);
     }
     return true;
