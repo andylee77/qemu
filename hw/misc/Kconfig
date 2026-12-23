@@ -242,16 +242,19 @@ config SSTAR_ISP
 config SSTAR_SCL
     bool
     depends on IMAGE_SENSOR
+    select SSTAR_MIU_MMU
 
 config SSTAR_VPU
     bool
     select INGENIC_AVPU_H264
     select INGENIC_AVPU_HEVC
+    select SSTAR_MIU_MMU
     select SSTAR_SCL
 
 config SSTAR_JPE
     bool
     select INGENIC_AVPU_JPEG
+    select SSTAR_MIU_MMU
 
 config SSTAR_IPU
     bool

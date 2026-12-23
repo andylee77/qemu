@@ -104,6 +104,7 @@
 #include "block/thread-pool.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/misc/sstar-miu-mmu.h"
 #include "hw/misc/sstar-riu.h"
 #include "hw/misc/sstar-vpu.h"
 #include "hw/misc/ingenic-avpu.h"
@@ -886,9 +887,8 @@ static void vpu_done(void *opaque, int ret)
     }
     in->pics++;
     if (len) {
-        address_space_write(&s->miu_as,
-                            vpu_addr(s, j->slot[S(PIC_BS_ADDR)]),
-                            MEMTXATTRS_UNSPECIFIED, j->out->data, len);
+        sstar_miu_write(&s->miu_as, vpu_addr(s, j->slot[S(PIC_BS_ADDR)]),
+                        j->out->data, len);
         in->since_idr = j->idr ? 1 : in->since_idr + 1;
         if (j->idr) {
             in->idr_id++;
@@ -917,9 +917,8 @@ static void vpu_rows(SStarVpuState *s, uint64_t a, uint32_t stride,
                      uint8_t *p, uint32_t width, uint32_t rows)
 {
     for (uint32_t r = 0; r < rows; r++) {
-        address_space_read(&s->miu_as, a + (uint64_t)r * stride,
-                           MEMTXATTRS_UNSPECIFIED, p + (size_t)r * width,
-                           width);
+        sstar_miu_read(&s->miu_as, a + (uint64_t)r * stride,
+                       p + (size_t)r * width, width);
     }
 }
 

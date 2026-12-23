@@ -50,4 +50,14 @@ struct SStarMiuMmuState {
     uint16_t entry[SSTAR_MIU_MMU_ENTRIES];
 };
 
+/*
+ * Copy @len bytes between @buf and MIU address @addr of @as, a bus master's
+ * view of the MIU space. As address_space_read() and _write(), but what no
+ * DRAM answers (reads 0, writes lost) is passed over a page at a time, not
+ * asked for bus access by bus access
+ */
+void sstar_miu_read(AddressSpace *as, hwaddr addr, void *buf, hwaddr len);
+void sstar_miu_write(AddressSpace *as, hwaddr addr, const void *buf,
+                     hwaddr len);
+
 #endif /* HW_MISC_SSTAR_MIU_MMU_H */

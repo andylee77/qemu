@@ -60,6 +60,7 @@
 #include "block/thread-pool.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/misc/sstar-miu-mmu.h"
 #include "hw/misc/sstar-riu.h"
 #include "hw/misc/sstar-jpe.h"
 #include "hw/misc/ingenic-avpu.h"
@@ -242,8 +243,7 @@ static void jpe_done(void *opaque, int ret)
         s->status |= IRQ_OFLOW;
         trace_sstar_jpe_done(s->pictures, 0, true);
     } else {
-        address_space_write(&s->miu_as, j->start, MEMTXATTRS_UNSPECIFIED,
-                            j->out->data, len);
+        sstar_miu_write(&s->miu_as, j->start, j->out->data, len);
         s->pictures++;
         /* not confirmed on silicon: the end is the last unit written */
         first = j->start >> 4;
@@ -305,9 +305,8 @@ static void jpe_rows(SStarJpeState *s, uint64_t a, uint32_t pitch,
                      uint8_t *p, uint32_t width, uint32_t rows)
 {
     for (uint32_t r = 0; r < rows; r++) {
-        address_space_read(&s->miu_as, a + (uint64_t)r * pitch,
-                           MEMTXATTRS_UNSPECIFIED, p + (size_t)r * width,
-                           width);
+        sstar_miu_read(&s->miu_as, a + (uint64_t)r * pitch,
+                       p + (size_t)r * width, width);
     }
 }
 

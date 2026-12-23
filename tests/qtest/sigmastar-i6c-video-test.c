@@ -561,6 +561,56 @@ static void test_ring_flag(void)
     qtest_quit(qts);
 }
 
+/*
+ * A frame port (port 2) through the MIU MMU with every second page mapped,
+ * its rows a quarter of a page apart, the first across a page's end: the
+ * mapped parts are port 1's picture, the rest is written nowhere
+ */
+#define MMU(r)              REG(0x1659, (r))
+#define WINDOW              0x40000000
+#define PAGE                0x8000
+#define FAR_OUT             0x01000000
+#define FAR_PITCH           0x2000
+
+static void test_unmapped(void)
+{
+    QTestState *qts = video_start();
+    uint32_t at = PAGE - OUT_W / 2, addr = WINDOW + at;
+
+    qtest_writew(qts, MMU(0x00), 0x0010);
+    for (int n = 0; n < 10; n += 2) {
+        qtest_writew(qts, MMU(0x02), 0x8000 | n);
+        qtest_writew(qts, MMU(0x03), FAR_OUT / PAGE + n);
+        qtest_writew(qts, MMU(0x0a), 3);
+    }
+    qtest_writew(qts, MMU(0x05), WINDOW / PAGE / 4096);
+    qtest_writew(qts, MMU(0x00), 0x0001);
+    ring_frame_port(qts);
+    qtest_writew(qts, PORT(2, 0x02), FAR_PITCH / 16);
+    qtest_writew(qts, PORT(2, 0x03), OUT_H);
+    qtest_writew(qts, PORT(2, 0x05), OUT_W);
+    qtest_writew(qts, PORT(2, 0x06), addr >> 4 & 0xffff);
+    qtest_writew(qts, PORT(2, 0x07), addr >> 20);
+    qtest_writew(qts, PORT(2, 0x00), PORT_EN);
+    qtest_memset(qts, DRAM + FAR_OUT, 0xaa, 10 * PAGE);
+    qtest_clock_step(qts, 101 * MS + FRAME);
+
+    g_assert_cmphex(qtest_readw(qts, MMU(0x09)), ==, 0x100);
+    for (int y = 0; y < OUT_H; y++) {
+        uint8_t row[OUT_W], want[OUT_W];
+
+        qtest_memread(qts, DRAM + OUT_Y + y * OUT_PITCH, want, OUT_W);
+        for (int x = 0; x < OUT_W; x++) {
+            if ((at + y * FAR_PITCH + x) / PAGE & 1) {
+                want[x] = 0xaa;
+            }
+        }
+        qtest_memread(qts, DRAM + FAR_OUT + at + y * FAR_PITCH, row, OUT_W);
+        g_assert_cmpmem(row, OUT_W, want, OUT_W);
+    }
+    qtest_quit(qts);
+}
+
 static void test_statistics(void)
 {
     QTestState *qts = video_start();
@@ -669,6 +719,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/video/narrow_chroma", test_narrow_chroma);
     qtest_add_func("/sigmastar-i6c/video/ring_flag", test_ring_flag);
     qtest_add_func("/sigmastar-i6c/video/statistics", test_statistics);
+    qtest_add_func("/sigmastar-i6c/video/unmapped", test_unmapped);
 
     return g_test_run();
 }

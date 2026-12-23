@@ -275,6 +275,72 @@ static void test_overflow(void)
     qtest_quit(qts);
 }
 
+/* The MIU MMU: entry @n of the window at MIU 0x40000000 is @page */
+#define MMU(r)              REG(0x1659, (r))
+#define WINDOW              0x40000000
+#define PAGE                0x8000
+#define FAR_SRC             0x01000000
+#define FAR_PITCH           0x2000      /* four rows a page */
+
+static void mmu_map(QTestState *qts, int n, uint16_t page)
+{
+    qtest_writew(qts, MMU(0x02), 0x8000 | n);
+    qtest_writew(qts, MMU(0x03), page);
+    qtest_writew(qts, MMU(0x0a), 3);
+}
+
+/*
+ * The scan of a picture whose rows lie FAR_PITCH apart through the window,
+ * the first across a page's end, with every second page mapped (@holes),
+ * or all of them on a source of 0 where the others would be
+ */
+static uint32_t far_scan(bool holes, uint8_t *out, uint32_t max)
+{
+    QTestState *qts = jpe_start();
+    uint32_t at = PAGE - W / 2, len;
+
+    qtest_writew(qts, MMU(0x00), 0x0010);
+    for (int n = 0; n < 16; n++) {
+        if (!(n & 1) || !holes) {
+            mmu_map(qts, n, (FAR_SRC / PAGE) + n);
+        }
+    }
+    qtest_writew(qts, MMU(0x05), WINDOW / PAGE / 4096);
+    qtest_writew(qts, MMU(0x00), 0x0001);
+    for (int y = 0; y < H + H / 2; y++) {
+        uint8_t row[W];
+
+        for (int x = 0; x < W; x++) {
+            uint32_t a = at + y * FAR_PITCH + x;
+
+            row[x] = (a / PAGE) & 1 ? (holes ? 0xee : 0) : 40 + 3 * x + y;
+        }
+        qtest_memwrite(qts, DRAM + FAR_SRC + at + y * FAR_PITCH, row, W);
+    }
+    set_addr(qts, IN_Y, WINDOW + at);
+    set_addr(qts, IN_C, WINDOW + at + H * FAR_PITCH);
+    qtest_writew(qts, JPE(Y_PITCH), FAR_PITCH / 16);
+    qtest_writew(qts, JPE(C_PITCH), FAR_PITCH / 16);
+    fire(qts, 0);
+    g_assert_cmphex(wait_end(qts), ==, DONE);
+    g_assert_cmphex(qtest_readw(qts, MMU(0x09)), ==, holes ? 0x100 : 0);
+    len = check_scan(qts);
+    g_assert_cmpuint(len, <=, max);
+    qtest_memread(qts, DRAM + OUT + ROOM, out, len);
+    qtest_quit(qts);
+    return len;
+}
+
+/* A source on pages that lead nowhere in part reads 0 there */
+static void test_unmapped(void)
+{
+    uint8_t got[8192], want[8192];
+    uint32_t n = far_scan(true, got, sizeof(got));
+    uint32_t len = far_scan(false, want, sizeof(want));
+
+    g_assert_cmpmem(got, n, want, len);
+}
+
 /* A picture of noise, which keeps the JPE busy for a while */
 #define BIG                 2048
 #define BIG_SRC             0x02000000
@@ -475,6 +541,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/jpe/migrate", test_migrate);
     qtest_add_func("/sigmastar-i6c/jpe/bad_state", test_bad_state);
     qtest_add_func("/sigmastar-i6c/jpe/cmdq", test_cmdq);
+    qtest_add_func("/sigmastar-i6c/jpe/unmapped", test_unmapped);
 
     return g_test_run();
 }

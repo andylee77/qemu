@@ -52,6 +52,7 @@
 #include "qemu/log.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
+#include "qemu/rcu.h"
 #include "qapi/error.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
@@ -167,6 +168,56 @@ static IOMMUTLBEntry mmu_translate(IOMMUMemoryRegion *iommu, hwaddr addr,
     }
     ret.translated_addr = miu;
     return ret;
+}
+
+/*
+ * How many of the @len bytes at @addr one translation covers, and whether
+ * the DRAM is behind them. A miss is latched here, as any access's
+ */
+static bool miu_span(AddressSpace *as, hwaddr addr, hwaddr *len, bool write)
+{
+    hwaddr xlat;
+    MemoryRegion *mr = address_space_translate(as, addr, &xlat, len, write,
+                                               MEMTXATTRS_UNSPECIFIED);
+
+    return memory_access_is_direct(mr, write, MEMTXATTRS_UNSPECIFIED);
+}
+
+void sstar_miu_read(AddressSpace *as, hwaddr addr, void *buf, hwaddr len)
+{
+    uint8_t *p = buf;
+
+    RCU_READ_LOCK_GUARD();
+    while (len) {
+        hwaddr n = len;
+
+        if (miu_span(as, addr, &n, false)) {
+            address_space_read(as, addr, MEMTXATTRS_UNSPECIFIED, p, n);
+        } else {
+            memset(p, 0, n);
+        }
+        addr += n;
+        p += n;
+        len -= n;
+    }
+}
+
+void sstar_miu_write(AddressSpace *as, hwaddr addr, const void *buf,
+                     hwaddr len)
+{
+    const uint8_t *p = buf;
+
+    RCU_READ_LOCK_GUARD();
+    while (len) {
+        hwaddr n = len;
+
+        if (miu_span(as, addr, &n, true)) {
+            address_space_write(as, addr, MEMTXATTRS_UNSPECIFIED, p, n);
+        }
+        addr += n;
+        p += n;
+        len -= n;
+    }
 }
 
 static uint64_t mmu_read(void *opaque, hwaddr addr, unsigned size)

@@ -87,6 +87,7 @@
 #include "qapi/error.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/misc/sstar-miu-mmu.h"
 #include "hw/misc/sstar-riu.h"
 #include "hw/misc/sstar-scl.h"
 #include "hw/sensor/image-sensor.h"
@@ -223,14 +224,12 @@ static void scl_put(SStarSclState *s, uint64_t addr, uint32_t pitch,
                     uint32_t lines)
 {
     if (pitch == width && stride == width) {
-        address_space_write(&s->miu_as, addr, MEMTXATTRS_UNSPECIFIED, p,
-                            (hwaddr)width * lines);
+        sstar_miu_write(&s->miu_as, addr, p, (hwaddr)width * lines);
         return;
     }
     for (uint32_t y = 0; y < lines; y++) {
-        address_space_write(&s->miu_as, addr + (hwaddr)y * pitch,
-                            MEMTXATTRS_UNSPECIFIED, p + (size_t)y * stride,
-                            width);
+        sstar_miu_write(&s->miu_as, addr + (hwaddr)y * pitch,
+                        p + (size_t)y * stride, width);
     }
 }
 
@@ -249,9 +248,8 @@ static void scl_put_ring(SStarSclState *s, uint64_t addr, uint64_t end,
         return;
     }
     for (uint32_t y = 0; y < lines && depth; y++) {
-        address_space_write(&s->miu_as, addr + (hwaddr)(y % depth) * pitch,
-                            MEMTXATTRS_UNSPECIFIED, p + (size_t)y * stride,
-                            width);
+        sstar_miu_write(&s->miu_as, addr + (hwaddr)(y % depth) * pitch,
+                        p + (size_t)y * stride, width);
     }
 }
 
