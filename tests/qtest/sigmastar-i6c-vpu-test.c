@@ -510,7 +510,9 @@ static void test_bad_state(void)
         { Q + 4, { 0, 0, 0, 17 } },                 /* queued */
         { SIZE, { 0, 0, 0, 8 } },          /* width */
         { SIZE, { 0, 0, 0x20, 0x02 } },
+        { SIZE, { 0, 0, 0, 0 } },          /* and a height */
         { SIZE + 4, { 0, 0, 0, 65 } },         /* height */
+        { SIZE + 4, { 0, 0, 0, 0 } },
         { SIZE + 16, { 0, 0, 0, 52 } },
         { SIZE + 16, { 0xff, 0xff, 0xff, 0xff } },
     };

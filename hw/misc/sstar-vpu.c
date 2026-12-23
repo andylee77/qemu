@@ -1412,9 +1412,9 @@ static void vpu_realize(DeviceState *dev, Error **errp)
     qdev_add_vm_change_state_handler(dev, vpu_vm_change, NULL, s);
 }
 
-static bool vpu_size_ok(uint32_t n)
+static bool vpu_side_ok(uint32_t n)
 {
-    return !n || (n >= 16 && n <= MAX_SIDE && !(n & 1));
+    return n >= 16 && n <= MAX_SIDE && !(n & 1);
 }
 
 /*
@@ -1432,7 +1432,8 @@ static int vpu_post_load(void *opaque, int version_id)
         const SStarVpuInst *in = &s->inst[i];
 
         /* as CREATE_INSTANCE and ENC_SET_PARAM leave them */
-        if (!vpu_size_ok(in->width) || !vpu_size_ok(in->height) ||
+        if (((in->width || in->height) &&
+             !(vpu_side_ok(in->width) && vpu_side_ok(in->height))) ||
             (in->used && (in->qp < QP_MIN || in->qp > QP_MAX))) {
             return -EINVAL;
         }
