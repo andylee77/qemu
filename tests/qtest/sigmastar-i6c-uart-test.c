@@ -256,14 +256,20 @@ static void test_urdma_threshold(void)
     wait_reg(&l, URDMA0(URDMA_RX_WPTR), 0xffff, 4);
     qtest_memread(l.qts, RING + 4, ring, 1);
     g_assert_cmphex(ring[0], ==, '5');
+    /* One byte since the clear: the threshold is four from there */
+    g_assert_cmphex(qtest_readw(l.qts, URDMA0(URDMA_INTR)) & INTR_TH, ==, 0);
+    line_send(&l, "678");
+    wait_reg(&l, URDMA0(URDMA_RX_WPTR), 0xffff, 7);
+    g_assert_cmphex(qtest_readw(l.qts, URDMA0(URDMA_INTR)) & INTR_TH, ==,
+                    INTR_TH);
 
     /* Out of URDMA mode the UART core takes the input again */
     qtest_writew(l.qts, URDMA0(URDMA_CTRL), 0);
     qtest_writel(l.qts, UART0 + UART_FCR, 0x07);
-    line_send(&l, "6");
+    line_send(&l, "9");
     wait_reg(&l, UART0 + UART_LSR, LSR_DR, LSR_DR);
-    g_assert_cmphex(qtest_readl(l.qts, UART0 + UART_RBR), ==, '6');
-    g_assert_cmphex(qtest_readw(l.qts, URDMA0(URDMA_RX_WPTR)), ==, 4);
+    g_assert_cmphex(qtest_readl(l.qts, UART0 + UART_RBR), ==, '9');
+    g_assert_cmphex(qtest_readw(l.qts, URDMA0(URDMA_RX_WPTR)), ==, 7);
     line_close(&l);
 }
 

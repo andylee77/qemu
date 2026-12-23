@@ -13,11 +13,13 @@
  * counter from 0) and the counter follows the clock; the time is set
  * (base, counter reset, SW0, SW1) and read back; the ack rises on
  * ISO_TRIG and falls on ISO_EN_CLR; an alarm raises the line when the
- * counter reaches it and INT_CLR lowers it.
+ * counter reaches it and INT_CLR lowers it. Saved and loaded, the counter
+ * goes on from where it was, and the alarm comes at its count.
  */
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "sigmastar-i6c-migrate.h"
 
 #define RIU                 0x1F000000
 #define REG(bank, r)        (RIU + (bank) * 0x200 + (r) * 4)
@@ -59,11 +61,12 @@
 
 #define BASE_2026_12_18     1797552000u
 #define SEC                 1000000000LL
+#define RTC_ARGS            "-machine ssc377d " \
+                            "-rtc base=2026-12-18T00:00:00,clock=vm"
 
 static QTestState *rtc_start(void)
 {
-    QTestState *qts = qtest_init("-machine ssc377d "
-                                 "-rtc base=2026-12-18T00:00:00,clock=vm");
+    QTestState *qts = qtest_init(RTC_ARGS);
 
     qtest_irq_intercept_in(qts, "/machine/gic");
     qtest_writew(qts, INTC_IRQ_MASK(RTC_LINE),
@@ -168,11 +171,36 @@ static void test_alarm(void)
     qtest_quit(qts);
 }
 
+static void test_migrate(void)
+{
+    QTestState *qts = rtc_start();
+
+    cmd(qts, FLAG0, F0_BASE_WR, 0x6b24847b);
+    qtest_clock_step(qts, 100 * SEC);
+    cmd(qts, FLAG0, F0_ALARM_WR, 130);
+    cmd(qts, FLAG1, F1_ALARM_EN, 0);
+
+    /* The new machine's clock is at 0 */
+    qts = i6c_migrate(qts, RTC_ARGS);
+    qtest_irq_intercept_in(qts, "/machine/gic");
+    g_assert_cmpuint(counter(qts), ==, 100);
+    g_assert_cmphex(rddata(qts, FLAG0, F0_BASE_RD), ==, 0x6b24847b);
+    cmd(qts, FLAG1, F1_ALARM_EN, 0);
+    qtest_clock_step(qts, 29 * SEC);
+    g_assert_cmpuint(counter(qts), ==, 129);
+    cmd(qts, FLAG1, F1_ALARM_EN, 0);
+    g_assert_false(qtest_get_irq(qts, SPI_IRQ(RTC_LINE)));
+    qtest_clock_step(qts, SEC);
+    g_assert_true(qtest_get_irq(qts, SPI_IRQ(RTC_LINE)));
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
 
     qtest_add_func("sigmastar-i6c/rtc/time", test_time);
     qtest_add_func("sigmastar-i6c/rtc/alarm", test_alarm);
+    qtest_add_func("sigmastar-i6c/rtc/migrate", test_migrate);
     return g_test_run();
 }

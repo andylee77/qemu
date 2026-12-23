@@ -385,6 +385,14 @@ static void test_intc_fiq(void)
     g_assert_true(qtest_get_irq(qts, SPI_FIQ(24)));
     qtest_writew(qts, INTC(FIQ_CLR + 1), 1 << 8);
     g_assert_false(qtest_get_irq(qts, SPI_FIQ(24)));
+
+    /* A reset drops a request that was held */
+    qtest_set_irq_in(qts, "/machine/intc", NULL, FIQ_INPUT(2), 1);
+    qtest_set_irq_in(qts, "/machine/intc", NULL, FIQ_INPUT(2), 0);
+    g_assert_true(qtest_get_irq(qts, SPI_FIQ(2)));
+    qtest_system_reset(qts);
+    qtest_writew(qts, INTC(FIQ_MASK), 0xffff & ~(1 << 2));
+    g_assert_false(qtest_get_irq(qts, SPI_FIQ(2)));
     qtest_quit(qts);
 }
 
@@ -418,6 +426,12 @@ static void test_timer_wrap(void)
     qtest_writew(qts, TMR(0, TMR_CTRL), CTRL_EN);
     qtest_clock_step(qts, MS);
     g_assert_cmpuint(tmr_count(qts, 0), ==, 12000);
+    /* The read of the low half holds the high half for the next read */
+    qtest_clock_step(qts, 4 * MS);
+    g_assert_cmphex(qtest_readw(qts, TMR(0, TMR_CNT_L)), ==, 60000);
+    qtest_clock_step(qts, MS);
+    g_assert_cmphex(qtest_readw(qts, TMR(0, TMR_CNT_H)), ==, 0);
+    g_assert_cmpuint(tmr_count(qts, 0), ==, 72000);
 
     /* MAX 11999: one hit a millisecond */
     qtest_writew(qts, TMR(1, TMR_MAX_L), 11999);

@@ -560,6 +560,53 @@ static void test_eject(void)
     }
 }
 
+/* A card of over 2 GiB is addressed in blocks: its end is where it was */
+static void test_card_end_large(void)
+{
+    const uint32_t first = (4ULL * 1024 * 1024 * 1024) / BLK - 8;
+    QTestState *qts = qtest_init("-machine ssc377d -drive if=sd,"
+                                 "driver=null-co,read-zeroes=on,size=4G");
+
+    sd_card_up(qts);
+    qtest_memset(qts, DRAM + BUF, 0xee, 16 * BLK);
+    sd_dma(qts, BUF, 16 * BLK, 16);
+    g_assert_cmphex(sd_job(qts, 18, first, 5, CTL_DTRX_EN), ==,
+                    EV_CMD_END | EV_DATA_END | EV_ERR_STS);
+    g_assert_cmphex(sd_error(qts), ==, STS_DAT_RD_TOUT);
+    g_assert_cmphex(qtest_readb(qts, DRAM + BUF + 8 * BLK - 1), ==, 0);
+    g_assert_cmphex(qtest_readb(qts, DRAM + BUF + 8 * BLK), ==, 0xee);
+    sd_job(qts, 12, 0, 5, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * SEND_STATUS between a command and its data leaves the card's end where
+ * the command put it. With APP_CMD before it, the same number is
+ * SD_STATUS, whose 64 bytes no end cuts.
+ */
+static void test_status(void)
+{
+    const uint32_t first = CARD_SIZE / BLK - 8;
+    QTestState *qts = sd_start(true);
+    uint16_t rca = sd_card_up(qts);
+
+    sd_dma(qts, BUF, 16 * BLK, 16);
+    g_assert_cmphex(sd_job(qts, 25, first * BLK, 5, CTL_JOB_DIR), ==,
+                    EV_CMD_END);
+    g_assert_cmphex(sd_job(qts, 13, rca << 16, 5, 0), ==, EV_CMD_END);
+    qtest_writew(qts, FCIE(SD_CTL), CTL_DTRX_EN | CTL_JOB_DIR |
+                 CTL_JOB_START);
+    g_assert_cmphex(sd_job_wait(qts), ==, EV_DATA_END | EV_ERR_STS);
+    g_assert_cmphex(sd_error(qts), ==, STS_DAT_WR_TOUT);
+    sd_job(qts, 12, 0, 5, 0);
+
+    sd_dma(qts, BUF, 64, 1);
+    sd_job(qts, 55, rca << 16, 5, 0);
+    g_assert_cmphex(sd_job(qts, 13, 0, 5, CTL_DTRX_EN), ==,
+                    EV_CMD_END | EV_DATA_END);
+    qtest_quit(qts);
+}
+
 /*
  * A command that a card sending blocks does not expect, or SEND_STATUS,
  * before their data: whatever the data is then, QEMU goes on
@@ -595,6 +642,43 @@ static void test_read_upset(void)
     g_assert_cmphex(sd_job(qts, 17, 3 * BLK, 5, CTL_DTRX_EN), ==,
                     EV_CMD_END | EV_DATA_END);
     check_blocks(qts, 3, 1);
+    qtest_quit(qts);
+}
+
+/* A saved job that no job can be is refused */
+static void test_bad_state(void)
+{
+    static const char name[] = "\x0asstar-fcie";
+    /* The name, the instance and version, the registers, the card's end */
+    const size_t at = strlen(name) + 8 + 3 * 0x80 * 2 + 8;
+    static const struct {
+        int off, len;
+        uint8_t bad[8];
+    } f[] = {
+        { 0, 8, { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff } },
+                                        /* the timer: not set */
+        { 8, 1, { 0 } },                /* running: not, with it set */
+        { 16, 4, { 0, 0, 0, 0x81 } },   /* the table's 129th entry */
+        { 28, 4, { 0x01, 0xff, 0xfe, 0x01 } },  /* the bytes it may move */
+    };
+    g_autofree char *args = g_strdup_printf(
+        "-machine ssc377d -drive if=sd,format=raw,file=%s", card_path);
+    g_autofree char *path = NULL, *good = NULL;
+    QTestState *qts = sd_start(true);
+    gsize len;
+
+    sd_card_up(qts);
+    long_read_start(qts);
+    path = i6c_save(qts);
+    g_assert_true(g_file_get_contents(path, &good, &len, NULL));
+    for (int i = 0; i < ARRAY_SIZE(f); i++) {
+        i6c_patch(path, name, strlen(name), at + f[i].off, f[i].bad, f[i].len);
+        i6c_load_fails(path, args);
+        g_assert_true(g_file_set_contents(path, good, len, NULL));
+    }
+    /* As it was saved, it loads */
+    qts = i6c_load(path, args, 0);
+    g_assert_true(sd_running(qts));
     qtest_quit(qts);
 }
 
@@ -722,7 +806,10 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/sd/migrate", test_migrate);
     qtest_add_func("sigmastar-i6c/sd/eject", test_eject);
     qtest_add_func("sigmastar-i6c/sd/card-end", test_card_end);
+    qtest_add_func("sigmastar-i6c/sd/card-end-large", test_card_end_large);
+    qtest_add_func("sigmastar-i6c/sd/status", test_status);
     qtest_add_func("sigmastar-i6c/sd/read-upset", test_read_upset);
+    qtest_add_func("sigmastar-i6c/sd/bad-state", test_bad_state);
     qtest_add_func("sigmastar-i6c/sd/lengths", test_lengths);
     qtest_add_func("sigmastar-i6c/sd/job-max", test_job_max);
     qtest_add_func("sigmastar-i6c/sd/busy-data", test_busy_data);
