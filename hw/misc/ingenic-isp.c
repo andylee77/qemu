@@ -612,11 +612,12 @@ typedef struct IngenicIspStats {
     bool awb_pairs;                 /* T40, T41: pairs of AWB records */
     hwaddr sec;                     /* pipeline 1's blocks, this far up */
     bool older;                     /* T21: its histogram, AWB zones, tags */
-    bool tagged;                    /* T31: AE counts the frames' tags */
+    bool tagged;                    /* T31, T40: AE counts the frames' tags */
     bool t31;                       /* T31: its ADR, defog and AF blocks */
     bool t41;                       /* T41: its AF, GSM, LCE, ADR, defog */
                                     /* and TMO blocks */
     bool t33_defog;                 /* T33 / T32 Pro: defog sums, bit 10 */
+    bool t40;                       /* T40: the T41's AF, ADR and defog */
 } IngenicIspStats;
 
 static const IngenicIspStats ingenic_isp_stats = {
@@ -644,6 +645,7 @@ static const IngenicIspStats ingenic_t40_isp_stats = {
     .sum_bits = 22, .count_bits = 14,
     .awb_pairs = true,
     .sec = 0x200,
+    .tagged = true, .t40 = true,
 };
 
 static const IngenicIspStats ingenic_t41_isp_stats = {
@@ -7778,7 +7780,8 @@ static void isp_ae_write(IngenicIspState *s, unsigned pipe, hwaddr b,
     uint32_t tag = (extract32(idx, 8, 8) + 1) & 0xff;
     uint32_t zone[STATS_ZONES * 4 + 1] = { 0 };
     uint32_t hist[512] = { 0 };
-    hwaddr hist_len = sizeof(hist);
+    /* a T40XP writes half of what the driver keeps for it */
+    hwaddr hist_len = st->t40 ? sizeof(hist) / 2 : sizeof(hist);
 
     if (st->hist_pairs) {
         isp_ae_write_t32(s, pipe, sum, g, R(b + 0x2c + zbuf * 4),
@@ -8746,6 +8749,13 @@ static void isp_stats_t31(IngenicIspState *s, ImageSensorState *sensor,
  * streaming 2560x1440 writes them, each block raising its bit in 0x40028
  * once it wrote a frame's. The tag is the frame's number, AF's low byte.
  *
+ * The T40's AF, ADR and defog are taken to be the same: its tx-isp unpacks
+ * them alike from the same registers, a T40XP's buffers have their sizes, and
+ * what is in them was not compared. Its 0x1a120 reads 0.
+ * Its driver takes them on the same bits, which are not raised here: no T40
+ * was looked at for them, and the driver's ADR and defog work on each frame
+ * then triples its thread's load.
+ *
  * - AF (bit 6): buffers from 0x1a0cc (count 0x1a0dc bits 1:0), the index of
  *   the last written at 0x1a0e0 and the frame's number (16 bits) at 0x1a120.
  *   Its zones are the T31's (0x1a004 as the T31's 0xb804; sizes in pixels,
@@ -8936,7 +8946,9 @@ static void isp_t41_af_write(IngenicIspState *s, const IspT41Sums *sum,
         }
     }
     addr = isp_t31_next(s, 0x1a0dc, 0x1a0cc, 0x1a0e0, true);
-    R(0x1a120) = frame & 0xffff;
+    if (isp_layout(s)->stats->t41) {
+        R(0x1a120) = frame & 0xffff;
+    }
     if (addr) {
         isp_t31_dma(addr, w, MIN(rows * stride, ARRAY_SIZE(w)));
     }
@@ -8960,7 +8972,9 @@ static void isp_t41_adr(IngenicIspState *s, const uint8_t *pic, uint32_t qw,
     uint32_t lo[T41_ADR_ROWS * T41_ADR_COLS], hi[T41_ADR_ROWS * T41_ADR_COLS];
     uint64_t sum[T41_ADR_ROWS * T41_ADR_COLS] = { 0 };
     uint32_t hist[512] = { 0 };
-    uint32_t w[T41_ADR_WORDS] = { tag };
+    uint32_t w[T41_ADR_WORDS + 1] = { tag };
+    /* a T40XP's ends on a whole 8 bytes; a T41's end was not looked at */
+    unsigned words = T41_ADR_WORDS + isp_layout(s)->stats->t40;
     g_autofree int8_t *row = g_malloc(qh * 2);
     g_autofree int8_t *col = g_malloc(qw * 2);
     hwaddr addr;
@@ -9014,7 +9028,7 @@ static void isp_t41_adr(IngenicIspState *s, const uint8_t *pic, uint32_t qw,
     addr = isp_t31_next(s, 0x9510, 0x9514, 0x9540, false);
     R(0x9544) = tag;
     if (addr) {
-        isp_t31_dma(addr, w, T41_ADR_WORDS);
+        isp_t31_dma(addr, w, words);
     }
 }
 
@@ -9063,7 +9077,8 @@ static void isp_t41_lce_tmo_write(IngenicIspState *s, const IspT41Sums *sum,
 static void isp_t41_defog_write(IngenicIspState *s, const IspT41Sums *sum,
                                 uint32_t tag)
 {
-    uint32_t w[T41_DEFOG_WORDS] = { tag };
+    uint32_t w[T41_DEFOG_WORDS + 1] = { tag };
+    unsigned words = T41_DEFOG_WORDS + isp_layout(s)->stats->t40;
     unsigned shift = R(0xc284) & 0xf;
     hwaddr addr;
 
@@ -9077,7 +9092,7 @@ static void isp_t41_defog_write(IngenicIspState *s, const IspT41Sums *sum,
     addr = isp_t31_next(s, 0xc28c, 0xc290, 0xc2b4, false);
     R(0xc2b0) = tag;
     if (addr) {
-        isp_t31_dma(addr, w, T41_DEFOG_WORDS);
+        isp_t31_dma(addr, w, words);
     }
 }
 
@@ -9337,9 +9352,11 @@ static void isp_t41_sum(const uint8_t *ref, uint32_t fw, uint32_t fh,
     }
 }
 
+/* A T41's, or a T40's, of which only AF, ADR and defog are modelled */
 static void isp_stats_t41(IngenicIspState *s, ImageSensorState *sensor,
                           uint32_t frame)
 {
+    bool t41 = isp_layout(s)->stats->t41;
     uint32_t af_grid = R(0x1a004);
     unsigned af_cols = MIN(af_grid >> 28, STATS_GRID_MAX);
     unsigned af_rows = MIN(extract32(af_grid, 12, 4), STATS_GRID_MAX);
@@ -9349,8 +9366,8 @@ static void isp_stats_t41(IngenicIspState *s, ImageSensorState *sensor,
     uint32_t lc_x[T41_LCE_COLS + 1], lc_y[T41_LCE_ROWS + 1];
     uint32_t tm_x[T41_TMO_COLS + 1], tm_y[T41_TMO_ROWS + 1];
     bool af = R(0x1a0cc), defog = R(0xc290), adr = R(0x9514);
-    bool gsm = s->gsm_armed, lce = R(0xe000);
-    bool tmo = (R(0x1e020) & 1) && R(0x1e010);
+    bool gsm = t41 && s->gsm_armed, lce = t41 && R(0xe000);
+    bool tmo = t41 && (R(0x1e020) & 1) && R(0x1e010);
     uint32_t tag = frame & 0xff;
     uint32_t fw, fh, bits = 0;
     g_autofree uint8_t *pic = NULL;
@@ -9363,7 +9380,7 @@ static void isp_stats_t41(IngenicIspState *s, ImageSensorState *sensor,
     if (!fw || !fh) {
         return;
     }
-    if (R(0x6010) && image_sensor_wdr(sensor) && !s->raw_in_bpp) {
+    if (t41 && R(0x6010) && image_sensor_wdr(sensor) && !s->raw_in_bpp) {
         isp_t41_wdr(s, sensor, frame, fw, fh);
     }
     if (adr) {
@@ -9383,7 +9400,7 @@ static void isp_stats_t41(IngenicIspState *s, ImageSensorState *sensor,
         bits |= BIT(9);
     }
     if (!af && !defog && !gsm && !lce && !tmo) {
-        isp_raise(s, isp_layout(s)->pipe[0].int_sta, bits);
+        isp_raise(s, isp_layout(s)->pipe[0].int_sta, t41 ? bits : 0);
         return;
     }
 
@@ -9454,7 +9471,7 @@ static void isp_stats_t41(IngenicIspState *s, ImageSensorState *sensor,
         isp_t41_defog_write(s, sum, tag);
         bits |= BIT(10);
     }
-    isp_raise(s, isp_layout(s)->pipe[0].int_sta, bits);
+    isp_raise(s, isp_layout(s)->pipe[0].int_sta, t41 ? bits : 0);
 }
 
 /*
@@ -10011,7 +10028,7 @@ static void isp_stats(IngenicIspState *s, ImageSensorState *sensor,
     if (isp_layout(s)->stats->t31) {
         isp_stats_t31(s, sensor, frame);
     }
-    if (isp_layout(s)->stats->t41) {
+    if (isp_layout(s)->stats->t41 || (isp_layout(s)->stats->t40 && !pipe)) {
         isp_stats_t41(s, sensor, frame);
     }
     if (isp_layout(s)->stats->t33_defog) {

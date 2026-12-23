@@ -35,17 +35,18 @@
 typedef struct Stat {
     const char *name;
     uint32_t regs, bufs, step;
+    uint32_t full;                      /* the words of a whole frame */
 } Stat;
 
 enum { AE, HIST, AWB, ADR, DEFOG, AF, NSTATS };
 
 static const Stat stats[NSTATS] = {
-    [AE] = { "AE", 0x1902c, 0x01000000, 0x1000 },
-    [HIST] = { "AE histogram", 0x1903c, 0x01004000, 0x800 },
-    [AWB] = { "AWB", 0x1803c, 0x01010000, 0x8000 },
-    [ADR] = { "ADR", 0x9514, 0x01030000, 0x1000 },
-    [DEFOG] = { "defog", 0xc290, 0x01034000, 0x800 },
-    [AF] = { "AF", 0x1a0cc, 0x01038000, 0x1000 },
+    [AE] = { "AE", 0x1902c, 0x01000000, 0x1000, 900 },
+    [HIST] = { "AE histogram", 0x1903c, 0x01004000, 0x800, 256 },
+    [AWB] = { "AWB", 0x1803c, 0x01010000, 0x8000, 7200 },
+    [ADR] = { "ADR", 0x9514, 0x01030000, 0x1000, 682 },
+    [DEFOG] = { "defog", 0xc290, 0x01034000, 0x800, 364 },
+    [AF] = { "AF", 0x1a0cc, 0x01038000, 0x1000, 960 },
 };
 
 static uint32_t rd(QTestState *qts, uint32_t off)
@@ -153,6 +154,40 @@ static QTestState *start(void)
     wr(qts, VIC + 0xc, 2);
     wr(qts, VIC, 1);
     return qts;
+}
+
+static void test_frame(void)
+{
+    static const uint32_t last[NSTATS] = {
+        [ADR] = 0x9540, [DEFOG] = 0xc2b4,
+    };
+    QTestState *qts = start();
+    uint32_t tag = rd(qts, 0x9544), v;
+    unsigned ae = rd(qts, 0x19050) & 3;
+
+    /* a whole frame's sizes, in the first of the buffers or the second */
+    g_assert_cmphex(rd(qts, INT_STA) & 0x38, ==, 0x38);
+    g_assert_cmpuint(written(qts, &stats[AE], rd(qts, 0x19050) >> 4 & 3),
+                     ==, stats[AE].full);
+    g_assert_cmpuint(written(qts, &stats[HIST], ae), ==,
+                     stats[HIST].full);
+    g_assert_cmpuint(written(qts, &stats[AWB], rd(qts, 0x18050)), ==,
+                     stats[AWB].full);
+    g_assert_cmpuint(written(qts, &stats[AF], rd(qts, 0x1a0e0)), ==,
+                     stats[AF].full);
+    for (int s = ADR; s <= DEFOG; s++) {
+        uint32_t addr = rd(qts, last[s]);
+
+        g_assert_cmpuint(written(qts, &stats[s],
+                                 (addr - stats[s].bufs) / stats[s].step),
+                         ==, stats[s].full);
+        v = qtest_readl(qts, addr);
+        g_assert_cmphex(v, ==, tag);
+        v = qtest_readl(qts, addr + (stats[s].full - 2) * 4);
+        g_assert_cmphex(v, ==, tag);
+    }
+    g_assert_cmphex(rd(qts, 0xc2b0), ==, tag);
+    qtest_quit(qts);
 }
 
 /* The frame's data end 2/3 in, and nothing follows */
@@ -264,6 +299,7 @@ static void test_reset(void)
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    qtest_add_func("/ingenic-isp-stop/t40/frame", test_frame);
     qtest_add_func("/ingenic-isp-stop/t40/stop", test_stop);
     qtest_add_func("/ingenic-isp-stop/t40/held", test_held);
     qtest_add_func("/ingenic-isp-stop/t40/reset", test_reset);

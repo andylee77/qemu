@@ -527,7 +527,13 @@ sensor 0). Raw frames are 16 bits a pixel, the sensor's bits at the top,
 in the sensor's own Bayer order (below). Joint mode, two sensors'
 pictures in one buffer, needs nothing more: the driver sets both pipelines' channels into it.
 
-When a T40's driver stops the ISP it sets 0x24 bit 0, which puts every
+A T40's frame leaves its AF, ADR and defog statistics in memory beside
+AE's and AWB's (pipeline 0's only; the T40's LCE and GSM are not
+modelled), in the T41's layout: its driver unpacks them the same way and
+a T40XP's buffers have those sizes, but what is in them was not compared.
+Their interrupts (bits 6, 9 and 10) are not raised: they are not measured,
+and the driver's work on them slows a guest on a busy host.
+When its driver stops the ISP it sets 0x24 bit 0, which puts every
 register but the VICs' back, so that a frame after the next clock-on
 finds no buffer (`ingenic-isp-stop-test`).
 
