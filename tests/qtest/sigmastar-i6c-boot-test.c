@@ -194,6 +194,19 @@ static void test_nothing(void)
 }
 #endif
 
+/* A test that runs no code may name a kernel too */
+static void test_qtest_kernel(void)
+{
+    g_autofree char *path = write_code(rom_code, ARRAY_SIZE(rom_code));
+    QTestState *qts = qtest_initf("-machine ssc377d -kernel %s", path);
+
+    qtest_writel(qts, OUT, DONE_MAGIC);
+    qtest_system_reset(qts);
+    g_assert_cmphex(qtest_readl(qts, OUT), ==, DONE_MAGIC);
+    qtest_quit(qts);
+    unlink(path);
+}
+
 static const uint32_t kernel_code[] = {
     0xe3004000, /* movw  r4, #0x0000 */
     0xe3424010, /* movt  r4, #0x2010 */
@@ -262,6 +275,7 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/boot/cpu-type", test_cpu_type);
     qtest_add_func("sigmastar-i6c/boot/rom-timer", test_rom_timer);
     qtest_add_func("sigmastar-i6c/boot/bios-kernel", test_bios_kernel);
+    qtest_add_func("sigmastar-i6c/boot/qtest-kernel", test_qtest_kernel);
     if (qtest_has_accel("tcg")) {
         qtest_add_func("sigmastar-i6c/boot/rom-mode", test_rom_mode);
         qtest_add_func("sigmastar-i6c/boot/kernel-entry", test_kernel_entry);

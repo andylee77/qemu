@@ -1039,8 +1039,11 @@ static void i6c_init(MachineState *machine)
     s->binfo.loader_start = I6C_DRAM_BASE;
     s->binfo.ram_size = machine->ram_size;
     if (machine->kernel_filename) {
-        /* The vendor U-Boot enters the kernel in Secure SVC */
-        s->binfo.secure_boot = true;
+        /*
+         * The vendor U-Boot enters the kernel in Secure SVC. The qtest
+         * accelerator keeps AArch64, which has no such entry.
+         */
+        s->binfo.secure_boot = !qtest_enabled();
         s->binfo.board_setup_addr = I6C_IMI_BASE;
         s->binfo.write_board_setup = i6c_write_ipl_state;
     } else if (machine->firmware) {
