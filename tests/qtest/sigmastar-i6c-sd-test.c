@@ -18,9 +18,10 @@
  * reads high and a command ends with CMD_NORSP and ERR_STS.
  *
  * A long job goes on after the write that starts it, up to its DATA_END;
- * a reset, a new job and a migration may come in the middle. One that runs
- * past the card's end, an ADMA table with no last entry in its 128 and a
- * job of over 65535 blocks end with the data timeout.
+ * a reset, a new job and a migration may come in the middle. One whose card
+ * is taken out, one that runs past the card's end, an ADMA table with no
+ * last entry in its 128 and a job of over 65535 blocks end with the data
+ * timeout.
  */
 
 #include "qemu/osdep.h"
@@ -54,6 +55,7 @@
 #define EV_CMD_END          0x02
 #define EV_ERR_STS          0x04
 #define EV_BUSY_END         0x10
+#define EV_CARD_CHANGE      0x40
 #define CTL_RSP_EN          0x0002
 #define CTL_CMD_EN          0x0004
 #define CTL_DTRX_EN         0x0008
@@ -485,6 +487,48 @@ static void test_card_end(void)
     qtest_quit(qts);
 }
 
+/* The card is taken out while a long job runs */
+static void test_eject(void)
+{
+    for (int write = 0; write < 2; write++) {
+        QTestState *qts = sd_start(true);
+
+        sd_card_up(qts);
+        if (write) {
+            /* The bytes the card has there already */
+            g_autofree uint8_t *data = g_malloc(LONG_LEN);
+
+            for (int i = 0; i < LONG_LEN; i++) {
+                data[i] = (LONG_FIRST + i / BLK) * 7 + i % BLK;
+            }
+            qtest_memwrite(qts, DRAM + BUF, data, LONG_LEN);
+            sd_dma(qts, BUF, LONG_LEN, LONG_BLOCKS);
+            g_assert_cmphex(sd_job_start(qts, 25, LONG_FIRST * BLK, 5,
+                                         CTL_DTRX_EN | CTL_JOB_DIR), ==,
+                            EV_CMD_END);
+            g_assert_true(sd_running(qts));
+        } else {
+            long_read_start(qts);
+        }
+        qtest_qmp_assert_success(qts, "{ 'execute': 'eject', 'arguments': "
+                                 "{ 'device': 'sd0', 'force': true } }");
+        g_assert_cmphex(qtest_readw(qts, CDZ_PAD) & 1, ==, 1);
+        qtest_writew(qts, FCIE(MIE_EVENT), EV_CARD_CHANGE);
+        g_assert_cmphex(sd_job_wait(qts), ==, EV_DATA_END | EV_ERR_STS);
+        g_assert_cmphex(sd_error(qts), ==, write ? STS_DAT_WR_TOUT :
+                                                   STS_DAT_RD_TOUT);
+        if (!write) {
+            /* Nothing that the card did not send */
+            g_assert_cmphex(qtest_readb(qts, DRAM + BUF + LONG_LEN - 1), ==,
+                            0xee);
+        }
+        g_assert_cmphex(sd_job(qts, 12, 0, 5, 0), ==,
+                        EV_CMD_END | EV_ERR_STS);
+        g_assert_cmphex(sd_error(qts), ==, STS_CMD_NORSP);
+        qtest_quit(qts);
+    }
+}
+
 /* DMA_LEN 0 takes the length from the blocks; a table ends at its last */
 static void test_lengths(void)
 {
@@ -606,6 +650,7 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/sd/write-stop", test_write_stop);
     qtest_add_func("sigmastar-i6c/sd/long", test_long);
     qtest_add_func("sigmastar-i6c/sd/migrate", test_migrate);
+    qtest_add_func("sigmastar-i6c/sd/eject", test_eject);
     qtest_add_func("sigmastar-i6c/sd/card-end", test_card_end);
     qtest_add_func("sigmastar-i6c/sd/lengths", test_lengths);
     qtest_add_func("sigmastar-i6c/sd/job-max", test_job_max);

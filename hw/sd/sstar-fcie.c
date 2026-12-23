@@ -49,9 +49,10 @@
  *  - ADMA_MAX, the table's entries: the 128 the vendor's Linux driver
  *    allocates and gives the MMC core as its segment limit.
  * A job past either, one the card has no more data or room for (its end
- * passed, the card taken out), and a table with no last entry end with the
- * data timeout of their direction, ERR_STS and DATA_END. What the chip does
- * past the two bounds is not confirmed on silicon.
+ * passed, or the card taken out before or while the job runs), and a table
+ * with no last entry end with the data timeout of their direction, ERR_STS
+ * and DATA_END. What the chip does past the two bounds is not confirmed on
+ * silicon.
  *
  * The job keeps the address and length it started with. It is given up,
  * with no DATA_END, by a write of SD_CTL with JOB_START clear or by the
@@ -282,8 +283,10 @@ static bool fcie_block(SStarFcieState *s, uint32_t *moved)
         return false;
     }
     n = MIN(n, s->card_left);
-    if (!n || !(s->to_card ? sdbus_receive_ready(&s->sdbus) :
-                             sdbus_data_ready(&s->sdbus))) {
+    /* A card taken out while it sent or took data still says it is ready */
+    if (!n || !sdbus_get_inserted(&s->sdbus) ||
+        !(s->to_card ? sdbus_receive_ready(&s->sdbus) :
+                       sdbus_data_ready(&s->sdbus))) {
         return false;
     }
     s->seg_addr += n;
