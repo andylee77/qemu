@@ -663,6 +663,153 @@ static void test_two_sources(void)
     g_assert_cmpmem(own, len, want, n);
 }
 
+/* The scaler's output ports, and what makes frames for them */
+#define PORT(p, r)          REG(0x1253 + (p), (r))
+#define RING_MARK           0x8000      /* reg 0x00: the port is the ring */
+#define RING_LINES          16
+#define FRAME_NS            33333333LL
+
+/* Port @p at W by H, its luma and chroma at @y and @c; block 2 at @end */
+static void scl_port(QTestState *qts, int p, uint16_t ctrl, uint32_t y,
+                     uint32_t c, uint32_t end)
+{
+    uint32_t addr[] = { y, c, end };
+
+    for (int k = 0; k < 3; k++) {
+        int r = k * 0x20;
+
+        qtest_writew(qts, PORT(p, r + 0x02), W / 16);
+        qtest_writew(qts, PORT(p, r + 0x03), k ? H / 2 : H);
+        qtest_writew(qts, PORT(p, r + 0x05), W);
+        qtest_writew(qts, PORT(p, r + 0x06), addr[k] >> 4 & 0xffff);
+        qtest_writew(qts, PORT(p, r + 0x07), addr[k] >> 20);
+        qtest_writew(qts, PORT(p, r + 0x00), k < 2 ? ctrl : 0);
+    }
+}
+
+/* The scaler's ring at SRC, @lines deep */
+static void scl_ring(QTestState *qts, int lines)
+{
+    scl_port(qts, 0, RING_MARK | 0x11, SRC, SRC + W * lines,
+             SRC + W * lines * 3 / 2);
+}
+
+static QTestState *scl_start(void)
+{
+    QTestState *qts = qtest_init("-machine ssc377d "
+                                 "-device image-sensor,model=gc4653,bus=i2c1");
+
+    qtest_irq_intercept_in(qts, "/machine/gic");
+    enc_bring_up(qts, 3, H);
+    qtest_writew(qts, REG(0x1308, 0x00), 0x8000);       /* the VIF */
+    qtest_writew(qts, REG(0x1302, 0x00), 1);            /* the ISP */
+    qtest_writew(qts, REG(0x1302, 0x03), 1);
+    return qts;
+}
+
+/* The first picture's stream, from the source at SRC */
+static uint32_t src_stream(QTestState *qts, uint8_t *out, uint32_t max)
+{
+    uint32_t len;
+
+    ring_cmd(qts, 0, 0, BS0, 0x10000, SRC, 0x31);
+    qtest_writel(qts, VPU(RING_WR), 1);
+    check_picture(qts, RESULT0, BS0, 0x31, 5, true);
+    len = qtest_readl(qts, DRAM + BASE + RESULT0 + 0x4c);
+    g_assert_cmpuint(len, <=, max);
+    qtest_memread(qts, DRAM + BASE + BS0, out, len);
+    end_irq(qts);
+    qtest_quit(qts);
+    return len;
+}
+
+/*
+ * The scaler's ring as the source: the frame reaches the encoder whole,
+ * from a ring of 16 lines too, and after a job has cleared the enables. The
+ * stream is a frame port's of that frame
+ */
+static void test_ring_source(void)
+{
+    static const int lines[] = { H, RING_LINES };
+    uint8_t want[8192], got[8192];
+    QTestState *qts = scl_start();
+    uint32_t len, n;
+
+    scl_port(qts, 0, 0x11, SRC, SRC + W * H, 0);
+    qtest_clock_step(qts, 101000000 + FRAME_NS);
+    len = src_stream(qts, want, sizeof(want));
+    for (int i = 0; i < ARRAY_SIZE(lines); i++) {
+        qts = scl_start();
+        scl_ring(qts, lines[i]);
+        qtest_clock_step(qts, 101000000 + FRAME_NS);
+        qtest_writew(qts, PORT(0, 0x00), RING_MARK);
+        qtest_writew(qts, PORT(0, 0x20), RING_MARK);
+        n = src_stream(qts, got, sizeof(got));
+        g_assert_cmpmem(got, n, want, len);
+    }
+}
+
+/* What becomes of the ring at SRC before the guest's picture is there */
+enum { NO_RING, RING_IDLE, RING_OFF, RING_TO_FRAME, RING_MOVED, RING_RESET,
+       RING_WAYS };
+
+static uint32_t own_stream(int way, int lines, uint8_t *out, uint32_t max)
+{
+    QTestState *qts = scl_start();
+
+    if (way != NO_RING) {
+        scl_ring(qts, lines);
+    }
+    qtest_clock_step(qts, 101000000 + FRAME_NS);
+    switch (way) {
+    case RING_IDLE:
+        /* a job without a buffer: the enables go, the ring's mark stays */
+        qtest_writew(qts, PORT(0, 0x00), RING_MARK);
+        qtest_writew(qts, PORT(0, 0x20), RING_MARK);
+        break;
+    case RING_OFF:
+        qtest_writew(qts, PORT(0, 0x00), 0);
+        qtest_writew(qts, PORT(0, 0x20), 0);
+        break;
+    case RING_TO_FRAME:
+        scl_port(qts, 0, 0x11, SRC, SRC + W * H, 0);
+        qtest_clock_step(qts, FRAME_NS);
+        qtest_writew(qts, PORT(0, 0x00), 0);
+        qtest_writew(qts, PORT(0, 0x20), 0);
+        break;
+    case RING_MOVED:
+        scl_port(qts, 0, RING_MARK | 0x11, CASC, CASC + W * lines, 0);
+        break;
+    case RING_RESET:
+        qtest_system_reset(qts);
+        enc_bring_up(qts, 3, H);
+        break;
+    }
+    qtest_clock_step(qts, FRAME_NS);
+    qtest_memset(qts, DRAM + SRC, 200, W * H);
+    qtest_memset(qts, DRAM + SRC + W * H, 128, W * H / 2);
+    return src_stream(qts, out, max);
+}
+
+/*
+ * The guest's own picture where the scaler's ring once was is coded as it
+ * is in memory, whatever became of the ring
+ */
+static void test_ring_gone(void)
+{
+    uint8_t want[8192], got[8192];
+    uint32_t len = own_stream(NO_RING, H, want, sizeof(want));
+
+    for (int way = NO_RING + 1; way < RING_WAYS; way++) {
+        for (int lines = RING_LINES; lines <= H; lines += H - RING_LINES) {
+            uint32_t n = own_stream(way, lines, got, sizeof(got));
+
+            g_test_message("way %d, %d lines: %u bytes", way, lines, n);
+            g_assert_cmpmem(got, n, want, len);
+        }
+    }
+}
+
 /* The H.265 NAL unit types in @len bytes of Annex B at MIU @bs, in order */
 static int hevc_nal_types(QTestState *qts, uint32_t bs, uint32_t len,
                           uint8_t *types, int max)
@@ -940,6 +1087,8 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/vpu/reset", test_reset);
     qtest_add_func("/sigmastar-i6c/vpu/cascade", test_cascade);
     qtest_add_func("/sigmastar-i6c/vpu/two_sources", test_two_sources);
+    qtest_add_func("/sigmastar-i6c/vpu/ring_source", test_ring_source);
+    qtest_add_func("/sigmastar-i6c/vpu/ring_gone", test_ring_gone);
     qtest_add_func("/sigmastar-i6c/vpu/hevc", test_hevc);
     qtest_add_func("/sigmastar-i6c/vpu/hevc_crop", test_hevc_crop);
 #ifdef HAVE_LIBAVCODEC

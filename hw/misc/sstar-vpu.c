@@ -942,7 +942,8 @@ static void vpu_save_for_next(SStarVpuState *s, const SStarVpuJob *j)
 
 /*
  * The source of an ENC_PIC: the picture of the instance it is cascaded
- * from, the scaler's ring frame, or the picture at the slot's addresses
+ * from, the scaler's ring frame while its ring holds that, or the picture
+ * at the slot's addresses
  */
 static bool vpu_source(SStarVpuState *s, SStarVpuJob *j)
 {

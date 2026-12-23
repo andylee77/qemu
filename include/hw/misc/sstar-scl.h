@@ -22,6 +22,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(SStarSclState, SSTAR_SCL)
 #define SSTAR_SCL_INSTANCES     4
 #define SSTAR_SCL_PORTS         4
 
+/* One plane of the ring as the scaler last filled it */
+typedef struct SStarSclRing {
+    uint64_t addr;
+    uint32_t pitch, width, lines;
+    uint32_t depth;             /* line y went to ring line y modulo this */
+} SStarSclRing;
+
 struct SStarSclState {
     /*< private >*/
     SysBusDevice parent_obj;
@@ -42,15 +49,16 @@ struct SStarSclState {
     uint64_t pending;           /* the 48 interrupt sources */
     uint64_t frames;            /* frames instance 0 has finished */
 
-    /* The ring port's last frame, NV12, and its luma ring's address */
+    /* The ring port's last frame, NV12, and where it went: luma, chroma */
     uint8_t *ring_pic;
     uint32_t ring_w, ring_h;
-    uint64_t ring_y;
+    SStarSclRing ring[2];
 };
 
 /*
  * The frame the scaler last put in its ring to the encoder, if the ring's
- * luma starts at @y_addr: NV12, *w by *h, until the next frame's end
+ * luma starts at @y_addr and the ring still holds that frame's last lines:
+ * NV12, *w by *h, until the next frame's end
  */
 bool sstar_scl_ring_picture(SStarSclState *s, uint64_t y_addr, uint32_t *w,
                             uint32_t *h, const uint8_t **pic);

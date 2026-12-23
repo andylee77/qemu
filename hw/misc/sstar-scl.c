@@ -77,8 +77,10 @@
  * up holding the frame's final lines and no byte lands past the ring's
  * end. The complete frame is also stored; when an encoder job names the
  * ring's base as its source, sstar_scl_ring_picture() hands over that
- * stored frame, whatever the ring's depth. That hand-over is not
- * confirmed on silicon.
+ * stored frame, whatever the ring's depth, as long as the ring in memory
+ * holds the frame's final lines. Once anything else has been written there
+ * (the port may be off, moved or a frame port by then), the encoder reads
+ * the memory as it is. That hand-over is not confirmed on silicon.
  */
 
 #include "qemu/osdep.h"
@@ -235,14 +237,21 @@ static void scl_put(SStarSclState *s, uint64_t addr, uint32_t pitch,
 
 /*
  * @lines of a plane into a ring of the lines that fit below @end (none: the
- * whole plane), line y at ring line y modulo its depth
+ * whole plane), line y at ring line y modulo its depth. @r is that place
  */
-static void scl_put_ring(SStarSclState *s, uint64_t addr, uint64_t end,
-                         uint32_t pitch, const uint8_t *p, uint32_t stride,
-                         uint32_t width, uint32_t lines)
+static void scl_put_ring(SStarSclState *s, SStarSclRing *r, uint64_t addr,
+                         uint64_t end, uint32_t pitch, const uint8_t *p,
+                         uint32_t stride, uint32_t width, uint32_t lines)
 {
     uint64_t depth = end > addr ? (end - addr) / pitch : lines;
 
+    *r = (SStarSclRing) {
+        .addr = addr,
+        .pitch = pitch,
+        .width = width,
+        .lines = lines,
+        .depth = MIN(depth, lines),
+    };
     if (depth >= lines) {
         scl_put(s, addr, pitch, p, stride, width, lines);
         return;
@@ -253,8 +262,32 @@ static void scl_put_ring(SStarSclState *s, uint64_t addr, uint64_t end,
     }
 }
 
+/* Ring plane @r in memory still has the last lines of the plane @p */
+static bool scl_ring_holds(SStarSclState *s, const SStarSclRing *r,
+                           const uint8_t *p, uint32_t stride)
+{
+    g_autofree uint8_t *row = g_malloc(r->width);
+
+    for (uint32_t y = r->lines - r->depth; y < r->lines; y++) {
+        sstar_miu_read(&s->miu_as, r->addr + (hwaddr)(y % r->depth) * r->pitch,
+                       row, r->width);
+        if (memcmp(row, p + (size_t)y * stride, r->width)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void scl_drop_ring(SStarSclState *s)
+{
+    g_free(s->ring_pic);
+    s->ring_pic = NULL;
+    s->ring_w = s->ring_h = 0;
+    memset(s->ring, 0, sizeof(s->ring));
+}
+
 /* The ring port's frame, kept whole for the encoder */
-static void scl_keep_ring(SStarSclState *s, uint64_t ya, const uint8_t *luma,
+static void scl_keep_ring(SStarSclState *s, const uint8_t *luma,
                           const uint8_t *uv, uint32_t w, uint32_t h)
 {
     size_t n = (size_t)w * h;
@@ -267,13 +300,17 @@ static void scl_keep_ring(SStarSclState *s, uint64_t ya, const uint8_t *luma,
     }
     memcpy(s->ring_pic, luma, n);
     memcpy(s->ring_pic + n, uv, n / 2);
-    s->ring_y = ya;
+    memset(s->ring, 0, sizeof(s->ring));
 }
 
 bool sstar_scl_ring_picture(SStarSclState *s, uint64_t y_addr, uint32_t *w,
                             uint32_t *h, const uint8_t **pic)
 {
-    if (!s->ring_pic || s->ring_y != y_addr) {
+    if (!s->ring_pic || s->ring[0].addr != y_addr || !s->ring[0].depth ||
+        !scl_ring_holds(s, &s->ring[0], s->ring_pic, s->ring_w) ||
+        !scl_ring_holds(s, &s->ring[1],
+                        s->ring_pic + (size_t)s->ring_w * s->ring_h,
+                        s->ring_w)) {
         return false;
     }
     *w = s->ring_w;
@@ -316,22 +353,27 @@ static void scl_output(SStarSclState *s)
         image_sensor_render_planes(sensor, sensor->frame, yw, yl, luma, uv);
         trace_sstar_scl_output(port, yw, yl, ya);
         if (!scl_port_is_ring(s, port)) {
+            if (ya == s->ring[0].addr) {
+                scl_drop_ring(s);       /* a frame port where the ring was */
+            }
             scl_put(s, ya, yp, luma, yw, yw, yl);
             if (scl_block(s, port, 1, &ca, &cp, &cw, &cl)) {
                 scl_put(s, ca, cp, uv, yw, MIN(cw, yw), MIN(cl, yl / 2));
             }
             continue;
         }
-        scl_keep_ring(s, ya, luma, uv, yw, yl);
+        scl_keep_ring(s, luma, uv, yw, yl);
         if (scl_block(s, port, 1, &ca, &cp, &cw, &cl)) {
-            scl_put_ring(s, ya, scl_ring_end(s, port, 0, ya, ca), yp, luma,
+            scl_put_ring(s, &s->ring[0], ya,
+                         scl_ring_end(s, port, 0, ya, ca), yp, luma,
                          yw, yw, yl);
-            scl_put_ring(s, ca,
+            scl_put_ring(s, &s->ring[1], ca,
                          scl_ring_end(s, port, 1, ca,
                                       scl_block_addr(s, port, 2)),
                          cp, uv, yw, MIN(cw, yw), MIN(cl, yl / 2));
         } else {
-            scl_put_ring(s, ya, scl_ring_end(s, port, 0, ya, 0), yp, luma,
+            scl_put_ring(s, &s->ring[0], ya,
+                         scl_ring_end(s, port, 0, ya, 0), yp, luma,
                          yw, yw, yl);
         }
     }
@@ -465,10 +507,7 @@ static void scl_reset_hold(Object *obj, ResetType type)
     memset(s->regs, 0, sizeof(s->regs));
     s->pending = 0;
     s->frames = 0;
-    g_free(s->ring_pic);
-    s->ring_pic = NULL;
-    s->ring_w = s->ring_h = 0;
-    s->ring_y = 0;
+    scl_drop_ring(s);
     /* not confirmed on silicon: everything masked, the locks all ones */
     for (int i = 0; i < SSTAR_SCL_INSTANCES; i++) {
         s->regs[BANK_TOP][top_mask_reg[i]] = 0x00ff;
@@ -522,6 +561,7 @@ static int scl_post_load(void *opaque, int version_id)
 {
     SStarSclState *s = opaque;
 
+    scl_drop_ring(s);
     return s->pending >> 48 ? -EINVAL : 0;      /* 48 sources */
 }
 
