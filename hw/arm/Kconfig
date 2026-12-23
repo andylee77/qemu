@@ -765,6 +765,8 @@ config SIGMASTAR_I6C
     default y
     depends on TCG && AARCH64
     select ARM_GIC
+    select IMAGE_SENSOR
+    select OR_IRQ
     select SERIAL_MM
     select SSTAR_AESDMA
     select SSTAR_BACH
@@ -780,13 +782,11 @@ config SIGMASTAR_I6C
     select SSTAR_MIIC
     select SSTAR_MIU_MMU
     select SSTAR_RIU
-    select IMAGE_SENSOR
-    select OR_IRQ
     select SSTAR_RTCPWC
     select SSTAR_SCL
-    select SSTAR_URDMA
     select SSTAR_TIMER
     select SSTAR_UHC
+    select SSTAR_URDMA
     select SSTAR_VIF
     select SSTAR_VPU
     select UNIMP
