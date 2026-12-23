@@ -11,9 +11,11 @@
  * CPU1's write starts after CPU0's two adjacent stores, so UIER must end
  * at 0x17: at 0x15 the driver's console transmits no more. A T41NQ ends at
  * the older value in 2 of 1.2 million rounds (from userspace, interrupts
- * on). The host can always delay a vCPU thread between the stores, so a few
- * percent may fail here; what must not happen is TCG leaving the block to
- * redo the UIER store, which delays it by microseconds each time.
+ * on). The host can always delay a vCPU thread between the stores, and how
+ * often it does is the host's: from a few rounds to a third of them, with
+ * the same binary. So order/ prints its count and has no limit. What must
+ * not happen is TCG leaving the block to redo the UIER store, which delays
+ * it by microseconds each time: no-recompile/ fails on that.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -150,7 +152,6 @@ static void test_ier_order(const void *machine)
 
     g_test_message("%u of %u rounds left UIER at the older write", bad,
                    ROUNDS);
-    g_assert_cmpuint(bad, <, ROUNDS / 20);
     unlink(img);
 }
 
