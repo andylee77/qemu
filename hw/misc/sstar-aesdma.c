@@ -3,6 +3,10 @@
  *
  * Copyright (c) 2026 andylee77 <andylee77@users.noreply.github.com>
  *
+ * sha1_block() and sha256_block() are adapted from
+ * hw/misc/ingenic-hash.c:
+ * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
