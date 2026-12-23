@@ -182,6 +182,11 @@ static void test_migrate(void)
     unlink(path);
 }
 
+/*
+ * A T41's frame, as polled on a T41NQ (gc4023) and a T41LQ (gc5603), both
+ * at 30 fps: the driver's handler finds the core's bits in seven steps and
+ * the VIC's in two
+ */
 #define T41_SIZE        (2560 << 16 | 1440)
 #define T41_FIRST       (135 * MS)
 #define T41_FRAME       (50 * MS)       /* fps=20 */
@@ -189,6 +194,10 @@ static void test_migrate(void)
 #define T41_B           0x400a0         /* its modules' done */
 #define T41_C           0x400b0         /* its DMAs' */
 #define T41_VIC         0x80000
+#define T41_AE          (1u << 4 | 1u << 5)
+#define T41_LCE         (1u << 8)       /* on at reset */
+#define T41_START       (1u << 20)
+#define T41_STEP_WAIT   (2 * MS)
 
 static QTestState *t41_start(const char *args)
 {
@@ -208,7 +217,7 @@ static QTestState *t41_start(const char *args)
     qtest_writel(qts, ISP + 0x1902c, AE_BUF);
     qtest_writel(qts, ISP + 0x1903c, AE_BUF + 0x1000);
     qtest_writel(qts, ISP + 0x19000, 1);
-    /* channel 0, 64x64 */
+    /* channel 0, 64x64, one buffer */
     qtest_writel(qts, ISP + 0xf0100, 64 << 16 | 64);
     qtest_writel(qts, ISP + 0xf012c, 64 << 16 | 64);
     qtest_writel(qts, ISP + 0xf0180, 64);
@@ -226,8 +235,18 @@ static QTestState *t41_start(const char *args)
     return qts;
 }
 
+/* The buffer again, its done read */
+static void t41_push(QTestState *qts)
+{
+    qtest_readl(qts, ISP + 0xf0174);
+    qtest_readl(qts, ISP + 0xf018c);
+    qtest_writel(qts, ISP + 0xf016c, BUF);
+    qtest_writel(qts, ISP + 0xf0184, BUF + 0x1000);
+}
+
 typedef struct T41Step {
     uint32_t a, b, c, vic;
+    int64_t at;
 } T41Step;
 
 /* A word's status, acknowledged as the driver does */
@@ -249,6 +268,114 @@ static bool t41_serve(QTestState *qts, T41Step *st)
     return st->a || st->b || st->c || st->vic;
 }
 
+/* Serves for @ns, looking every 10 us; what each look that found bits had */
+static unsigned t41_run(QTestState *qts, int64_t ns, T41Step *st, unsigned max)
+{
+    unsigned n = 0;
+
+    for (int64_t t = 0; t < ns; t += 10 * US) {
+        g_assert_cmpuint(n, <, max);
+        if (t41_serve(qts, &st[n])) {
+            st[n++].at = t;
+        }
+        qtest_clock_step(qts, 10 * US);
+    }
+    return n;
+}
+
+static T41Step t41_all(const T41Step *st, unsigned n)
+{
+    T41Step all = { 0 };
+
+    for (unsigned i = 0; i < n; i++) {
+        all.a |= st[i].a;
+        all.b |= st[i].b;
+        all.c |= st[i].c;
+        all.vic |= st[i].vic;
+    }
+    return all;
+}
+
+static void t41_check(const T41Step *st, unsigned n)
+{
+    static const T41Step want[] = {
+        { .a = T41_AE },
+        { .b = 0x3800013e, .vic = 1 },
+        { .a = T41_LCE, .b = 0x4403fec0, .c = 0xd },
+        { .a = 1, .b = 0x82fc0000 & 0x7effffff },
+        { .vic = 1 << 4 },
+        { .b = 1 },
+        { .a = T41_START },
+    };
+
+    for (unsigned i = 0; i < n; i++) {
+        g_assert_cmphex(st[i].a, ==, want[i].a);
+        g_assert_cmphex(st[i].b, ==, want[i].b);
+        g_assert_cmphex(st[i].c, ==, want[i].c);
+        g_assert_cmphex(st[i].vic, ==, want[i].vic);
+    }
+    /* the frame done some 0.6 ms on, its last bits before the next's start */
+    g_assert_cmpint(st[1].at - st[0].at, >, 500 * US);
+    g_assert_cmpint(st[1].at - st[0].at, <, 1000 * US);
+    g_assert_cmpint(st[3].at - st[1].at, <, 400 * US);
+}
+
+static void test_t41_steps(void)
+{
+    QTestState *qts = t41_start("");
+    T41Step st[16];
+
+    /* the first frame's starts come with it: none came before */
+    t41_push(qts);
+    qtest_clock_step(qts, T41_FIRST);
+    g_assert_true(t41_serve(qts, &st[0]));
+    g_assert_cmphex(st[0].a, ==, T41_AE | T41_START);
+    g_assert_cmphex(st[0].b, ==, 1);
+    g_assert_cmphex(st[0].vic, ==, 1 << 4);
+    t41_run(qts, T41_FRAME - 20 * US, st, ARRAY_SIZE(st));
+
+    for (int f = 0; f < 3; f++) {
+        t41_push(qts);
+        t41_check(st, t41_run(qts, T41_FRAME, st, ARRAY_SIZE(st)));
+    }
+    qtest_quit(qts);
+}
+
+/* A step waits for the last one to be served, but not for ever */
+static void test_t41_unserved(void)
+{
+    QTestState *qts = t41_start("");
+    T41Step st, last[16];
+
+    qtest_clock_step(qts, T41_FIRST);
+    t41_run(qts, T41_FRAME - 10 * US, last, ARRAY_SIZE(last));
+    qtest_clock_step(qts, 100 * US);
+    g_assert_cmphex(qtest_readl(qts, ISP + T41_A + 8), ==, T41_AE);
+    qtest_clock_step(qts, MS);
+    g_assert_cmphex(qtest_readl(qts, ISP + T41_VIC + 0x1e0), ==, 0);
+    /* seven waits, and the sensor's blanking */
+    qtest_clock_step(qts, 7 * T41_STEP_WAIT + 14 * MS);
+    g_assert_true(t41_serve(qts, &st));
+    g_assert_cmphex(st.a, ==, T41_AE | T41_LCE | T41_START);
+    g_assert_cmphex(st.b, ==, 0x7effffff);
+    g_assert_cmphex(st.c, ==, 0xd);
+    g_assert_cmphex(st.vic, ==, 0x11);
+    qtest_quit(qts);
+}
+
+/* A VIC stopped in a frame's steps raises no more of them */
+static void test_t41_stop(void)
+{
+    QTestState *qts = t41_start("");
+    T41Step st[16];
+
+    qtest_clock_step(qts, T41_FIRST);
+    g_assert_true(t41_serve(qts, &st[0]));
+    qtest_writel(qts, ISP + T41_VIC, 1 << 1);           /* reset */
+    g_assert_cmpuint(t41_run(qts, 15 * MS, st, ARRAY_SIZE(st)), ==, 0);
+    qtest_quit(qts);
+}
+
 /*
  * The handler of one frame still at work in the next's passes, when the
  * BQL is out: its acknowledgements of the modules' and DMAs' words take
@@ -258,7 +385,7 @@ static void test_ack_in_pass(const void *data)
 {
     bool t41 = data;
     QTestState *qts;
-    T41Step st;
+    T41Step st, run[16];
     QDict *rsp;
 
     if (t41) {
@@ -290,12 +417,53 @@ static void test_ack_in_pass(const void *data)
     qobject_unref(rsp);
     t41_serve(qts, &st);
     if (t41) {
+        /* the last frame's are gone, its own are to come */
+        g_assert_cmphex(st.b, ==, 0);
+        g_assert_cmphex(st.c, ==, 0);
+        st = t41_all(run, t41_run(qts, 20 * MS, run, ARRAY_SIZE(run)));
         g_assert_cmphex(st.b, ==, 0x7effffff);
         g_assert_cmphex(st.c, ==, 0xd);
     } else {
         g_assert_cmphex(st.b, ==, 1u << 25 | 1u << 27 | 1u << 29);
     }
     qtest_quit(qts);
+}
+
+/* Saved between two steps: the loading QEMU goes on with the next */
+static void test_t41_migrate(void)
+{
+    g_autofree char *path = g_strdup_printf("%s/ingenic-isp-irq-t41-%d.state",
+                                            g_get_tmp_dir(), getpid());
+    g_autofree char *uri = g_strdup_printf("file:%s", path);
+    QTestState *src = t41_start(""), *dst;
+    T41Step st[16], all;
+    unsigned n;
+
+    qtest_clock_step(src, T41_FIRST);
+    g_assert_true(t41_serve(src, st));
+    qtest_qmp_assert_success(src, "{ 'execute': 'stop' }");
+    qtest_qmp_assert_success(src, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': %s } }", uri);
+    wait_status(src, "query-migrate", "active");
+
+    dst = qtest_initf("-machine ingenic-t41 -device image-sensor,"
+                      "model=gc4023,bus=i2c0,fps=20 -incoming %s", uri);
+    wait_status(dst, "query-status", "inmigrate");
+    qtest_qmp_assert_success(dst, "{ 'execute': 'cont' }");
+    /* qtest's clock starts at 0 again */
+    qtest_clock_step(dst, T41_FIRST);
+    g_assert_false(t41_serve(dst, st));
+    n = t41_run(dst, 15 * MS, st, ARRAY_SIZE(st));
+    g_assert_cmpuint(n, ==, 6);
+    all = t41_all(st, n);
+    g_assert_cmphex(all.a, ==, T41_LCE | T41_START);
+    g_assert_cmphex(all.b, ==, 0x7effffff);
+    g_assert_cmphex(all.c, ==, 0xd);
+    g_assert_cmphex(all.vic, ==, 0x11);
+
+    qtest_quit(dst);
+    qtest_quit(src);
+    unlink(path);
 }
 
 /*
@@ -321,6 +489,10 @@ int main(int argc, char **argv)
     qtest_add_func("/ingenic-isp-irq/t31/start", test_start);
     qtest_add_func("/ingenic-isp-irq/t31/end", test_end);
     qtest_add_func("/ingenic-isp-irq/t31/migrate", test_migrate);
+    qtest_add_func("/ingenic-isp-irq/t41/steps", test_t41_steps);
+    qtest_add_func("/ingenic-isp-irq/t41/unserved", test_t41_unserved);
+    qtest_add_func("/ingenic-isp-irq/t41/stop", test_t41_stop);
+    qtest_add_func("/ingenic-isp-irq/t41/migrate", test_t41_migrate);
     qtest_add_data_func("/ingenic-isp-irq/t41/ack-in-pass", (void *)true,
                         test_ack_in_pass);
     qtest_add_data_func("/ingenic-isp-irq/t40/ack-in-pass", NULL,

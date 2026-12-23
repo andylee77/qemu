@@ -1329,6 +1329,7 @@ static void test_t31_af(void)
 #define T41_ADR_HIST    (2 + 24 * 14)
 #define T41_ADR_END     0x2a8
 #define T41_SEC         1000000000LL
+#define T41_IRQ_NS      20000000        /* a frame's interrupts, after it */
 
 static void t41_wr(QTestState *qts, uint32_t off, uint32_t v)
 {
@@ -1406,7 +1407,7 @@ static QTestState *t41_start_on(const char *sensor)
     t41_wr(qts, 0xe000, 144 << 16 | 142);
     t41_wr(qts, 0xe004, 1);
     t41_wr(qts, 0x80000, 1);                    /* VIC start */
-    qtest_clock_step(qts, T41_SEC);
+    qtest_clock_step(qts, T41_SEC + T41_IRQ_NS);
     return qts;
 }
 
@@ -1539,6 +1540,7 @@ static void t41_awb_sums(const char *model, const char *props,
     t41_wr(qts, 0x1804c, 3);
     t41_wr(qts, 0x18000, 1);
     t41_wr(qts, 0x80000, 1);                    /* VIC start */
+    qtest_clock_step(qts, T41_IRQ_NS);
     t41_frame(qts);
     g_assert_cmphex(t41_rd(qts, T41_INT) & BIT(3), ==, BIT(3));
     idx = t41_rd(qts, 0x18050);
@@ -2364,7 +2366,7 @@ static void t41_wdr(const char *model, uint8_t addr)
     t41_wr(qts, 0x6030, 3);
     t41_wr(qts, 0x600c, BIT(4));
     t41_wr(qts, 0x80000, 1);                    /* VIC start */
-    qtest_clock_step(qts, T41_SEC);
+    qtest_clock_step(qts, T41_SEC + T41_IRQ_NS);
 
     g_assert_cmphex(t41_rd(qts, T41_INT) & BIT(11), ==, BIT(11));
     /* the hardware's index and address; 0x6030 stays as written */

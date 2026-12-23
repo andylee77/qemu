@@ -185,6 +185,8 @@ static QTestState *stream(void)
                  qtest_readl(qts, CPM_CIMCDR) & ~(1u << 27));
     wr(qts, 0x80, 640 << 16 | 360);
     wr(qts, VIC_CTRL, 1);
+    /* each frame's interrupts, none served, come within 20 ms after it */
+    qtest_clock_step(qts, 20 * SCALE_MS);
     return qts;
 }
 

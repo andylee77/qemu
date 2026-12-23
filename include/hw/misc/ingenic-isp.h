@@ -237,6 +237,16 @@ struct IngenicIspState {
     } raised[INGENIC_ISP_RAISED];
     unsigned raised_n;
     bool raising;                       /* isp_raise() takes effect */
+    /* T41: the last frame's interrupts, which rise in steps */
+    QEMUTimer *step_timer;
+    uint32_t step;                      /* the next one; past them: none */
+    uint32_t step_new[4];               /* the bits, core, modules, DMAs */
+    uint32_t step_bits[4];              /* and VIC: a new frame's, this one's */
+    int64_t frame_at, step_at;          /* the new frame's time, the step's */
+    int64_t step_line, step_blank;      /* its sensor's line and blanking */
+    int64_t served_at;                  /* the guest served the last then */
+    bool step_waits;                    /* or it waits for it to */
+    bool vic_started, core_started;     /* the next frame's starts have come */
     bool core_kicked;                   /* the driver lets it take the next */
     bool core_busy;                     /* took one whose end is unserved */
     uint32_t core_turn;                 /* the input whose turn it is */

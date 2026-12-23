@@ -33,7 +33,8 @@
 #define W               64
 #define H               32
 #define FRAME_NS        40000000        /* fps=25 */
-#define T41_FIRST_NS    135000000       /* a T41NQ's first frame */
+#define T41_FIRST_NS    150000000       /* a T41NQ's first frame, 135 ms */
+                                        /* on, and its interrupts */
 
 static QTestState *start(const char *sensors)
 {

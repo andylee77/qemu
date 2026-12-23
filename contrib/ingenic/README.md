@@ -591,6 +591,15 @@ the driver alone: no T33 or T32 Pro has been measured for it, and 0xa20c
 (the buffers less one) and 0xa208 (the sums' right shift) are taken to
 work as the T41's 0xc28c and 0xc284 do (`ingenic-isp-stats-test`).
 
+A T41's frame raises its interrupts in steps, two of the VIC (`isp-w02`)
+and seven of the core (`isp-m0`), as a T41LQ counts them; a T41NQ counts
+7.65 of the core. Each step waits up to 2 ms for the guest to serve the
+last one, so a guest slower than the part counts most of them (6.0 to 6.5
+of the core on a host that keeps up, 4 on one that does not), and a
+frame's buffers are handed over a few milliseconds after they are filled.
+The other parts' cores raise a frame's bits together, a T31's in three
+goes (`ingenic-isp-irq-test`).
+
 The encoders behind them:
 
 | SoC                       | Encoders                 | Output             |
