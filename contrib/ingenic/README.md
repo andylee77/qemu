@@ -2692,11 +2692,23 @@ The gc8613a's SigmaStar mode (0x0114 = 0x03 at a line length of 800) is
 looked up for the Infinity6C alone, so the Ingenic drivers' 4-lane mode,
 which writes the same 0x0114, keeps its own rate.
 
+The scaler writes no picture over 8192 pixels a side; its interrupts come
+all the same. An encoder channel cascaded from another codes the picture
+that one was given, as its command names it, and gets none if there is
+none. A saved machine goes on where it was: the encoders finish the
+picture in progress before the save, the video input, the command queues
+and the audio capture run on after the load, and every H.264 or H.265
+channel starts again with an IDR picture. A saved state that would take a
+device outside its buffers is refused.
+
 ### Its qtests
 
 `tests/qtest/sigmastar-i6c-*-test.c` check the machine's registers and
 engines with no firmware. `run-qtests.sh` runs them with the Ingenic ones
-(see [Building and testing](#building-and-testing)); one alone:
+(see [Building and testing](#building-and-testing)). In a build with
+libavcodec (`--enable-ingenic-vdec-avcodec`) the encoder's test also
+decodes its H.264 and H.265 pictures and compares them with their sources.
+One alone:
 
 ```sh
 QTEST_QEMU_BINARY=build/qemu-system-aarch64 \
