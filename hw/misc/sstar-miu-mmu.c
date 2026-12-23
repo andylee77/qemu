@@ -308,8 +308,10 @@ static void mmu_write(void *opaque, hwaddr addr, uint64_t value,
         if (v & IRQ_CLR_COLL) {
             s->regs[R_IRQ_FLAG] &= ~FLAG_COLL;
         }
-        if (v & IRQ_CLR_INV) {
+        if ((v & IRQ_CLR_INV) && (s->regs[R_IRQ_FLAG] & FLAG_INV)) {
             s->regs[R_IRQ_FLAG] &= ~FLAG_INV;
+            /* the CPU's next access to the same page is to be seen again */
+            mmu_flush_all(s);
         }
         /* The clear bits act once; the masks are kept */
         s->regs[reg] = ((old & ~lanes) | v) & (IRQ_MSK_COLL | IRQ_MSK_INV);

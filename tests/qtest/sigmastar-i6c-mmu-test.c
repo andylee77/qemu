@@ -20,6 +20,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
 #include "libqtest.h"
 
 #define RIU                 0x1F000000
@@ -229,6 +230,67 @@ static void test_replace(void)
     qtest_quit(qts);
 }
 
+#define OUT                 (DRAM + 0x00100000)
+#define DONE_MAGIC          0xc0de
+
+static const uint32_t again_code[] = {
+    0xe3004000, /* movw  r4, #0x0000 */
+    0xe3424010, /* movt  r4, #0x2010 */
+    0xe30b1200, /* movw  r1, #0xb200 */
+    0xe3411f2c, /* movt  r1, #0x1f2c               the MMU */
+    0xe3082000, /* movw  r2, #0x8000 */
+    0xe3462000, /* movt  r2, #0x6000               entry 1 */
+    0xe3a00010, /* mov   r0, #0x10 */
+    0xe1c100b0, /* strh  r0, [r1]                  CTRL: reset */
+    0xe3a00008, /* mov   r0, #8 */
+    0xe1c101b4, /* strh  r0, [r1, #0x14]           VPA_PASS */
+    0xe3a00001, /* mov   r0, #1 */
+    0xe1c100b0, /* strh  r0, [r1]                  CTRL: on */
+    0xe5920000, /* ldr   r0, [r2] */
+    0xe1d102b4, /* ldrh  r0, [r1, #0x24]           IRQ_FLAG */
+    0xe4840004, /* str   r0, [r4], #4 */
+    0xe3a00004, /* mov   r0, #4 */
+    0xe1c102b0, /* strh  r0, [r1, #0x20]           IRQ_CTRL: clear */
+    0xe1d102b4, /* ldrh  r0, [r1, #0x24] */
+    0xe4840004, /* str   r0, [r4], #4 */
+    0xe5920000, /* ldr   r0, [r2]                  the same page again */
+    0xe1d102b4, /* ldrh  r0, [r1, #0x24] */
+    0xe4840004, /* str   r0, [r4], #4 */
+    0xe30c00de, /* movw  r0, #0xc0de */
+    0xe4840004, /* str   r0, [r4], #4 */
+    0xeafffffe, /* 1: b  1b */
+};
+
+/*
+ * The CPU's own accesses, whose translations its TLB keeps: once the flag
+ * is cleared, an access to the page that raised it raises it again
+ */
+static void test_again(void)
+{
+    g_autofree char *path = NULL;
+    uint32_t code[ARRAY_SIZE(again_code)];
+    QTestState *qts;
+    int fd = g_file_open_tmp("sigmastar-i6c-mmu-XXXXXX", &path, NULL);
+
+    g_assert_cmpint(fd, >=, 0);
+    for (int i = 0; i < ARRAY_SIZE(code); i++) {
+        code[i] = cpu_to_le32(again_code[i]);
+    }
+    g_assert_cmpint(write(fd, code, sizeof(code)), ==, sizeof(code));
+    close(fd);
+    qts = qtest_initf("-machine ssc377d -accel tcg -bios %s", path);
+    for (int i = 0; i < 1000 && qtest_readl(qts, OUT + 12) != DONE_MAGIC;
+         i++) {
+        g_usleep(10000);
+    }
+    g_assert_cmphex(qtest_readl(qts, OUT + 12), ==, DONE_MAGIC);
+    g_assert_cmphex(qtest_readl(qts, OUT), ==, 0x100);
+    g_assert_cmphex(qtest_readl(qts, OUT + 4), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, OUT + 8), ==, 0x100);
+    qtest_quit(qts);
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -240,6 +302,9 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/mmu/off", test_off);
     qtest_add_func("/sigmastar-i6c/mmu/page_size", test_page_size);
     qtest_add_func("/sigmastar-i6c/mmu/replace", test_replace);
+    if (qtest_has_accel("tcg")) {
+        qtest_add_func("/sigmastar-i6c/mmu/again", test_again);
+    }
 
     return g_test_run();
 }
