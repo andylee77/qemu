@@ -25,6 +25,7 @@
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "sigmastar-i6c-migrate.h"
 
 #define RIU                 0x1F000000
 #define REG(bank, r)        (RIU + (bank) * 0x200 + (r) * 4)
@@ -373,6 +374,59 @@ static void test_dropped(void)
     qtest_quit(qts);
 }
 
+/*
+ * Saved while a picture is in progress: it is done before the save, and the
+ * loaded machine has its end and its stream, the same one twice
+ */
+static void test_migrate(void)
+{
+    QTestState *qts = jpe_start_big();
+    g_autofree uint8_t *want = NULL, *got = NULL;
+    uint32_t len;
+    char *file;
+
+    fire(qts, 0x0010);
+    g_assert_cmphex(wait_end(qts), ==, DONE);
+    len = get32(qts, RES_COUNT);
+    want = g_malloc(len);
+    got = g_malloc(len);
+    qtest_bufread(qts, DRAM + BIG_OUT, want, len);
+    qtest_memset(qts, DRAM + BIG_OUT, 0, len);
+
+    fire(qts, 0x0010);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'stop' }");
+    g_assert_cmphex(qtest_readw(qts, JPE(IRQ_STATUS)), ==, DONE);
+    file = i6c_save(qts);
+    qts = i6c_load(file, "-machine ssc377d", 0);
+    g_free(file);
+    g_assert_cmphex(qtest_readw(qts, JPE(IRQ_STATUS)), ==, DONE);
+    g_assert_cmpuint(get32(qts, RES_COUNT), ==, len);
+    qtest_bufread(qts, DRAM + BIG_OUT, got, len);
+    g_assert_cmpmem(got, len, want, len);
+
+    fire(qts, 0x0010);
+    g_assert_cmphex(wait_end(qts), ==, DONE);
+    qtest_quit(qts);
+}
+
+/* A status no machine saves is refused */
+static void test_bad_state(void)
+{
+    /* The last registers, then the two statuses */
+    static const uint8_t at[] = { 0x5a, 0x01, 0x5a, 0x02 };
+    static const uint8_t bad[] = { 0x00, 0x40 };
+    QTestState *qts = qtest_init("-machine ssc377d");
+    char *file;
+
+    qtest_writew(qts, JPE(0x7e), 0x5a01);
+    qtest_writew(qts, JPE(0x7f), 0x5a02);
+    file = i6c_save(qts);
+    i6c_patch(file, at, sizeof(at), sizeof(at), bad, sizeof(bad));
+    i6c_load_fails(file, "-machine ssc377d");
+    g_unlink(file);
+    g_free(file);
+}
+
 static void test_cmdq(void)
 {
     QTestState *qts = jpe_start();
@@ -418,6 +472,8 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/jpe/output_at_start",
                    test_output_at_start);
     qtest_add_func("/sigmastar-i6c/jpe/dropped", test_dropped);
+    qtest_add_func("/sigmastar-i6c/jpe/migrate", test_migrate);
+    qtest_add_func("/sigmastar-i6c/jpe/bad_state", test_bad_state);
     qtest_add_func("/sigmastar-i6c/jpe/cmdq", test_cmdq);
 
     return g_test_run();

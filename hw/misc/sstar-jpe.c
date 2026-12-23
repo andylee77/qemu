@@ -53,6 +53,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/aio-wait.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
@@ -64,6 +65,7 @@
 #include "hw/misc/ingenic-avpu.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
+#include "system/runstate.h"
 #include "trace.h"
 
 #define R_CTRL          0x00
@@ -320,6 +322,10 @@ static void jpe_fire(SStarJpeState *s)
 
     w -= MIN(w, extract32(s->regs[R_PAD], 0, 4));
     h -= MIN(h, extract32(s->regs[R_PAD], 4, 4));
+    if (!runstate_is_running()) {
+        s->busy = true;             /* jpe_vm_change() starts it */
+        return;
+    }
     trace_sstar_jpe_fire(w, h, fmt, jpe_addr(s, R_IN_Y),
                          jpe_addr(s, R_OUT_START));
     if (fmt != FMT_NV12 && fmt != FMT_NV21) {
@@ -495,6 +501,23 @@ static void jpe_init(Object *obj)
     qdev_init_gpio_out_named(DEVICE(obj), &s->trig, "trig", 1);
 }
 
+/*
+ * A stop waits for the picture in progress, so that it reaches RAM and its
+ * end the registers before either is saved. A picture that a stream says is
+ * in progress all the same is coded from its registers when the VM runs
+ */
+static void jpe_vm_change(void *opaque, bool running, RunState state)
+{
+    SStarJpeState *s = opaque;
+
+    if (!running) {
+        AIO_WAIT_WHILE(NULL, s->job);
+    } else if (s->busy && !s->job) {
+        s->busy = false;
+        jpe_fire(s);
+    }
+}
+
 static void jpe_realize(DeviceState *dev, Error **errp)
 {
     SStarJpeState *s = SSTAR_JPE(dev);
@@ -504,18 +527,14 @@ static void jpe_realize(DeviceState *dev, Error **errp)
         return;
     }
     address_space_init(&s->miu_as, s->miu, "sstar-jpe-miu");
+    qdev_add_vm_change_state_handler(dev, jpe_vm_change, NULL, s);
 }
 
-/* A picture in progress is coded again from its registers */
 static int jpe_post_load(void *opaque, int version_id)
 {
     SStarJpeState *s = opaque;
 
-    if (s->busy) {
-        s->busy = false;
-        jpe_fire(s);
-    }
-    return 0;
+    return (s->status | s->status2) & ~IRQ_BITS ? -EINVAL : 0;
 }
 
 static const VMStateDescription vmstate_sstar_jpe = {
