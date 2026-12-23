@@ -227,6 +227,7 @@ static void jpe_done(void *opaque, int ret)
     SStarJpeState *s = j->s;
     uint32_t len = j->out->len;
     uint32_t first, last, cycles;
+    uint16_t event = 0;
 
     s->job = NULL;
     if (j->gen != s->gen) {
@@ -259,13 +260,15 @@ static void jpe_done(void *opaque, int ret)
         s->regs[R_CYCLES] = cycles;
         s->regs[R_CYCLES + 1] = cycles >> 16;
         s->status |= IRQ_DONE;
-        s->status2 |= IRQ2_DONE;
+        event = IRQ2_DONE;
         trace_sstar_jpe_done(s->pictures, len, false);
     }
     jpe_record(s);
     jpe_job_free(j);
     jpe_update(s);
-    if (s->status2 & ~s->regs[R_IRQ_MASK2] & IRQ_BITS) {
+    s->status2 |= event;
+    /* this picture's event: one not cleared since an earlier has pulsed */
+    if (event & ~s->regs[R_IRQ_MASK2]) {
         qemu_irq_pulse(s->trig);
     }
 }

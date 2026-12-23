@@ -535,6 +535,44 @@ static void test_cmdq(void)
 }
 
 /*
+ * The trigger is a picture's own: one that overflows gives none, with the
+ * end of the picture before it still set in the status
+ */
+static void test_cmdq_overflow(void)
+{
+    QTestState *qts = jpe_start();
+    const uint64_t cmds[] = {
+        WAIT(1 << 0),
+        WRITE(FIELD(0x1126, DUMMY), 0x0001, 0),
+        WAIT(1 << 0),
+        WRITE(FIELD(0x1126, DUMMY), 0x0002, 0),
+    };
+
+    qtest_writew(qts, CMDQ4(0x60), 0x0100 | JPE0_TRIG);
+    cmdq_run(qts, cmds, ARRAY_SIZE(cmds));
+    fire(qts, 0x0010);
+    g_assert_cmphex(wait_end(qts), ==, DONE);
+    qtest_clock_step(qts, 1);
+    g_assert_cmphex(qtest_readw(qts, CMDQ4(DUMMY)), ==, 1);
+
+    qtest_writew(qts, JPE(IRQ_CLR), 0x1f);
+    set_addr(qts, OUT_END, OUT + ROOM);
+    qtest_writew(qts, JPE(CTRL), 0x0003);
+    g_assert_cmphex(wait_end(qts), ==, OFLOW);
+    qtest_clock_step(qts, 1);
+    g_assert_cmphex(qtest_readw(qts, CMDQ4(DUMMY)), ==, 1);
+
+    /* The next that is done has its own, the status never cleared */
+    qtest_writew(qts, JPE(IRQ_CLR), 0x1f);
+    set_addr(qts, OUT_END, OUT + OUT_SIZE - 16);
+    qtest_writew(qts, JPE(CTRL), 0x0003);
+    g_assert_cmphex(wait_end(qts), ==, DONE);
+    qtest_clock_step(qts, 1);
+    g_assert_cmphex(qtest_readw(qts, CMDQ4(DUMMY)), ==, 2);
+    qtest_quit(qts);
+}
+
+/*
  * A queue of 40 resets and starts of a large picture, each a copy of it:
  * the machine answers between them, not only when all are run
  */
@@ -576,6 +614,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/jpe/migrate", test_migrate);
     qtest_add_func("/sigmastar-i6c/jpe/bad_state", test_bad_state);
     qtest_add_func("/sigmastar-i6c/jpe/cmdq", test_cmdq);
+    qtest_add_func("/sigmastar-i6c/jpe/cmdq_overflow", test_cmdq_overflow);
     qtest_add_func("/sigmastar-i6c/jpe/cmdq_turns", test_cmdq_turns);
     qtest_add_func("/sigmastar-i6c/jpe/unmapped", test_unmapped);
 
