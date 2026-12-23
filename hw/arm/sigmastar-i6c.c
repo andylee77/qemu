@@ -58,6 +58,7 @@
 #include "qapi/error.h"
 #include "hw/arm/sigmastar-i6c.h"
 #include "hw/core/boards.h"
+#include "hw/core/generic-loader.h"
 #include "hw/core/loader.h"
 #include "hw/char/serial-mm.h"
 #include "hw/core/qdev-properties.h"
@@ -901,6 +902,17 @@ static void i6c_rom_enter(SigmaStarI6CMachineState *s)
     }
 }
 
+/* The generic loader may bring the code, and qtest runs none */
+static bool i6c_nothing_to_boot(SigmaStarI6CMachineState *s,
+                                MachineState *machine)
+{
+    bool many = false;
+
+    return !s->rom_boot && !machine->firmware && !machine->kernel_filename &&
+           !qtest_enabled() &&
+           !object_resolve_path_type("", TYPE_GENERIC_LOADER, &many) && !many;
+}
+
 static void i6c_reset(MachineState *machine, ResetType type)
 {
     SigmaStarI6CMachineState *s = SIGMASTAR_I6C_MACHINE(machine);
@@ -911,6 +923,10 @@ static void i6c_reset(MachineState *machine, ResetType type)
     }
     if (s->rom_boot || machine->firmware) {
         i6c_rom_enter(s);
+    }
+    if (i6c_nothing_to_boot(s, machine)) {
+        warn_report("boot ROM: nothing to boot; give a flash image with "
+                    "-drive if=mtd, or -kernel or -bios");
     }
 }
 

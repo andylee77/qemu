@@ -11,7 +11,7 @@
  * takes and refuses, and the state it starts software in, read by a few
  * instructions of the test's own under TCG: an image for the boot ROM's
  * place in Monitor mode with TIMER0 running, a kernel in Secure SVC with
- * what the IPL leaves.
+ * what the IPL leaves; and what it says with nothing to boot.
  */
 
 #include "qemu/osdep.h"
@@ -157,6 +157,43 @@ static void test_bios_kernel(void)
     unlink(path);
 }
 
+#ifndef _WIN32
+/* What QEMU has said on stderr, started with @args and @accel */
+static char *start_message(const char *accel, const char *args)
+{
+    g_autofree char *path = NULL;
+    char *err = NULL;
+    int fd = g_file_open_tmp("sigmastar-i6c-boot-XXXXXX", &path, NULL);
+    QTestState *qts;
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    qts = qtest_initf("-machine ssc377d -accel %s %s 2>%s", accel, args,
+                      path);
+    qtest_quit(qts);
+    g_assert_true(g_file_get_contents(path, &err, NULL, NULL));
+    unlink(path);
+    return err;
+}
+
+/* With nothing to boot it says so, unless a loader may bring the code */
+static void test_nothing(void)
+{
+    static const char loader[] = "-device loader,addr=0xa0000000,"
+                                 "data=0xeafffffe,data-len=4";
+    g_autofree char *two = g_strdup_printf("%s %s", loader, loader);
+    g_autofree char *none = start_message("tcg", "");
+    g_autofree char *one = start_message("tcg", loader);
+    g_autofree char *more = start_message("tcg", two);
+    g_autofree char *qtest = start_message("qtest", "");
+
+    g_assert_nonnull(strstr(none, "boot ROM: nothing to boot"));
+    g_assert_null(strstr(one, "nothing to boot"));
+    g_assert_null(strstr(more, "nothing to boot"));
+    g_assert_null(strstr(qtest, "nothing to boot"));
+}
+#endif
+
 static const uint32_t kernel_code[] = {
     0xe3004000, /* movw  r4, #0x0000 */
     0xe3424010, /* movt  r4, #0x2010 */
@@ -228,6 +265,9 @@ int main(int argc, char **argv)
     if (qtest_has_accel("tcg")) {
         qtest_add_func("sigmastar-i6c/boot/rom-mode", test_rom_mode);
         qtest_add_func("sigmastar-i6c/boot/kernel-entry", test_kernel_entry);
+#ifndef _WIN32
+        qtest_add_func("sigmastar-i6c/boot/nothing", test_nothing);
+#endif
     }
 
     return g_test_run();
