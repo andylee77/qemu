@@ -2694,9 +2694,17 @@ looked up for the Infinity6C alone, so the Ingenic drivers' 4-lane mode,
 which writes the same 0x0114, keeps its own rate.
 
 No overlay is drawn. A guest sets up its on-screen regions (raptor's
-timestamp, say) without an error, and the pictures come without them; the
-privacy cover is made by the same vendor module and was not tried. So a
-test of either has to look at a camera's picture, not at this machine's.
+timestamp, say) without an error, and the pictures come without them. The
+privacy cover is not drawn either: with it turned on, the guest reports
+privacy as on and the vendor module lists the cover region as attached,
+and both streams still show the whole picture. So a test of either has to
+look at a camera's picture, not at this machine's or at what the guest
+says.
+
+The guest's clock runs 0.4% fast (1.00405 measured over 100 s). QEMU's
+generic timer counts whole nanoseconds, so a tick of the 6 MHz counter is
+166 ns and not 166.67 (`gt_cntfrq_period_ns()` in `target/arm/cpu.c`). A
+stream of 25 frames a second measures 24.90 by the guest's own timestamps.
 
 The scaler writes no picture over 8192 pixels a side; its interrupts come
 all the same. An encoder channel cascaded from another codes the picture
