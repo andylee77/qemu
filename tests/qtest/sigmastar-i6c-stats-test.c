@@ -51,15 +51,17 @@
 #define MIIC_WDATA          0x02
 #define MIIC_FLAG           0x04
 #define GC4653_ADDR         0x29
+#define IMX_ADDR            0x1a
 
 #define MS                  1000000LL
 #define FRAME               33333333LL      /* 30 frames a second */
 
-static QTestState *stats_start(const char *sensor_opts)
+static QTestState *stats_start_model(const char *model,
+                                     const char *sensor_opts)
 {
     QTestState *qts = qtest_initf("-machine ssc377d "
-                                  "-device image-sensor,model=gc4653,"
-                                  "bus=i2c1%s", sensor_opts);
+                                  "-device image-sensor,model=%s,"
+                                  "bus=i2c1%s", model, sensor_opts);
 
     qtest_writew(qts, VIF(0x00), 0x8000);
     qtest_writew(qts, ISP(0x00), 1);
@@ -99,16 +101,22 @@ static QTestState *stats_start(const char *sensor_opts)
     return qts;
 }
 
+static QTestState *stats_start(const char *sensor_opts)
+{
+    return stats_start_model("gc4653", sensor_opts);
+}
+
 static void miic_step(QTestState *qts)
 {
     g_assert_cmphex(qtest_readw(qts, MIIC(MIIC_FLAG)) & 1, ==, 1);
     qtest_writew(qts, MIIC(MIIC_FLAG), 1);
 }
 
-/* One sensor register written, as its driver writes it */
-static void sensor_write(QTestState *qts, uint16_t reg, uint8_t val)
+/* One register of the sensor at @addr written, as its driver writes it */
+static void sensor_write_at(QTestState *qts, uint8_t addr, uint16_t reg,
+                            uint8_t val)
 {
-    const uint8_t bytes[] = { GC4653_ADDR << 1, reg >> 8, reg & 0xff, val };
+    const uint8_t bytes[] = { addr << 1, reg >> 8, reg & 0xff, val };
 
     qtest_writeb(qts, MIIC(MIIC_CMD), 1);
     miic_step(qts);
@@ -119,6 +127,11 @@ static void sensor_write(QTestState *qts, uint16_t reg, uint8_t val)
     }
     qtest_writeb(qts, MIIC(MIIC_CMD) + 1, 1);
     miic_step(qts);
+}
+
+static void sensor_write(QTestState *qts, uint16_t reg, uint8_t val)
+{
+    sensor_write_at(qts, GC4653_ADDR, reg, val);
 }
 
 /* The integration time in lines, the gain in 1/64ths, then frames to land */
@@ -234,6 +247,50 @@ static void test_exposure(void)
     qtest_quit(qts);
 }
 
+/*
+ * The IMX335's and the IMX415's gain code past its range: the picture is at
+ * the full scale, as at the highest gain, and does not wrap to black
+ */
+static void test_gain_limit(void)
+{
+    static const struct {
+        const char *model;
+        uint16_t reg, max;      /* the gain code: low byte, then high */
+        uint16_t vmax, shr;     /* low bytes of the frame length, shutter */
+        uint16_t lines, dark;   /* a frame, and those before the shutter */
+    } t[] = {
+        { "imx335", 0x30e8, 0x7ff, 0x3030, 0x3058, 4950, 2750 },
+        { "imx415", 0x3090, 0x1ff, 0x3024, 0x3050, 2250, 1250 },
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(t); i++) {
+        const uint16_t code[] = { 0, 240, 0x1ba, 0x1c9, t[i].max };
+        QTestState *qts = stats_start_model(t[i].model,
+                                            ",grey=126,motion=off");
+
+        sensor_write_at(qts, IMX_ADDR, t[i].vmax, t[i].lines & 0xff);
+        sensor_write_at(qts, IMX_ADDR, t[i].vmax + 1, t[i].lines >> 8);
+        sensor_write_at(qts, IMX_ADDR, t[i].shr, t[i].dark & 0xff);
+        sensor_write_at(qts, IMX_ADDR, t[i].shr + 1, t[i].dark >> 8);
+        sensor_write_at(qts, IMX_ADDR, 0x3000, 0);
+        for (int k = 0; k < ARRAY_SIZE(code); k++) {
+            int v;
+
+            sensor_write_at(qts, IMX_ADDR, t[i].reg, code[k] & 0xff);
+            sensor_write_at(qts, IMX_ADDR, t[i].reg + 1, code[k] >> 8);
+            qtest_clock_step(qts, 6 * FRAME);
+            v = ae_flat(qts, AE_MIU);
+            g_test_message("%s: code 0x%x, AE %d", t[i].model, code[k], v);
+            if (code[k]) {
+                g_assert_cmpint(v, ==, 255);
+            } else {
+                g_assert_cmpint(v, <, 255);
+            }
+        }
+        qtest_quit(qts);
+    }
+}
+
 /* The AE values of @n frames from a doubled gain on, the scaler on or off */
 static void latch_run(bool scl, uint8_t *ae, int n)
 {
@@ -310,6 +367,7 @@ int main(int argc, char **argv)
 
     qtest_add_func("/sigmastar-i6c/stats/flat", test_flat);
     qtest_add_func("/sigmastar-i6c/stats/exposure", test_exposure);
+    qtest_add_func("/sigmastar-i6c/stats/gain_limit", test_gain_limit);
     qtest_add_func("/sigmastar-i6c/stats/latch", test_latch);
     qtest_add_func("/sigmastar-i6c/stats/histogram", test_histogram);
 

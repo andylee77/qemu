@@ -93,9 +93,9 @@
 #define VIDEO_ARGS          "-machine ssc377d " \
                             "-device image-sensor,model=gc4653,bus=i2c1"
 
-static QTestState *video_start(void)
+static QTestState *video_start_opts(const char *sensor_opts)
 {
-    QTestState *qts = qtest_init(VIDEO_ARGS);
+    QTestState *qts = qtest_initf(VIDEO_ARGS "%s", sensor_opts);
 
     qtest_irq_intercept_in(qts, "/machine/gic");
     qtest_writew(qts, INTC_IRQ_MASK(SCL_LINE),
@@ -112,6 +112,11 @@ static QTestState *video_start(void)
     qtest_writew(qts, SCL_IRQ(SCL_MASK), 0xfffa);
     qtest_writew(qts, SCL_TOP(SCL_TRIG_MASK), 0x00fb);
     return qts;
+}
+
+static QTestState *video_start(void)
+{
+    return video_start_opts("");
 }
 
 static void clear_all(QTestState *qts)
@@ -396,6 +401,22 @@ static void test_size_limit(void)
 }
 
 /*
+ * A picture narrower than the sensor's moving object, a sixth of the
+ * lines: the object is cut to the picture
+ */
+static void test_narrow_object(void)
+{
+    QTestState *qts = video_start_opts(",object=on");
+
+    size_port(qts, 2, 2000);
+    qtest_memset(qts, DRAM + OUT_Y, 0xaa, 2000 * 16);
+    qtest_clock_step(qts, 101 * MS + FRAME);
+    g_assert_cmphex(qtest_readb(qts, DRAM + OUT_Y), !=, 0xaa);
+    g_assert_cmphex(qtest_readb(qts, DRAM + OUT_Y + 1999 * 16), !=, 0xaa);
+    qtest_quit(qts);
+}
+
+/*
  * A ring shallower than the frame (port 0, bit 15): 8 lines of luma below
  * the chroma block, 4 of chroma below block 2. The frame's lines go round
  * it, the last ones last, and nothing past either ring is written
@@ -642,6 +663,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/video/output", test_output);
     qtest_add_func("/sigmastar-i6c/video/frame_port", test_frame_port);
     qtest_add_func("/sigmastar-i6c/video/size_limit", test_size_limit);
+    qtest_add_func("/sigmastar-i6c/video/narrow_object", test_narrow_object);
     qtest_add_func("/sigmastar-i6c/video/migrate", test_migrate);
     qtest_add_func("/sigmastar-i6c/video/ring", test_ring);
     qtest_add_func("/sigmastar-i6c/video/narrow_chroma", test_narrow_chroma);
