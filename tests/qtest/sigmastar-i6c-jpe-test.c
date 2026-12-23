@@ -263,6 +263,124 @@ static void test_sampling(void)
     qtest_quit(qts);
 }
 
+/* Code what the registers give; the scan is @out */
+static uint32_t scan(QTestState *qts, uint16_t mode, uint16_t start,
+                     uint8_t *out, uint32_t max)
+{
+    uint32_t len;
+
+    qtest_memset(qts, DRAM + OUT, 0xaa, OUT_SIZE);
+    qtest_writew(qts, JPE(IRQ_CLR), 0x1f);
+    qtest_writew(qts, JPE(MODE), mode);
+    qtest_writew(qts, JPE(CTRL), 0x0002);
+    qtest_writew(qts, JPE(CTRL), start);
+    g_assert_cmphex(wait_end(qts), ==, DONE);
+    len = check_scan(qts);
+    g_assert_cmpuint(len, <=, max);
+    qtest_memread(qts, DRAM + OUT + ROOM, out, len);
+    return len;
+}
+
+/* NV21 is NV12 with each chroma pair the other way round */
+static void test_nv21(void)
+{
+    QTestState *qts = jpe_start();
+    uint8_t want[8192], got[8192];
+
+    for (int mode = 0; mode <= 0x10; mode += 0x10) {
+        uint32_t len, n;
+
+        for (int vu = 0; vu < 2; vu++) {
+            for (int y = 0; y < H / 2; y++) {
+                uint8_t row[W];
+
+                for (int x = 0; x < W; x += 2) {
+                    row[x + vu] = 40 + 2 * x + y;
+                    row[x + !vu] = 200 - x - 4 * y;
+                }
+                qtest_memwrite(qts, DRAM + SRC + W * H + y * W, row, W);
+            }
+            if (!vu) {
+                len = scan(qts, mode, 0x0003, want, sizeof(want));
+                n = scan(qts, mode, 0x000b, got, sizeof(got));
+                g_assert_false(n == len && !memcmp(got, want, len));
+            } else {
+                n = scan(qts, mode, 0x000b, got, sizeof(got));
+                g_assert_cmpmem(got, n, want, len);
+            }
+        }
+    }
+    qtest_quit(qts);
+}
+
+/*
+ * The tables are in zigzag order: of a picture with one frequency across,
+ * the second, whose coefficient is under half of 255, a step of 1 at
+ * zigzag place 5 keeps it, and at 2, which that is in natural order, not
+ */
+static void test_table_order(void)
+{
+    static const uint8_t wave[8] = { 140, 133, 123, 116, 116, 123, 133, 140 };
+    QTestState *qts = jpe_start();
+    uint8_t row[W], flat[8192], got[8192], qt[128];
+    uint32_t len, n;
+
+    qtest_memset(qts, DRAM + SRC, 128, W * H * 3 / 2);
+    memset(qt, 255, sizeof(qt));
+    qtest_memwrite(qts, DRAM + TABLES, qt, sizeof(qt));
+    len = scan(qts, 0, 0x0003, flat, sizeof(flat));
+
+    for (int x = 0; x < W; x++) {
+        row[x] = wave[x % 8];
+    }
+    for (int y = 0; y < H; y++) {
+        qtest_memwrite(qts, DRAM + SRC + y * W, row, W);
+    }
+    for (int k = 1; k < 64; k++) {
+        qt[k] = 1;
+        qtest_memwrite(qts, DRAM + TABLES, qt, sizeof(qt));
+        qt[k] = 255;
+        n = scan(qts, 0, 0x0003, got, sizeof(got));
+        if (k == 5) {
+            g_assert_cmpuint(n, >, len);
+        } else {
+            g_assert_cmpmem(got, n, flat, len);
+        }
+    }
+    qtest_quit(qts);
+}
+
+/*
+ * Coding 4:2:2, a chroma row serves two luma rows: with the chroma changing
+ * every 4 rows each 8 lines of the picture have one of their own. The scan
+ * of the first 8 is that of a picture all of the first chroma, and each
+ * shorter picture's scan is the start of a longer one's
+ */
+static void test_422_rows(void)
+{
+    QTestState *qts = jpe_start();
+    uint8_t s[5][8192], one[8192];
+    uint32_t len[5], n;
+
+    qtest_memset(qts, DRAM + SRC, 128, W * H);
+    qtest_memset(qts, DRAM + SRC + W * H, 40, W * H / 2);
+    for (int k = 1; k <= 4; k++) {
+        qtest_writew(qts, JPE(HEIGHT), 8 * k);
+        n = scan(qts, 0x0010, 0x0003, one, sizeof(one));
+        qtest_memset(qts, DRAM + SRC + W * (H + 4 * (k - 1)), 40 * k, 4 * W);
+        len[k] = scan(qts, 0x0010, 0x0003, s[k], sizeof(s[k]));
+        if (k == 1) {
+            g_assert_cmpmem(s[k], len[k], one, n);
+        } else {
+            g_assert_false(len[k] == n && !memcmp(s[k], one, n));
+            /* but for the last byte's padding and the EOI */
+            g_assert_cmpuint(len[k], >, len[k - 1]);
+            g_assert_cmpint(memcmp(s[k], s[k - 1], len[k - 1] - 3), ==, 0);
+        }
+    }
+    qtest_quit(qts);
+}
+
 static void test_overflow(void)
 {
     QTestState *qts = jpe_start();
@@ -618,6 +736,9 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/jpe/regs", test_regs);
     qtest_add_func("/sigmastar-i6c/jpe/picture", test_picture);
     qtest_add_func("/sigmastar-i6c/jpe/sampling", test_sampling);
+    qtest_add_func("/sigmastar-i6c/jpe/nv21", test_nv21);
+    qtest_add_func("/sigmastar-i6c/jpe/table_order", test_table_order);
+    qtest_add_func("/sigmastar-i6c/jpe/422_rows", test_422_rows);
     qtest_add_func("/sigmastar-i6c/jpe/overflow", test_overflow);
     qtest_add_func("/sigmastar-i6c/jpe/output_at_start",
                    test_output_at_start);

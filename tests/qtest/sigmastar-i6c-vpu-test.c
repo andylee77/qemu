@@ -635,6 +635,43 @@ out:
     unlink(log);
 }
 
+/*
+ * An instance destroyed, or made anew, while its picture is in the core:
+ * the picture is dropped, with no interrupt and nothing written, and the
+ * instance that takes the number codes its own
+ */
+static void test_recreate(void)
+{
+    QTestState *qts = enc_start_big();
+    int slot = 0;
+
+    for (int i = 0; i < 4; i++) {
+        qtest_writel(qts, DRAM + BASE + BIG_BS, 0xaaaaaaaa);
+        ring_cmd_big(qts, slot, 0xa0);
+        slot++;
+        qtest_writel(qts, VPU(RING_WR), slot);
+        if (i & 1) {
+            qtest_writel(qts, VPU(INST_INFO), 3 << 16);
+            command(qts, 0x20);
+        }
+        enc_bring_up(qts, 3, H);
+        ring_cmd(qts, slot, 0, BS0, 0x10000, SRC, 0xb0 + i);
+        slot++;
+        qtest_writel(qts, VPU(RING_WR), slot);
+        check_picture(qts, RESULT0, BS0, 0xb0 + i, 5, true);
+        end_irq(qts);
+        g_assert_cmphex(qtest_readl(qts, DRAM + BASE + BIG_BS), ==,
+                        0xaaaaaaaa);
+        ring_cmd(qts, slot, 0, BS0, 0x10000, SRC, 0xc0 + i);
+        slot++;
+        qtest_writel(qts, VPU(RING_WR), slot);
+        check_picture(qts, RESULT0, BS0, 0xc0 + i, 1, false);
+        end_irq(qts);
+        big_size(qts);
+    }
+    qtest_quit(qts);
+}
+
 /* Instance 1: AVC, 48x32 */
 static void second_instance(QTestState *qts)
 {
@@ -985,6 +1022,124 @@ static void check_hevc_sps(QTestState *qts, uint32_t bs, uint32_t len, int h)
     }
 }
 
+/* The idr_pic_id of the first IDR slice in the @len bytes at @bs */
+static uint32_t idr_pic_id(QTestState *qts, uint32_t bs, uint32_t len)
+{
+    g_autofree uint8_t *b = g_malloc(len);
+    Rbsp r = { };
+    uint32_t i = 0;
+
+    qtest_memread(qts, DRAM + BASE + bs, b, len);
+    while (b[i] || b[i + 1] || b[i + 2] != 1 || (b[i + 3] & 0x1f) != 5) {
+        g_assert_cmpuint(++i + 4, <, len);
+    }
+    for (i += 4; i < len && r.n < 16; i++) {
+        if (b[i] == 3 && !b[i - 1] && !b[i - 2]) {
+            continue;
+        }
+        r.b[r.n++] = b[i];
+    }
+    g_assert_cmpuint(rbsp_ue(&r), ==, 0);       /* first_mb_in_slice */
+    g_assert_cmpuint(rbsp_ue(&r), ==, 7);       /* slice_type: I */
+    g_assert_cmpuint(rbsp_ue(&r), ==, 0);       /* the PPS */
+    g_assert_cmpuint(rbsp_bits(&r, 8), ==, 0);  /* frame_num */
+    return rbsp_ue(&r);
+}
+
+/* Code the source into @size bytes at BS0; the stream's length and NAL type */
+static uint32_t code_into(QTestState *qts, int std, int *slot, uint32_t size,
+                          int *nal)
+{
+    uint64_t r = DRAM + BASE + RESULT0;
+    uint32_t tag = 0x700 + *slot, len;
+
+    qtest_memset(qts, DRAM + BASE + BS0, 0xaa, 0x10000);
+    ring_cmd_std(qts, std, *slot, 0, BS0, size, SRC, tag);
+    *slot += 1;
+    qtest_writel(qts, VPU(RING_WR), *slot);
+    g_assert_true(wait_done(qts));
+    g_assert_cmphex(qtest_readl(qts, r), ==, tag);
+    len = qtest_readl(qts, r + 0x4c);
+    *nal = qtest_readl(qts, r + 0x5c);
+    g_assert_cmphex(qtest_readl(qts, r + 0x18), ==, BS0 + len);
+    /* no picture: the reconstruction's index is negative */
+    g_assert_cmphex(qtest_readl(qts, r + 0x2c), ==, len ? 0 : 0xffffffff);
+    g_assert_cmphex(qtest_readb(qts, DRAM + BASE + BS0 + len), ==, 0xaa);
+    end_irq(qts);
+    return len;
+}
+
+/* A luma of noise at SRC, another with each call */
+static void noise_source(QTestState *qts, GRand *rand)
+{
+    uint8_t noise[W * H];
+
+    for (int i = 0; i < sizeof(noise); i++) {
+        noise[i] = g_rand_int(rand) >> 24;
+    }
+    qtest_memwrite(qts, DRAM + SRC, noise, sizeof(noise));
+}
+
+/*
+ * A picture too big for its buffer: a coarser one that fits, an IDR as its
+ * reference is not the last sent; with no room even for that, no picture,
+ * and an IDR after it, for the same reason. Each H.264 IDR has another
+ * idr_pic_id than the one before
+ */
+static void small_buffer(int std)
+{
+    QTestState *qts = enc_start_std(std, H);
+    int idr = std == 1 ? 19 : 5, slot = 0, nal;
+    GRand *rand = g_rand_new_with_seed(2);
+    uint32_t len, whole, id = 0;
+
+    noise_source(qts, rand);
+    qtest_writel(qts, VPU(INST_INFO), std << 16);
+    qtest_writel(qts, VPU(0x11c), H << 16 | W);
+    qtest_writel(qts, VPU(0x150), 0);           /* no IDR of its own */
+    command(qts, 0x200);
+
+    whole = code_into(qts, std, &slot, 0x10000, &nal);
+    g_assert_cmpuint(whole, >, 0);
+    g_assert_cmpint(nal, ==, idr);
+    if (std == 3) {
+        id = idr_pic_id(qts, BS0, whole);
+    }
+    g_assert_cmpuint(code_into(qts, std, &slot, 0x10000, &nal), >, 0);
+    g_assert_cmpint(nal, ==, 1);
+
+    noise_source(qts, rand);
+    len = code_into(qts, std, &slot, whole / 2, &nal);
+    g_assert_cmpuint(len, >, 0);
+    g_assert_cmpuint(len, <=, whole / 2);
+    g_assert_cmpint(nal, ==, idr);
+    if (std == 3) {
+        g_assert_cmpuint(idr_pic_id(qts, BS0, len), !=, id);
+        id = idr_pic_id(qts, BS0, len);
+    }
+    g_assert_cmpuint(code_into(qts, std, &slot, 0x10000, &nal), >, 0);
+    g_assert_cmpint(nal, ==, 1);
+
+    noise_source(qts, rand);
+    g_assert_cmpuint(code_into(qts, std, &slot, 40, &nal), ==, 0);
+    len = code_into(qts, std, &slot, 0x10000, &nal);
+    g_assert_cmpuint(len, >, 0);
+    g_assert_cmpint(nal, ==, idr);
+    if (std == 3) {
+        g_assert_cmpuint(idr_pic_id(qts, BS0, len), !=, id);
+    }
+    g_assert_cmpuint(code_into(qts, std, &slot, 0x10000, &nal), >, 0);
+    g_assert_cmpint(nal, ==, 1);
+    g_rand_free(rand);
+    qtest_quit(qts);
+}
+
+static void test_small_buffer(void)
+{
+    small_buffer(3);
+    small_buffer(1);
+}
+
 static void hevc(int h)
 {
     QTestState *qts = enc_start_std(1, h);
@@ -1157,6 +1312,8 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/vpu/bad_state", test_bad_state);
     qtest_add_func("/sigmastar-i6c/vpu/reset", test_reset);
     qtest_add_func("/sigmastar-i6c/vpu/dropped", test_dropped);
+    qtest_add_func("/sigmastar-i6c/vpu/recreate", test_recreate);
+    qtest_add_func("/sigmastar-i6c/vpu/small_buffer", test_small_buffer);
     qtest_add_func("/sigmastar-i6c/vpu/cascade", test_cascade);
     qtest_add_func("/sigmastar-i6c/vpu/two_sources", test_two_sources);
     qtest_add_func("/sigmastar-i6c/vpu/ring_source", test_ring_source);
