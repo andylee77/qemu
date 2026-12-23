@@ -115,8 +115,13 @@
 #define SLOT_BYTES      16
 #define RIU_FIELDS      (SSTAR_RIU_NUM_REGS)
 #define POLL_RETRY_NS   (20 * SCALE_US)
-/* Commands one engine runs before it gives the others a turn */
+/*
+ * What one engine runs before it gives the others and the main loop a turn:
+ * this many commands or, as one that starts an encoder copies a picture,
+ * this much of the host's time
+ */
 #define RUN_BUDGET      4096
+#define RUN_NS          SCALE_MS
 
 static const uint16_t cmdq_banks[SSTAR_CMDQ_NUM_ENGINES] = {
     0x1120, 0x1123, 0x1124, 0x1125,     /* group A */
@@ -350,6 +355,15 @@ static void cmdq_advance(SStarCmdqEngine *e)
 static bool cmdq_run(SStarCmdqEngine *e)
 {
     SStarCmdqState *s = e->cmdq;
+    /*
+     * The host's clock, as what is bounded is the time the main loop is
+     * held: the virtual clock may stand still meanwhile. The turn's end
+     * loses no command, but which engine runs next, and how far this one
+     * is when the guest looks, vary with the host's load. So with -icount
+     * two runs may differ here, and record/replay, which does not log this
+     * clock, may not follow a guest that uses the queues.
+     */
+    int64_t end = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + RUN_NS;
 
     for (int n = 0; n < RUN_BUDGET; n++) {
         uint8_t buf[CMD_BYTES];
@@ -377,6 +391,9 @@ static bool cmdq_run(SStarCmdqEngine *e)
             return false;
         }
         cmdq_advance(e);
+        if (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) >= end) {
+            break;
+        }
     }
     return true;
 }

@@ -493,16 +493,11 @@ static void test_bad_state(void)
     g_free(file);
 }
 
-static void test_cmdq(void)
+/* Give CMDQ engine 4 the @n commands at @cmds and start it */
+static void cmdq_run(QTestState *qts, const uint64_t *cmds, int n)
 {
-    QTestState *qts = jpe_start();
-    uint64_t cmds[] = {
-        WAIT(1 << 0),
-        WRITE(FIELD(0x1126, DUMMY), 0x5a5a, 0),
-    };
     uint32_t wp = RING_MIU;
 
-    qtest_writew(qts, CMDQ4(0x60), 0x0100 | JPE0_TRIG);
     qtest_writew(qts, CMDQ4(0x04), RING_MIU >> 4 & 0xffff);
     qtest_writew(qts, CMDQ4(0x05), RING_MIU >> 20);
     qtest_writew(qts, CMDQ4(0x06), (RING_MIU + RING_SIZE - 16) >> 4 & 0xffff);
@@ -510,13 +505,25 @@ static void test_cmdq(void)
     qtest_writew(qts, CMDQ4(0x02), 0x0004);
     qtest_writew(qts, CMDQ4(0x31), 0);
     qtest_writew(qts, CMDQ4(0x31), 1);
-    for (int i = 0; i < ARRAY_SIZE(cmds); i++, wp += 8) {
+    for (int i = 0; i < n; i++, wp += 8) {
         qtest_writel(qts, DRAM + wp, cmds[i]);
         qtest_writel(qts, DRAM + wp + 4, cmds[i] >> 32);
     }
     qtest_writew(qts, CMDQ4(0x08), wp >> 4 & 0xffff);
     qtest_writew(qts, CMDQ4(0x09), wp >> 20);
     qtest_writew(qts, CMDQ4(0x03), 0x0002);
+}
+
+static void test_cmdq(void)
+{
+    QTestState *qts = jpe_start();
+    const uint64_t cmds[] = {
+        WAIT(1 << 0),
+        WRITE(FIELD(0x1126, DUMMY), 0x5a5a, 0),
+    };
+
+    qtest_writew(qts, CMDQ4(0x60), 0x0100 | JPE0_TRIG);
+    cmdq_run(qts, cmds, ARRAY_SIZE(cmds));
     qtest_clock_step(qts, 1);
     g_assert_cmphex(qtest_readw(qts, CMDQ4(DUMMY)), ==, 0);
 
@@ -524,6 +531,34 @@ static void test_cmdq(void)
     g_assert_cmphex(wait_end(qts), ==, DONE);
     qtest_clock_step(qts, 1);
     g_assert_cmphex(qtest_readw(qts, CMDQ4(DUMMY)), ==, 0x5a5a);
+    qtest_quit(qts);
+}
+
+/*
+ * A queue of 40 resets and starts of a large picture, each a copy of it:
+ * the machine answers between them, not only when all are run
+ */
+static void test_cmdq_turns(void)
+{
+    QTestState *qts = jpe_start();
+    uint64_t cmds[120];
+    uint32_t end = (RING_MIU + sizeof(cmds)) >> 4 & 0xffff, rp;
+    int between = 0;
+
+    for (int i = 0; i < ARRAY_SIZE(cmds); i++) {
+        cmds[i] = WRITE(FIELD(JPE_BANK, CTRL), i % 3 ? 1 + i % 3 : 0, 0);
+    }
+    qtest_writew(qts, JPE(WIDTH), 4096);
+    qtest_writew(qts, JPE(HEIGHT), 4096);
+    qtest_writew(qts, JPE(Y_PITCH), 4096 / 16);
+    qtest_writew(qts, JPE(C_PITCH), 4096 / 16);
+    cmdq_run(qts, cmds, ARRAY_SIZE(cmds));
+    do {
+        rp = qtest_readw(qts, CMDQ4(0x0a));
+        between += rp != (RING_MIU >> 4 & 0xffff) && rp != end;
+    } while (rp != end);
+    g_assert_cmpint(between, >, 0);
+    g_assert_cmphex(wait_end(qts), !=, 0);
     qtest_quit(qts);
 }
 
@@ -541,6 +576,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/jpe/migrate", test_migrate);
     qtest_add_func("/sigmastar-i6c/jpe/bad_state", test_bad_state);
     qtest_add_func("/sigmastar-i6c/jpe/cmdq", test_cmdq);
+    qtest_add_func("/sigmastar-i6c/jpe/cmdq_turns", test_cmdq_turns);
     qtest_add_func("/sigmastar-i6c/jpe/unmapped", test_unmapped);
 
     return g_test_run();
