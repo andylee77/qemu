@@ -12,8 +12,8 @@
  * a DRAM buffer leaves on the socket with TCOM; a frame from the socket
  * lands in the RX ring with its FCS, its descriptor done, RCOM and the
  * interrupt (main intc line 19, GIC SPI 51); a frame with no free
- * descriptor gives RBNA; and the RX-delay interrupt raises the line
- * with every ISR bit masked.
+ * descriptor gives RBNA; the RX-delay interrupt raises the line with
+ * every ISR bit masked; and a byte read clears the byte it returns alone.
  */
 
 #include "qemu/osdep.h"
@@ -295,6 +295,38 @@ static void test_rx_delay(void)
     net_close(&n);
 }
 
+/* A byte read of a register that clears on a read clears that byte */
+static void test_narrow_read(void)
+{
+    uint8_t frame[64] = { 0 };
+    Net n;
+
+    net_open(&n);
+    emac_write(&n, EMAC_IER, INT_TCOM);
+    emac_write(&n, EMAC_CTL, CTL_TE);
+    emac_write(&n, EMAC_TAR, TX_BUF);
+    emac_write(&n, EMAC_TCR, sizeof(frame));
+    g_assert_true(emac_irq(&n));
+    g_assert_cmphex(qtest_readb(n.qts, RIU_LO(EMAC_ISR) + 1), ==, 0);
+    g_assert_cmphex(qtest_readw(n.qts, RIU_LO(EMAC_ISR) + 2), ==, 0);
+    g_assert_cmphex(qtest_readw(n.qts, RIU_HI(EMAC_ISR)), ==, 0);
+    g_assert_true(emac_irq(&n));
+    g_assert_cmphex(qtest_readb(n.qts, RIU_LO(EMAC_ISR)), ==, INT_TCOM);
+    g_assert_false(emac_irq(&n));
+    g_assert_cmphex(emac_read(&n, EMAC_ISR), ==, 0);
+
+    rx_ring_setup(&n);
+    qtest_writew(n.qts, RIU_LO(EMAC_J104), J104_RX_DELAY);
+    memset(frame, 0xff, 6);
+    line_send(&n, frame, sizeof(frame));
+    wait_desc_done(&n, 0);
+    g_assert_cmphex(qtest_readb(n.qts, RIU_LO(EMAC_J108)), ==, 1);
+    g_assert_cmphex(qtest_readb(n.qts, RIU_LO(EMAC_J108) + 1), ==,
+                    J108_PENDING >> 8);
+    g_assert_cmphex(qtest_readw(n.qts, RIU_LO(EMAC_J108)), ==, 0);
+    net_close(&n);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -303,6 +335,7 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/emac/tx", test_tx);
     qtest_add_func("sigmastar-i6c/emac/rx", test_rx);
     qtest_add_func("sigmastar-i6c/emac/rx-delay", test_rx_delay);
+    qtest_add_func("sigmastar-i6c/emac/narrow-read", test_narrow_read);
 
     return g_test_run();
 }

@@ -333,8 +333,17 @@ static uint64_t emac_riu_read(void *opaque, hwaddr addr, unsigned size)
     unsigned r = SSTAR_RIU_REG(addr);
     hwaddr off = (r >> 1) * 4;
     unsigned shift = (r & 1) * 16;
-    uint16_t half = emac_reg_read(s, off, 0xffffu << shift) >> shift;
+    uint32_t mask = 0xffffu << shift;
+    uint16_t half;
 
+    /* A register that clears on a read loses only the bits returned */
+    if ((addr & 3) >= 2) {
+        return 0;
+    }
+    if (size == 1) {
+        mask = 0xffu << (shift + (addr & 1) * 8);
+    }
+    half = emac_reg_read(s, off, mask) >> shift;
     return sstar_riu_slot_read(half, addr, size);
 }
 
