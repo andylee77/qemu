@@ -1030,6 +1030,25 @@ order is display order: a stream with reordered pictures would come out
 in decode order, as the hardware writes it). One decoder is kept per
 stream ring, and QEMU refuses to migrate while one is open.
 
+A job takes the time it does on an A1N, in guest time: 498 us for a
+640x368 H.264 P picture, 4.1 ms for a 1080p H.265 one, more for a large
+intra. The host mostly takes longer. It decodes on a thread of its own, and
+past the job's time the guest's clock stands still until the picture is
+there, so the guest runs slower than real time while it decodes: with the
+SDK's 16 windows of 640x360 at 25 fps (400 pictures a second), at about half
+speed on four 2.1 GHz host cores. The IPU's jobs hold the clock the same
+way. `-global ingenic-a1-vc8000d.silicon-time=off` lets the guest's clock
+run with the host's: the guest keeps real time and gets fewer pictures. A
+full queue then takes the guest 100 ms, and libimp logs `decode error!
+rv=-99` and drops frames when a stream's next picture comes before its last
+job is back.
+
+The guest's own code still runs at the host's speed, in guest time. On a
+host whose CPUs are all busy its vCPUs wait for one with the clock running,
+libimp's threads can come 40 ms late, and the -99 comes back now and then.
+With `-icount shift=1,sleep=on` as well guest time follows the guest's
+instructions, and it does not.
+
 The release builds have it: they link a static libavcodec and libavutil
 from FFmpeg 7.1.5, unmodified, with only the H.264 and HEVC decoders
 (`.github/scripts/build-ffmpeg.sh`), so they need no FFmpeg installed.
