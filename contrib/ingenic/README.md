@@ -75,9 +75,9 @@ Before a change goes in:
 CI (`.github/workflows/build-ingenic.yml`) builds for Linux x86_64 and
 aarch64, macOS and Windows, runs the Ingenic and SigmaStar qtests on both
 Linux builds and the device-page checks on x86_64, and checks that the
-Linux binaries start on Debian 12 and 13 and Ubuntu 24.04 and 26.04. It runs on an `ingenic-*`
-tag, which also publishes the release, and on demand on any branch, a
-fork's included:
+Linux binaries start on Debian 12 and 13 and Ubuntu 24.04 and 26.04. It
+runs on an `ingenic-*` tag, which also publishes the release, and on
+demand on any branch, a fork's included:
 
 ```sh
 gh workflow run build-ingenic.yml --ref my-branch
@@ -2616,11 +2616,16 @@ with no crypto extension and CRC32 present. Around it: a GICv3 behind
 SigmaStar's own interrupt controller, the RIU register window at
 0x1f000000, the PM timers and watchdog, three UARTs (UART0, the first
 `-serial`, is the console), the FSP with its flash (`-drive if=mtd`: a
-SPI NOR, or a SPI NAND when the image starts with a NAND SNI), the BDMA, the EMAC and its PHY (the first `-nic`), the
-SD host (`-drive if=sd`), the USB host, the RTC, the crypto engine, three
-I2C masters, the MIU MMU, the command queues, the video input (VIF, ISP,
-scaler) fed by the image sensor model, the H.264 and JPEG encoders, and
-the audio codec's capture DMA. The map and the state of each block are in
+SPI NOR, or a SPI NAND when the image starts with a NAND SNI), the BDMA,
+the EMAC and its PHY (the first `-nic`), the SD host (`-drive if=sd`),
+the USB host, the RTC, the crypto engine (its RSA only in a build with
+GMP), three I2C masters, the MIU MMU, the command queues, the video input
+(VIF, ISP, scaler) fed by the image sensor model, the H.264, H.265 and
+JPEG encoders, and the audio codec's capture DMA. The IPU ends the jobs
+it is given and raises its interrupt, but computes nothing: a network's
+outputs are whatever the memory held. `-m` takes a power of two from 1 to
+256 MiB in place of the part's own size. The map and the state of each
+block are in
 [devices/sigmastar/](devices/sigmastar/index.md); the header of
 `hw/arm/sigmastar-i6c.c` has the map with the RIU banks.
 
@@ -2639,8 +2644,10 @@ With a flash drive and neither `-kernel` nor `-bios`, the machine does
 what the boot ROM does: it reads the boot straps (SPI NOR), copies the
 IPL from the flash into the IMI SRAM and starts it in Monitor mode. The
 IPL, IPL_CUST and U-Boot then run from the image as on the part, so the
-image has to hold them where a camera's flash does. `-bios` loads a raw
-image into the IMI and starts it the same way.
+image has to hold them where a camera's flash does. Only a SPI NOR boots
+this way: with a SPI NAND the machine says that booting from it is not
+modelled, and the NAND serves a kernel started with `-kernel`. `-bios`
+loads a raw image into the IMI and starts it the same way.
 
 With `-kernel`, the kernel starts directly, in Secure SVC as the vendor
 boot chain leaves it, after the Secure set-up the IPL would make; the
@@ -2669,16 +2676,16 @@ the second I2C master, for the video input to run (another `model=` for
 another camera); `-global sstar-bach.mic=tone:1000` gives the microphone
 a test tone, as for the Ingenic codec (see [Audio](#audio)).
 
-The sensors of the Infinity6C cameras Thingino runs, each with its board's
-machine; the frame rate follows the frame length the SigmaStar driver
-writes, at its line rate:
+The sensors of the Infinity6C cameras Thingino runs, by the camera's
+module, each with its board's machine; the frame rate follows the frame
+length the SigmaStar driver writes, at its line rate:
 
 | Camera | Machine | `model=` | Mode the driver runs |
 |---|---|---|---|
-| Anjvision YMF46D | `ssc377d` | `gc4653` | 2560x1440, 2 lanes |
-| Jennov JL12D2 | `ssc377d` | `imx335` | 2592x1944, 2 lanes, 123750 lines/s |
-| UVision MC-A85 | `ssc378de` | `gc8613a` (the GC8613 driver) | 3840x2160, 4 lanes, 67500 lines/s |
-| Anpviz N803 | `ssc378qe` | `imx415` | 3840x2160, 4 lanes, 67500 lines/s |
+| Uvision MCF46D | `ssc377d` | `gc4653` | 2560x1440, 2 lanes |
+| Uvision MCL12D2 | `ssc377d` | `imx335` | 2592x1944, 2 lanes, 123750 lines/s |
+| Uvision MCA85 | `ssc378de` | `gc8613a` (the GC8613 driver) | 3840x2160, 4 lanes, 67500 lines/s |
+| Uvision N803 | `ssc378qe` | `imx415` | 3840x2160, 4 lanes, 67500 lines/s |
 | TP-Link Tapo C120 | `ssc377` | `sc438hai` | 2688x1520, 2 lanes, 48000 lines/s |
 
 The gc8613a's SigmaStar mode (0x0114 = 0x03 at a line length of 800) is

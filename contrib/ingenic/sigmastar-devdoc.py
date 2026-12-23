@@ -230,9 +230,9 @@ def page(machine, meta, rows):
     o.append("")
     o.append("%d blocks: %s.\n" % (len(rows), ", ".join(
         "%d %s" % (v, k) for k, v in sorted(totals.items()))))
-    o.append("A block is listed with the span its region maps. The stub "
-             "and the RIU window have the lowest priorities, so any block "
-             "inside their span answers in their place. No silicon census "
+    o.append("A block is listed with the span its region maps. The "
+             "stubs and the RIU window have the lowest priorities, so any "
+             "block inside their span answers in its place. No silicon census "
              "has been taken of this machine.\n")
     return "\n".join(o).rstrip() + "\n"
 

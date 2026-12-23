@@ -32,6 +32,8 @@
  *               0x1210-0x1211, the JPEG encoder at 0x1232, the audio
  *               codec's capture DMA at 0x1502-0x1503
  *   0x1F343C00  the EMAC's 32-bit register view
+ *   0x1F34D000  the video encoder's 32-bit registers (H.264, H.265), its
+ *               RIU side at bank 0x162A
  *   0x1F400000  not known: reads 0, ignores writes
  *   0x20000000  DRAM (MIU0), the part's in-package size, repeated up to
  *   0x50000000  the rest of the decode, through the MIU MMU's table
@@ -378,7 +380,7 @@ static void i6c_uhc_init(SigmaStarI6CMachineState *s)
 /*
  * The three MIIC I2C masters: banks 0x1114 to 0x1116, sharing main intc
  * IRQ 36. Their buses are i2c0 to i2c2; the board's image sensor goes on
- * its bus with -device (the YMF46D's GC4653 on i2c1 at 0x29).
+ * its bus with -device (the MCF46D's GC4653 on i2c1 at 0x29).
  */
 #define I6C_MIIC_BANK       0x1114
 #define I6C_MIIC_LINE       36
@@ -412,7 +414,7 @@ static void i6c_miic_init(SigmaStarI6CMachineState *s)
  * engines are given plain MIU addresses and keep their window of the
  * CPU's map. The CPU reaches the MMU's window too: the MI layer writes
  * its buffers at their CPU-bus address (0x60000000 and up on the
- * YMF46D), so the CPU's decode window above the DRAM's repeat, to the
+ * MCF46D), so the CPU's decode window above the DRAM's repeat, to the
  * IMI, is the same view.
  */
 #define I6C_MIU_MMU_BANK    0x1659

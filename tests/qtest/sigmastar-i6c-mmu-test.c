@@ -8,7 +8,7 @@
 
 /*
  * Bank 0x1659, main intc line 14. Set up as the MI layer does on the
- * YMF46D: a reset clears the table, entry 0 takes page 0x740, region 8
+ * MCF46D: a reset clears the table, entry 0 takes page 0x740, region 8
  * (MIU 0x40000000, 32 KiB pages) passes to region 0, and the MMU is on,
  * CTRL then reading a camera's 0x0301. The CPU reaches the window at
  * 0x60000000 (MIU 0x40000000): a mapped page is the DRAM page the entry

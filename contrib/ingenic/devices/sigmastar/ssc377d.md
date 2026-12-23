@@ -70,4 +70,4 @@ Memory map of the `ssc377d` machine (SSC377D: Infinity6C, 128 MiB of DRAM in the
 
 59 blocks: 4 helper region, 51 modelled, 1 register storage, 3 stub.
 
-A block is listed with the span its region maps. The stub and the RIU window have the lowest priorities, so any block inside their span answers in their place. No silicon census has been taken of this machine.
+A block is listed with the span its region maps. The stubs and the RIU window have the lowest priorities, so any block inside their span answers in its place. No silicon census has been taken of this machine.
