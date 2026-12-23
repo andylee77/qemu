@@ -26,6 +26,7 @@
 #include <math.h>
 #include "qemu/bswap.h"
 #include "libqtest.h"
+#include "sigmastar-i6c-migrate.h"
 
 #define RIU                 0x1F000000
 #define REG(bank, r)        (RIU + (bank) * 0x200 + (r) * 4)
@@ -353,6 +354,71 @@ static void test_tone(void)
     qtest_quit(qts);
 }
 
+/*
+ * Saved while it captures: the level rises on after the load, whether the
+ * timer was in the stream or not. A state no machine saves is refused
+ */
+static void test_migrate(void)
+{
+    /* The last registers, then level (1280), written, wpos, full, latched */
+    static const uint8_t at[] = {
+        0x5a, 0x01, 0x5a, 0x02, 0x00, 0x00, 0x05, 0x00,
+    };
+    /* running, rate, t0, frames and the timer follow */
+    enum { WRITTEN = 8, RUN = WRITTEN + 11, RATE_OFF = RUN + 1,
+           T0 = RATE_OFF + 4, FRAMES = T0 + 8, TIMER = FRAMES + 8 };
+    static const struct {
+        size_t off;
+        uint8_t b[4];
+    } bad[] = {
+        { WRITTEN, { 0, 0, 0, 65 } },
+        { RATE_OFF, { 0, 0, 0, 0 } },
+        { RATE_OFF, { 0, 0, 0x1f, 0x40 } },     /* 8000, not the register's */
+        { T0, { 0x80, 0, 0, 0 } },
+        { FRAMES, { 0x7f, 0xff, 0xff, 0xff } },
+    };
+    static const uint8_t none[8] = { [0 ... 7] = 0xff };
+    QTestState *qts = qtest_init("-machine ssc377d");
+    g_autofree char *b = NULL;
+    int64_t now;
+    char *file;
+    gsize len;
+
+    qtest_writew(qts, BANK2(0xfc), 0x5a01);
+    qtest_writew(qts, BANK2(0xfe), 0x5a02);
+    open_ring(qts, 0x10000, 1, 1280);
+    now = qtest_clock_step(qts, 20 * MS);
+    g_assert_cmpuint(level_bytes(qts), ==, 1280);
+    file = i6c_save(qts);
+    g_assert_true(g_file_get_contents(file, &b, &len, NULL));
+
+    for (int i = 0; i < ARRAY_SIZE(bad); i++) {
+        i6c_patch(file, at, sizeof(at), bad[i].off, bad[i].b, 4);
+        i6c_load_fails(file, "-machine ssc377d");
+        g_assert_true(g_file_set_contents(file, b, len, NULL));
+    }
+    for (int timer = 1; timer >= 0; timer--) {
+        g_assert_true(g_file_set_contents(file, b, len, NULL));
+        if (!timer) {
+            i6c_patch(file, at, sizeof(at), TIMER, none, sizeof(none));
+        }
+        qts = i6c_load(file, "-machine ssc377d", now);
+        qtest_irq_intercept_in(qts, "/machine/gic");
+        qtest_writew(qts, INTC_IRQ_MASK(BACH_LINE),
+                     0xffff & ~(1 << (BACH_LINE % 16)));
+        qtest_writew(qts, BANK2(INT_EN), 0x0002);
+        g_assert_cmpuint(level_bytes(qts), ==, 1280);
+        trig(qts);
+        qtest_writew(qts, BACH(DMA_CTRL), 0x0014 | TRIG_INT_EN);
+        g_assert_false(qtest_get_irq(qts, SPI_IRQ(BACH_LINE)));
+        qtest_clock_step(qts, 20 * MS + 1);
+        g_assert_true(qtest_get_irq(qts, SPI_IRQ(BACH_LINE)));
+        g_assert_cmpuint(level_bytes(qts), ==, 1280);
+        qtest_quit(qts);
+    }
+    g_free(file);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -364,6 +430,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/audio/mono_change", test_mono_change);
     qtest_add_func("/sigmastar-i6c/audio/irq", test_irq);
     qtest_add_func("/sigmastar-i6c/audio/tone", test_tone);
+    qtest_add_func("/sigmastar-i6c/audio/migrate", test_migrate);
 
     return g_test_run();
 }

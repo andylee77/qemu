@@ -205,13 +205,13 @@ static void bach_capture(SStarBachState *s, uint64_t n)
 /* Bring the ring up to the virtual clock */
 static void bach_ring_fill_to_now(SStarBachState *s)
 {
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     uint64_t due;
 
-    if (!s->running) {
+    if (!s->running || now < s->t0) {
         return;
     }
-    due = muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->t0, s->rate,
-                   NANOSECONDS_PER_SECOND);
+    due = muldiv64(now - s->t0, s->rate, NANOSECONDS_PER_SECOND);
     if (due > s->frames) {
         bach_capture(s, due - s->frames);
         s->frames = due;
@@ -452,9 +452,21 @@ static int bach_post_load(void *opaque, int version_id)
 {
     SStarBachState *s = opaque;
 
-    if (s->running) {
-        ingenic_mic_open(&s->mic_src, s->audio_be, s->rate);
-        ingenic_mic_set_active(&s->mic_src, true);
+    if (s->written > LOCALBUF) {
+        return -EINVAL;
+    }
+    if (!s->running) {
+        return 0;
+    }
+    /* the rate follows its register, and the clock stays in 64 bits */
+    if (s->rate != bach_rate(s) || s->t0 < 0 || s->t0 > INT64_MAX / 2 ||
+        s->frames / s->rate > INT64_MAX / 4 / NANOSECONDS_PER_SECOND) {
+        return -EINVAL;
+    }
+    ingenic_mic_open(&s->mic_src, s->audio_be, s->rate);
+    ingenic_mic_set_active(&s->mic_src, true);
+    if (!timer_pending(s->timer)) {
+        bach_schedule(s);
     }
     return 0;
 }
