@@ -527,6 +527,10 @@ sensor 0). Raw frames are 16 bits a pixel, the sensor's bits at the top,
 in the sensor's own Bayer order (below). Joint mode, two sensors'
 pictures in one buffer, needs nothing more: the driver sets both pipelines' channels into it.
 
+When a T40's driver stops the ISP it sets 0x24 bit 0, which puts every
+register but the VICs' back, so that a frame after the next clock-on
+finds no buffer (`ingenic-isp-stop-test`).
+
 A T23 runs two or three sensors through its one VIC behind a MIPI switch,
 the sensors taking turns frame by frame. Its dual-sensor tx-isp has the
 VIC flip the switch itself, on the pin its `mipi_switch_gpio` parameter

@@ -199,6 +199,7 @@ struct IngenicIspState {
     /* T31: each mask's position and size written, for the next load */
     uint32_t mask_next[INGENIC_ISP_CHANS][INGENIC_ISP_MASKS * 2];
     bool csi_reset;                     /* its CSI receiver is held */
+    bool csi_up;                        /* and has been let go since reset */
     bool mclk_stopped;                  /* the sensor has no clock */
     bool switched;                      /* VIC 0 behind a MIPI switch */
     bool lq_limits;                     /* a T41LQ's MSCA limits */

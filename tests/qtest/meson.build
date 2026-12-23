@@ -205,7 +205,7 @@ qtests_mipsel = qtests_mips + \
     'ingenic-isp-stats-test', 'ingenic-spinand-test', 'ingenic-dwc2-uvc-test', 'ingenic-uvc-camera-test',
     'ingenic-isp-hldc-test', 'ingenic-t41-hldc-test', 'ingenic-t41-isp-test',
     'ingenic-isp-shadow-test', 'ingenic-isp-gate-test', 'ingenic-isp-irq-test',
-    'ingenic-isp-vic-test', 'ingenic-vic-stop-test', 'ingenic-isp-vpu-test', 'ingenic-isp-drop-test', 'ingenic-isp-mask-test',
+    'ingenic-isp-vic-test', 'ingenic-vic-stop-test', 'ingenic-isp-stop-test', 'ingenic-isp-vpu-test', 'ingenic-isp-drop-test', 'ingenic-isp-mask-test',
     'ingenic-isp-lines-test', 'ingenic-isp-zoom-test', 'ingenic-isp-msca-test',
     'ingenic-ivdc-pace-test', 'ingenic-ivdc-match-test', 'ingenic-ivdc-dual-test',
     'ingenic-isp-turns-test', 'ingenic-isp-mdns-test', 'ingenic-t20-temper-test',

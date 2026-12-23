@@ -208,8 +208,8 @@
  *
  * - The T32, T40 and T41 drivers request the ISP idle through 0x200 bit 0
  *   before they reconfigure, and spin until 0x204 bit 0 says so; frames
- *   take no time here, so the ISP is always idle (a T41NQ's 0x204 reads 1
- *   while it streams too).
+ *   take no time here, so the ISP is always idle (a T41NQ's and a T40XP's
+ *   0x204 read 1 while they stream too).
  *
  * - On a T41NQ the idle request (0x200 bit 0, which reads back 0) stops
  *   the ISP from the frame in flight on: the VIC goes on taking frames and
@@ -252,6 +252,17 @@
  *   puts none out until the driver sets it up again. Bit 2 (the driver's,
  *   around a DMSC change) stopped a streaming T41NQ's frames until tx-isp
  *   set it up again; the model leaves it and bits 23:1.
+ *
+ * - The T40's tx-isp stops its ISP at the last close: the CSI receiver into
+ *   reset, the idle request, which is acknowledged with a frame part way in
+ *   that will not come to its end (the driver waits for it with no limit),
+ *   0x24 bit 0 set and cleared, and the clock gated. When that is back a
+ *   T40XP's registers read as out of reset, the statistics' buffers among
+ *   them, and it writes nothing more to memory; its VICs are taken to keep
+ *   theirs, as a T41's do. What the idle request stops there on its own is
+ *   not measured, and the model has it stop nothing. Reset values are known
+ *   of its core window, MDNS, VICs and a few more words; the others read 0
+ *   here.
  *
  * - Some of a T41's words take a write only when the ISP latches them, and
  *   read what it latched last (ingenic_t41_isp_latched): 0x40 at the end
@@ -863,6 +874,8 @@ static const IngenicIspResetVal ingenic_t40_isp_reset[] = {
     { 0x00254, 0x0000000c }, { 0x00280, 0x00058500 },
     { 0x00288, 0x00058500 }, { 0x00290, 0x00058500 },
     { 0x00298, 0x00058500 }, { 0x002a0, 0x00058500 },
+    { 0x0b020, 0x10000100 },
+    { 0x14010, 0x022d0000 }, { 0x14410, 0x022d0000 },
 };
 
 /* The T21's core window at reset, as a T21N reads it */
@@ -1616,6 +1629,7 @@ struct IngenicIspLayout {
     hwaddr vic, vic_stride;
     hwaddr vic_ctrl;                /* VIC_CTRL, or this */
     hwaddr vic_mode;                /* its input: VIC_MODE_MIPI via the CSI */
+    bool csi_once_up;               /* which holds it once it was released */
     hwaddr vic_mipi_fmt;            /* its MIPI data type, if not +0x14 */
     hwaddr vic_switch;              /* bit 0: the VIC flips the MIPI switch */
     uint32_t vic_switch_on;         /* or these bits, on a VIC of two inputs */
@@ -2247,6 +2261,12 @@ static const IngenicIspLayout ingenic_t40_isp_layout = {
     .vic_stride = 0x10000,
     .vic_int = &ingenic_isp_vic_int,
     .vic_frame_start = BIT(4),
+    /*
+     * The mode of reset is MIPI: a bare guest that starts a VIC and never
+     * sets the CSI up gets frames here, where the part has none
+     */
+    .vic_mode = VIC_INPUT,
+    .csi_once_up = true,
     .vic_frames = 0x3a4,
     .mdma = 0x300,
     .vic_reset = ingenic_t40_vic_reset,
@@ -2299,6 +2319,7 @@ static const IngenicIspLayout ingenic_t40_isp_layout = {
     .err_clr = 0x40064,
     .err_overflow = BIT(5),
     .deep_vic = BIT(9),
+    .core_reset = 0x00024,
     .par_unlocked = true,
 };
 
@@ -10003,7 +10024,7 @@ static bool isp_csi_held(IngenicIspState *s, unsigned vic)
 {
     const IngenicIspLayout *l = isp_layout(s);
 
-    return s->csi_reset && l->vic_mode &&
+    return s->csi_reset && l->vic_mode && (!l->csi_once_up || s->csi_up) &&
            VIC(vic, l->vic_mode) == VIC_MODE_MIPI;
 }
 
@@ -12383,10 +12404,10 @@ static void isp_raw_reset(IngenicIspState *s)
 }
 
 /*
- * The T41's reset through its own register: every register but the VICs'
- * back to its reset value, the channels' queues emptied and the shadow
- * port closed, its RAM and its last value kept. The VIC goes on sending
- * frames.
+ * The T40's and T41's reset through its own register: every register but
+ * the VICs' back to its reset value, the channels' queues emptied and the
+ * shadow port closed, its RAM and its last value kept. The VIC goes on
+ * sending frames.
  */
 static void isp_core_reset(IngenicIspState *s)
 {
@@ -12395,7 +12416,8 @@ static void isp_core_reset(IngenicIspState *s)
 
     trace_ingenic_isp_reset();
     for (hwaddr off = 0; off < INGENIC_ISP_IOSIZE; off += 4) {
-        if ((off < l->vic || off >= vic_end) && off != l->shadow_last) {
+        if ((off < l->vic || off >= vic_end) &&
+            !(l->shadow_last && off == l->shadow_last)) {
             R(off) = 0;
         }
     }
@@ -12412,10 +12434,25 @@ static void isp_core_reset(IngenicIspState *s)
             s->latch[k++] = R(l->latched[i].off + 4 * j);
         }
     }
+    for (unsigned p = 0; l->drop && p < l->pipes; p++) {
+        for (unsigned n = 0; n < INGENIC_ISP_CHANS; n++) {
+            R(l->pipe[p].ch + n * 0x100 + l->drop + 4) = l->drop_mark;
+        }
+    }
     s->shd_n = 0;
     s->shd_run = 0;
     s->shd_open = false;
     s->shadow_pending = false;
+    /* the T40's port, and where its MSCA was in a frame */
+    s->shadow_open = false;
+    s->shadow_done = false;
+    s->shadow_due = 0;
+    s->ch0_from = 0;
+    s->ch0_rest = 0;
+    s->ch0_latched = false;
+    memset(s->msca_busy_at, 0, sizeof(s->msca_busy_at));
+    memset(s->msca_latched, 0, sizeof(s->msca_latched));
+    memset(s->msca_chans, 0, sizeof(s->msca_chans));
     s->core_idle = false;
     s->core_wait = false;
     s->core_resumed = 0;
@@ -12794,7 +12831,8 @@ static void isp_reg_write(IngenicIspState *s, hwaddr off, uint32_t v)
         isp_core_reset(s);
         return;
     }
-    if (l->core_reset && off == l->core_reset && (v & BIT(2))) {
+    if (l->core_reset && l->latch_now && off == l->core_reset &&
+        (v & BIT(2))) {
         s->core_idle = false;
         s->core_wait = true;
         isp_steps_stop(s, false);
@@ -13208,6 +13246,7 @@ static void ingenic_isp_reset_hold(Object *obj, ResetType type)
     memset(s->drop_decided, 0, sizeof(s->drop_decided));
     memset(s->drop_skip, 0, sizeof(s->drop_skip));
     s->bus_last = 0;
+    s->csi_up = false;
     isp_raw_reset(s);
     isp_hldc_reset(s);
     s->hldc_stalled = false;
@@ -13231,6 +13270,7 @@ static void isp_csi_reset_now(void *opaque, int n, int level)
         trace_ingenic_isp_csi(level);
     }
     s->csi_reset = level;
+    s->csi_up |= !level;
 }
 
 static void isp_ivdc_waiting_now(void *opaque, int n, int level)
@@ -13274,8 +13314,12 @@ static void isp_mclk_now(void *opaque, int n, int level)
 static void isp_soft_reset_now(void *opaque, int n, int level)
 {
     if (level) {
+        IngenicIspState *s = opaque;
+        bool csi_up = s->csi_up;        /* the CSI is not in this reset */
+
         trace_ingenic_isp_reset();
         ingenic_isp_reset_hold(opaque, RESET_TYPE_COLD);
+        s->csi_up = csi_up;
         ingenic_isp_reset_exit(opaque, RESET_TYPE_COLD);
     }
 }
@@ -13894,6 +13938,24 @@ static const VMStateDescription vmstate_ingenic_isp_turns_sub = {
     }
 };
 
+static bool isp_csi_up_needed(void *opaque)
+{
+    IngenicIspState *s = opaque;
+
+    return isp_layout(s)->csi_once_up && s->csi_up;
+}
+
+static const VMStateDescription vmstate_ingenic_isp_csi_up_sub = {
+    .name = TYPE_INGENIC_ISP "/csi-up",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = isp_csi_up_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(csi_up, IngenicIspState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static bool isp_vic_out_needed(void *opaque)
 {
     IngenicIspState *s = opaque;
@@ -13923,6 +13985,7 @@ static int ingenic_isp_pre_load(void *opaque)
         s->vic[v].polled = 0;           /* on the clock before the load */
         s->vic[v].away = 0;
     }
+    s->csi_up = false;
     return 0;
 }
 
@@ -14007,6 +14070,7 @@ static const VMStateDescription vmstate_ingenic_isp = {
         &vmstate_ingenic_isp_raw32_sub,
         &vmstate_ingenic_isp_ivdc_taken_sub,
         &vmstate_ingenic_isp_turns_sub,
+        &vmstate_ingenic_isp_csi_up_sub,
         &vmstate_ingenic_isp_vic_out_sub,
         &vmstate_ingenic_isp_t41_stats_sub,
         &vmstate_ingenic_isp_mdns_sub,
