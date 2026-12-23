@@ -19,7 +19,8 @@
  * that (its virtual clock running on) does not use the hold up: the frame let
  * go then, before the guest ran, had a 7.4 T23 kernel's tx-isp clear the
  * buffer it queued next, run out of list nodes and oops. Nor does a host
- * that keeps the guest's CPU alone from running, for up to 10 s.
+ * that keeps the guest's CPU alone from running, for up to 10 s, or a guest
+ * that has interrupts off all that time, still in its handler.
  *
  * Status bit 28 is raised by each line the ISP sends: cleared, it comes
  * back with the next line, and stays clear through the vertical blank.
@@ -41,6 +42,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
 #include "libqtest.h"
 
 #define ISP             0x13300000
@@ -64,6 +66,7 @@
 #define T32_IVDC        0x13100000
 #define CPM_CLKGR0      0x10000020
 #define CPM_CLKGR1      0x10000028
+#define CPM_VPUCDR      0x10000030
 #define CPM_CIMCDR      0x10000090
 #define FRAME_NS        40000000        /* fps=25 */
 #define MS              1000000
@@ -320,6 +323,95 @@ static void test_switch_starved(void)
     qtest_quit(qts);
 }
 
+#define PROG            0x80010000
+#define PROG_STATUS     0x00500000      /* what the program puts in Status */
+
+/* A kernel that keeps CP0 Status at the word at PROG_STATUS */
+static char *status_kernel(void)
+{
+    static const uint32_t code[] = {
+        0x3c108050,                     /* lui s0, 0x8050 */
+        0x8e080000,                     /* lw t0, 0(s0) */
+        0x40886000,                     /* mtc0 t0, Status */
+        0x000000c0,                     /* ehb */
+        0x1000fffc,                     /* b the lw */
+        0x00000000,                     /* nop */
+    };
+    uint8_t img[64 + sizeof(code)] = { 0 };
+    char *path;
+    int fd = g_file_open_tmp("ingenic-ivdc-pace-XXXXXX", &path, NULL);
+
+    stl_be_p(img, 0x27051956);
+    stl_be_p(img + 12, sizeof(code));
+    stl_be_p(img + 16, PROG);
+    stl_be_p(img + 20, PROG);
+    img[28] = 5;                        /* Linux */
+    img[29] = 5;                        /* MIPS */
+    img[30] = 2;                        /* kernel */
+    for (unsigned i = 0; i < ARRAY_SIZE(code); i++) {
+        stl_le_p(img + 64 + 4 * i, code[i]);
+    }
+    g_assert(write(fd, img, sizeof(img)) == sizeof(img));
+    close(fd);
+    return path;
+}
+
+/* Whether a frame comes within @ms of the host's time */
+static bool took_within(QTestState *qts, int ms)
+{
+    for (int64_t end = g_get_monotonic_time() + ms * 1000;
+         g_get_monotonic_time() < end; g_usleep(5000)) {
+        if (took(qts)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * The guest's CPU runs, on the host's clock: as long as it has interrupts
+ * off the channels may still be set up, and then the ten frame times count
+ */
+static void test_switch_masked(void)
+{
+    g_autofree char *img = status_kernel();
+    QTestState *qts = qtest_initf("-machine ingenic-t23 -accel tcg "
+                                  "-kernel %s "
+                                  "-device image-sensor,model=jxq03,bus=i2c0,"
+                                  "fps=25 -device image-sensor,model=jxq03,"
+                                  "bus=i2c0,address=0x32,input=1,fps=25", img);
+
+    qtest_writel(qts, CPM_CLKGR0, 0);
+    qtest_writel(qts, CPM_CLKGR1, 0);
+    /* MPLL / 3, as the vendor loader has it: the reset value stalls the SoC */
+    qtest_writel(qts, CPM_VPUCDR, 0x60000002);
+    qtest_writel(qts, ISP_CH_EN, 1);
+    qtest_writel(qts, ISP_VIC_SWITCH, 0x80010001);
+    serve(qts, true);
+    qtest_writel(qts, ISP_VIC, 1);
+    g_assert_true(took_within(qts, 20000));
+
+    /* interrupts off (IE clear, then EXL set): 25 frame times each */
+    serve(qts, false);
+    g_assert_false(took_within(qts, 1000));
+    qtest_writel(qts, PROG_STATUS, 0x3);
+    g_assert_false(took_within(qts, 1000));
+    /* on */
+    qtest_writel(qts, PROG_STATUS, 0x1);
+    g_assert_true(took_within(qts, 20000));
+
+    /* off again, and set up: at once */
+    qtest_writel(qts, PROG_STATUS, 0);
+    serve(qts, false);
+    g_assert_false(took_within(qts, 1000));
+    for (int n = 0; n < 3; n++) {
+        qtest_writel(qts, ISP_CH0 + n * 0x100 + 0x44, 0);
+    }
+    g_assert_true(took_within(qts, 5000));
+    qtest_quit(qts);
+    unlink(img);
+}
+
 static void test_switch(void)
 {
     QTestState *qts = qtest_init("-machine ingenic-t23 "
@@ -485,6 +577,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ingenic-ivdc-pace/t23/switch-stall", test_switch_stall);
     qtest_add_func("/ingenic-ivdc-pace/t23/switch-starved",
                    test_switch_starved);
+    qtest_add_func("/ingenic-ivdc-pace/t23/switch-masked",
+                   test_switch_masked);
     qtest_add_func("/ingenic-ivdc-pace/t32/serve", test_t32_serve);
     qtest_add_func("/ingenic-ivdc-pace/t32/scaled", test_t32_scaled);
     return g_test_run();

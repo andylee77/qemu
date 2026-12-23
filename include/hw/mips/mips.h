@@ -19,4 +19,10 @@ void rc4030_dma_write(void *dma, uint8_t *buf, int len);
 
 DeviceState *rc4030_init(rc4030_dma **dmas, IOMMUMemoryRegion **dma_mr);
 
+/*
+ * mips_int.c: whether the guest's code on @cs takes interrupts now, or waits
+ * for one. From the vCPU's own thread, between two blocks (run_on_cpu()).
+ */
+bool cpu_mips_takes_irqs(CPUState *cs);
+
 #endif

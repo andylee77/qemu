@@ -343,6 +343,7 @@
 #include "hw/core/resettable.h"
 #include "system/address-spaces.h"
 #include "exec/icount.h"
+#include "hw/mips/mips.h"
 #include "hw/misc/ingenic-isp.h"
 #include "hw/misc/ingenic-cgu.h"
 #include "hw/misc/ingenic-bus-hang.h"
@@ -10226,7 +10227,11 @@ static ImageSensorState *isp_vic_sensor(IngenicIspState *s, unsigned n)
  * time counted is the time VIC 0 looked, every ms, and the guest's CPU ran
  * or slept: a host that stops QEMU runs the virtual clock on, and its timers
  * before the guest's CPU after, and one with too few CPUs can keep the
- * vCPU's thread alone off them for as long (isp_cpu_away()).
+ * vCPU's thread alone off them for as long (isp_cpu_away()). Nor does the
+ * time count that the guest had interrupts off: it is still in its handler
+ * then. A T23's writes most of the ISP's registers over for the next sensor
+ * there before it sets the channels up, which took a guest 400 ms at times
+ * where it mostly takes 5.
  *
  * Over IVDC the encoder has to start on a frame within some 500 lines of
  * it, the next sensor's frame following on the ring, which silicon's
@@ -10263,15 +10268,17 @@ static void isp_cpu_answer(CPUState *cpu, run_on_cpu_data data)
 {
     IngenicIspState *s = data.host_ptr;
 
+    s->cpu_masked = !cpu_mips_takes_irqs(cpu);
     s->cpu_asked = false;
 }
 
 /*
  * Whether the guest's CPU, which serves the ISP's interrupts, has had no host
- * CPU since VIC 0 last looked. Each look leaves its thread some work, which it
- * does between two blocks of the guest's code, or woken from the guest's
- * wait: undone at the next look, the thread has not run. Only behind a MIPI
- * switch; -icount's clock stands with the CPU, and qtest has none.
+ * CPU since VIC 0 last looked, or was in a handler. Each look leaves its
+ * thread some work, which it does between two blocks of the guest's code, or
+ * woken from the guest's wait: undone at the next look, the thread has not
+ * run. Only behind a MIPI switch; -icount's clock stands with the CPU, and
+ * qtest has none.
  */
 static bool isp_cpu_away(IngenicIspState *s)
 {
@@ -10283,18 +10290,20 @@ static bool isp_cpu_away(IngenicIspState *s)
     }
     s->cpu_asked = true;
     async_run_on_cpu(first_cpu, isp_cpu_answer, RUN_ON_CPU_HOST_PTR(s));
-    return false;
+    return s->cpu_masked;
 }
 
 /*
  * VIC @v looks again: the holds start later by what it missed, looking late,
  * and by all of the time since it last looked if the guest's CPU did not run
+ * or was in a handler
  */
 static void isp_hold_shift(IngenicIspState *s, IngenicIspVic *v, int64_t now)
 {
     int64_t missed = v->polled ? now - v->polled : 0;
+    bool away = !v->n && isp_cpu_away(s) && v->polled;
 
-    if (v->n || !isp_cpu_away(s) || v->away >= SWITCH_AWAY_MAX) {
+    if (!away || v->away >= SWITCH_AWAY_MAX) {
         missed -= SCALE_MS;
     } else {
         v->away++;
@@ -11508,6 +11517,9 @@ static void isp_frame_run(IngenicIspVic *v)
         isp_vic_wait(v, held);
         timer_mod(v->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
         return;
+    }
+    if (v->away) {
+        trace_ingenic_isp_switch_away(v->frame + 1, v->away);
     }
     v->polled = 0;
     v->away = 0;

@@ -23,6 +23,7 @@
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
 #include "hw/core/irq.h"
+#include "hw/mips/mips.h"
 #include "target/mips/cpu.h"
 
 static void cpu_mips_irq_request(void *opaque, int irq, int level)
@@ -61,6 +62,14 @@ void cpu_mips_irq_init_cpu(MIPSCPU *cpu)
         env->irq[i] = qi[i];
     }
     g_free(qi);
+}
+
+bool cpu_mips_takes_irqs(CPUState *cs)
+{
+    uint32_t status = cpu_env(cs)->CP0_Status;
+
+    return cs->halted || (status & (BIT(CP0St_IE) | BIT(CP0St_EXL) |
+                                    BIT(CP0St_ERL))) == BIT(CP0St_IE);
 }
 
 void cpu_mips_soft_irq(CPUMIPSState *env, int irq, int level)
