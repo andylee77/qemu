@@ -215,10 +215,27 @@ static void vif_finalize(Object *obj)
     timer_free(SSTAR_VIF(obj)->timer);
 }
 
+static int vif_post_load(void *opaque, int version_id)
+{
+    SStarVifState *s = opaque;
+
+    /* a frame's period is added to it */
+    if (s->frame_began < 0 || s->frame_began > INT64_MAX / 2) {
+        return -EINVAL;
+    }
+    /* the frame clock never stops */
+    if (!timer_pending(s->timer)) {
+        timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                            NO_SENSOR_NS);
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_sstar_vif = {
     .name = TYPE_SSTAR_VIF,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = vif_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_2DARRAY(regs, SStarVifState, SSTAR_VIF_NUM_BANKS,
                                SSTAR_VIF_NUM_REGS),

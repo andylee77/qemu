@@ -23,6 +23,7 @@
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "sigmastar-i6c-migrate.h"
 
 #define IPU_BASE        0x19000000
 #define IPU_SIZE        0x00390000
@@ -150,6 +151,42 @@ static void test_ipu_two_jobs(void)
     qtest_quit(qts);
 }
 
+/*
+ * Saved with a job in progress: it ends after the load, one done for one
+ * start, whether its timer was in the stream or not
+ */
+static void test_ipu_migrate(void)
+{
+    /* The timer (the delay from 0), then one job pending */
+    static const uint8_t at[] = {
+        0, 0, 0, 0, 0, 0x1e, 0x84, 0x80, 0, 0, 0, 1,
+    };
+    static const uint8_t none[8] = { [0 ... 7] = 0xff };
+    QTestState *qts = ipu_start();
+    g_autofree char *b = NULL;
+    char *file;
+    gsize len;
+
+    qtest_writel(qts, IPU_START, 1);
+    file = i6c_save(qts);
+    g_assert_true(g_file_get_contents(file, &b, &len, NULL));
+    for (int timer = 1; timer >= 0; timer--) {
+        g_assert_true(g_file_set_contents(file, b, len, NULL));
+        if (!timer) {
+            i6c_patch(file, at, sizeof(at), 0, none, sizeof(none));
+        }
+        qts = i6c_load(file, "-machine ssc378de", 0);
+        g_assert_cmphex(qtest_readl(qts, IPU_DONE), ==, 0);
+        qtest_clock_step(qts, DELAY_NS);
+        g_assert_cmphex(qtest_readl(qts, IPU_DONE), ==, 1);
+        qtest_writel(qts, IPU_CLEAR, 1);
+        qtest_clock_step(qts, DELAY_NS * 4);
+        g_assert_cmphex(qtest_readl(qts, IPU_DONE), ==, 0);
+        qtest_quit(qts);
+    }
+    g_free(file);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -157,5 +194,6 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/ipu/job", test_ipu_job);
     qtest_add_func("/sigmastar-i6c/ipu/mask", test_ipu_mask);
     qtest_add_func("/sigmastar-i6c/ipu/two_jobs", test_ipu_two_jobs);
+    qtest_add_func("/sigmastar-i6c/ipu/migrate", test_ipu_migrate);
     return g_test_run();
 }

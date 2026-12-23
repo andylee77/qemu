@@ -29,6 +29,7 @@
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "sigmastar-i6c-migrate.h"
 
 #define RIU                 0x1F000000
 #define REG(bank, r)        (RIU + (bank) * 0x200 + (r) * 4)
@@ -89,11 +90,12 @@
 #define MS                  1000000LL
 #define FRAME               33333333LL      /* 30 frames a second */
 
+#define VIDEO_ARGS          "-machine ssc377d " \
+                            "-device image-sensor,model=gc4653,bus=i2c1"
+
 static QTestState *video_start(void)
 {
-    QTestState *qts = qtest_init("-machine ssc377d "
-                                 "-device image-sensor,model=gc4653,"
-                                 "bus=i2c1");
+    QTestState *qts = qtest_init(VIDEO_ARGS);
 
     qtest_irq_intercept_in(qts, "/machine/gic");
     qtest_writew(qts, INTC_IRQ_MASK(SCL_LINE),
@@ -572,6 +574,63 @@ static void test_statistics(void)
     qtest_quit(qts);
 }
 
+/*
+ * Saved in the middle of a frame: it ends when it would have, and the next
+ * ones follow. Without the frame clock's timer in the stream the clock
+ * starts again. A state no machine saves is refused
+ */
+static void test_migrate(void)
+{
+    /* The last registers of the VIF and of the scaler */
+    static const uint8_t vif[] = { 0x5a, 0x01, 0x5a, 0x02 };
+    static const uint8_t scl[] = { 0x5a, 0x03, 0x5a, 0x04 };
+    /* the VIF: pending[3], frame_no, mid_frame, frame_began, the timer */
+    enum { BEGAN = 4 + 3 * 2 + 8 + 1, TIMER = BEGAN + 8 };
+    static const uint8_t none[8] = { [0 ... 7] = 0xff };
+    QTestState *qts = video_start();
+    g_autofree char *b = NULL;
+    int64_t now;
+    char *file;
+    gsize len;
+
+    qtest_writew(qts, REG(0x130A, 0x7e), 0x5a01);
+    qtest_writew(qts, REG(0x130A, 0x7f), 0x5a02);
+    qtest_writew(qts, SCL_IRQ(0x7e), 0x5a03);
+    qtest_writew(qts, SCL_IRQ(0x7f), 0x5a04);
+    now = qtest_clock_step(qts, 101 * MS);
+    g_assert_cmphex(qtest_readw(qts, VIF(VIF_RAW)), ==, 0x0001);
+    clear_all(qts);
+    file = i6c_save(qts);
+    g_assert_true(g_file_get_contents(file, &b, &len, NULL));
+
+    i6c_patch(file, vif, sizeof(vif), BEGAN, none, sizeof(none));
+    i6c_load_fails(file, VIDEO_ARGS);
+    g_assert_true(g_file_set_contents(file, b, len, NULL));
+    i6c_patch(file, scl, sizeof(scl), 4, none, 2);
+    i6c_load_fails(file, VIDEO_ARGS);
+
+    g_assert_true(g_file_set_contents(file, b, len, NULL));
+    qts = i6c_load(file, VIDEO_ARGS, now);
+    g_assert_cmphex(qtest_readw(qts, VIF(VIF_RAW)), ==, 0);
+    qtest_clock_step(qts, 20 * MS);
+    g_assert_cmphex(qtest_readw(qts, VIF(VIF_RAW)), ==, 0);
+    qtest_clock_step(qts, 10 * MS);
+    g_assert_cmphex(qtest_readw(qts, VIF(VIF_RAW)), ==, 0x0002);
+    g_assert_cmphex(qtest_readw(qts, SCL_IRQ(SCL_STATUS)), ==, 0x0004);
+    g_assert_cmphex(qtest_readw(qts, ISP(ISP_FRM_CNT)), ==, 0x0101);
+    qtest_clock_step(qts, 30 * FRAME);
+    g_assert_cmphex(qtest_readw(qts, ISP(ISP_FRM_CNT)), ==, 0x1f1f);
+    qtest_quit(qts);
+
+    g_assert_true(g_file_set_contents(file, b, len, NULL));
+    i6c_patch(file, vif, sizeof(vif), TIMER, none, sizeof(none));
+    qts = i6c_load(file, VIDEO_ARGS, now);
+    qtest_clock_step(qts, 200 * MS);
+    g_assert_cmphex(qtest_readw(qts, VIF(VIF_RAW)), ==, 0x0003);
+    qtest_quit(qts);
+    g_free(file);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -583,6 +642,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/video/output", test_output);
     qtest_add_func("/sigmastar-i6c/video/frame_port", test_frame_port);
     qtest_add_func("/sigmastar-i6c/video/size_limit", test_size_limit);
+    qtest_add_func("/sigmastar-i6c/video/migrate", test_migrate);
     qtest_add_func("/sigmastar-i6c/video/ring", test_ring);
     qtest_add_func("/sigmastar-i6c/video/narrow_chroma", test_narrow_chroma);
     qtest_add_func("/sigmastar-i6c/video/ring_flag", test_ring_flag);

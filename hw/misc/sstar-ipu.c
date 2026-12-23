@@ -160,10 +160,22 @@ static void ipu_finalize(Object *obj)
     timer_free(SSTAR_IPU(obj)->timer);
 }
 
+/* A job in progress has a timer; without one its end would never come */
+static int ipu_post_load(void *opaque, int version_id)
+{
+    SStarIpuState *s = opaque;
+
+    if (s->pending && !timer_pending(s->timer)) {
+        ipu_arm(s);
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_sstar_ipu = {
     .name = TYPE_SSTAR_IPU,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = ipu_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_TIMER_PTR(timer, SStarIpuState),
         VMSTATE_UINT32(pending, SStarIpuState),

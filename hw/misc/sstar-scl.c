@@ -520,10 +520,18 @@ static void scl_init(Object *obj)
  * The ring's frame is not migrated: until the next frame's end the encoder
  * reads the ring in memory
  */
+static int scl_post_load(void *opaque, int version_id)
+{
+    SStarSclState *s = opaque;
+
+    return s->pending >> 48 ? -EINVAL : 0;      /* 48 sources */
+}
+
 static const VMStateDescription vmstate_sstar_scl = {
     .name = TYPE_SSTAR_SCL,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = scl_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_2DARRAY(regs, SStarSclState, SSTAR_SCL_NUM_BANKS,
                                SSTAR_SCL_NUM_REGS),
