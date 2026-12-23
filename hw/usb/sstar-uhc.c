@@ -16,7 +16,8 @@
  * register X / 2 and its bits 31:16 in register X / 2 + 1. A write to
  * the low half is held until the high half is written, which writes
  * the whole register, as the vendor driver writes the low half first.
- * A low half written as two bytes is put together while it is held.
+ * A low half written as two bytes is put together while it is held. A
+ * high half written with none held leaves the low half as it reads.
  * Offsets 0x80 to 0xFF are the glue's ECO and MIU settings, kept as
  * written.
  *
@@ -89,6 +90,7 @@ static void uhc_write(void *opaque, hwaddr addr, uint64_t value,
     uint16_t rest = half ? cur >> 16 : cur;
     /* The status bits of this low half, which a guest ends by writing 1 */
     uint16_t events = 0;
+    uint16_t low;
 
     if (x >= SSTAR_UHC_EXT_BASE) {
         s->ext[(x - SSTAR_UHC_EXT_BASE) / 4] =
@@ -104,24 +106,22 @@ static void uhc_write(void *opaque, hwaddr addr, uint64_t value,
         events = PORTSC_RWC_MASK;
     }
 
+    /*
+     * The low half held for the high half, or with none held as it reads,
+     * less the events: one that reads 1 is not one the guest ends.
+     */
+    low = s->held & BIT(x / 4) ? s->low[x / 4] : cur & ~events;
+
     if (!half) {
-        /*
-         * Held for the high half. A second byte joins what is held. A
-         * first one takes the other byte as it reads, less the events:
-         * one that reads 1 is not one the guest ends.
-         */
-        rest = s->held & BIT(x / 4) ? s->low[x / 4] : rest & ~events;
-        s->low[x / 4] = sstar_riu_slot_write(rest, addr, size, value);
+        s->low[x / 4] = sstar_riu_slot_write(low, addr, size, value);
         s->held |= BIT(x / 4);
         return;
     }
 
     /* not confirmed on silicon: the high half's write commits */
     rest = sstar_riu_slot_write(rest, addr, size, value);
-    address_space_stl_le(&s->regs_as, x, s->low[x / 4] | rest << 16,
+    address_space_stl_le(&s->regs_as, x, low | rest << 16,
                          MEMTXATTRS_UNSPECIFIED, NULL);
-    /* The next high half alone ends no event that came since */
-    s->low[x / 4] &= ~events;
     s->held &= ~BIT(x / 4);
 }
 

@@ -36,7 +36,7 @@ struct SStarUhcState {
     AddressSpace dma_as;
     uint64_t dram_base;         /* CPU address of bus address 0 */
 
-    uint16_t low[SSTAR_UHC_EHCI_SIZE / 4];  /* low halves written */
+    uint16_t low[SSTAR_UHC_EHCI_SIZE / 4];  /* low halves held */
     uint32_t held;              /* bit x / 4: low waits for its high half */
     uint32_t ext[(SSTAR_UHC_EHCI_SIZE - SSTAR_UHC_EXT_BASE) / 4];
     uint16_t utmi_regs[SSTAR_UHC_BANK_REGS];

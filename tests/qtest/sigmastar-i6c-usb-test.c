@@ -17,7 +17,8 @@
  * change in USBSTS; the frame list's rollover raises the interrupt,
  * which clearing USBSTS lowers; the glue's registers from 0x80 hold
  * what is written. A low half written as two bytes, in either order and
- * with a save between them, takes effect whole.
+ * with a save between them, takes effect whole; a high half alone changes
+ * no low half.
  */
 
 #include "qemu/osdep.h"
@@ -191,6 +192,18 @@ static void test_ehci_bytes(void)
     qtest_writeb(qts, UHC_LO(ASYNCLISTADDR), 0x40);
     qtest_writew(qts, UHC_HI(ASYNCLISTADDR), 0x0020);
     g_assert_cmphex(ehci_rd(qts, ASYNCLISTADDR), ==, 0x00200040);
+
+    /* A high half alone leaves the low half as a reset left it */
+    ehci_wr(qts, USBCMD, CMD_ITC_HI << 16 | CMD_HCRESET);
+    qtest_writew(qts, UHC_HI(ASYNCLISTADDR), 0x0030);
+    g_assert_cmphex(ehci_rd(qts, ASYNCLISTADDR), ==, 0x00300000);
+
+    /* So a byte of USBCMD's high half does not reset once more */
+    ehci_wr(qts, USBCMD, CMD_ITC_HI << 16 | CMD_HCRESET);
+    ehci_wr(qts, ASYNCLISTADDR, 0x00205040);
+    qtest_writeb(qts, UHC_HI(USBCMD), 0x01);
+    g_assert_cmphex(ehci_rd(qts, USBCMD) >> 16, ==, 0x01);
+    g_assert_cmphex(ehci_rd(qts, ASYNCLISTADDR), ==, 0x00205040);
 
     /* A machine reset drops the bytes that are held */
     qtest_writeb(qts, UHC_LO(ASYNCLISTADDR), 0xc0);
