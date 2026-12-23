@@ -75,6 +75,8 @@
 #define JMP_READY       BIT(26)
 #define JMP_IRQ         BIT(25)
 
+#define STALL_CORE      BIT(8)      /* on the decoder core's interrupt */
+
 #define MAX_COMMANDS    (1 << 20)
 
 /*
@@ -359,6 +361,15 @@ static bool vc8000d_run(IngenicA1Vc8000dState *s, uint64_t addr)
             addr += 8;
             break;
         case OP_STALL:
+            if (!(w[0] & STALL_CORE) && !s->job) {
+                /*
+                 * The cache channel's, as each job shuts it. An A1N gets
+                 * from a job's stall to the next buffer in the core's own
+                 * time within some 40 us, so this one takes none here.
+                 */
+                addr += 8;
+                break;
+            }
             s->resume = addr + 8;
             s->stalled = true;
             if (!s->job) {

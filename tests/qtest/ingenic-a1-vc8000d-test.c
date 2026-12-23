@@ -416,6 +416,32 @@ static void test_job_time(void)
 }
 
 /*
+ * libimp ends a job with a stall on the cache channel too, after it shuts
+ * it: the job takes its time once
+ */
+static void test_cache_stall(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-a1");
+    const uint32_t buf[] = {
+        OP_WREG(1, 0x100c), 0,
+        OP_WREG(1, 0x1004), 1,
+        OP_STALL(0x100), 0,
+        OP_WREG(1, 0x2020), 0,
+        OP_STALL(0x400), 0,
+        OP_JMP, 0, 0, 7,
+    };
+
+    put(qts, RAM, buf, ARRAY_SIZE(buf));
+    qtest_writel(qts, VCMD + 0x50, RAM);
+    qtest_writel(qts, VCMD + 0x40, 0x01);
+    qtest_clock_step(qts, 543999);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 0);
+    qtest_clock_step(qts, 1);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 2);
+    qtest_quit(qts);
+}
+
+/*
  * CPU0 runs the chain and waits for its end, over and over, and keeps how
  * long that takes by the 24 MHz OST. CPU1 reads a register of the decoder
  * all the time. An exception on either leaves its cause.
@@ -620,6 +646,7 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-a1-vc8000d/pp-downscale", test_pp_downscale);
     qtest_add_func("ingenic-a1-vc8000d/pp-crop", test_pp_crop);
     qtest_add_func("ingenic-a1-vc8000d/job-time", test_job_time);
+    qtest_add_func("ingenic-a1-vc8000d/cache-stall", test_cache_stall);
     qtest_add_func("ingenic-a1-vc8000d/thread/smp", test_thread_smp);
     qtest_add_func("ingenic-a1-vc8000d/thread/stop", test_thread_stop);
     qtest_add_func("ingenic-a1-vc8000d/thread/reset", test_thread_reset);
