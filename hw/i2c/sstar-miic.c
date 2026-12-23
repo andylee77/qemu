@@ -111,7 +111,13 @@ static void miic_send(SStarMiicState *s, uint8_t byte)
     bool nack;
 
     if (s->started) {
-        /* The address byte: 7-bit address and the direction */
+        /*
+         * The address byte: 7-bit address and the direction. After a
+         * repeated START to another address, the device of the first one
+         * still answers: QEMU's I2C core looks for the address only when
+         * no transfer is open. A repeated START that turns the same device
+         * around, to read what a write chose, is not affected.
+         */
         s->started = false;
         nack = i2c_start_transfer(s->bus, byte >> 1, byte & 1) != 0;
         s->open = !nack;
