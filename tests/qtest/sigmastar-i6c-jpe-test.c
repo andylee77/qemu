@@ -267,11 +267,22 @@ static void test_overflow(void)
 {
     QTestState *qts = jpe_start();
 
-    set_addr(qts, OUT_END, OUT + ROOM);
+    /* After one that fits, whose results are not this one's */
+    fire(qts, 0x0010);
+    g_assert_cmphex(wait_end(qts), ==, DONE);
+    set_addr(qts, OUT_START, OUT + ROOM + 0x4000);
+    set_addr(qts, OUT_END, OUT + ROOM + 0x4000);
     fire(qts, 0x0010);
     g_assert_cmphex(wait_end(qts), ==, OFLOW);
     g_assert_true(qtest_get_irq(qts, SPI_IRQ(JPE_LINE)));
-    g_assert_cmphex(qtest_readb(qts, DRAM + OUT + ROOM), ==, 0xaa);
+    g_assert_cmphex(qtest_readb(qts, DRAM + OUT + ROOM + 0x4000), ==, 0xaa);
+    g_assert_cmphex(get32(qts, RES_START), ==, (OUT + ROOM + 0x4000) >> 4);
+    g_assert_cmphex(get32(qts, RES_END), ==, (OUT + ROOM + 0x4000) >> 4);
+    g_assert_cmpuint(get32(qts, RES_COUNT), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, DRAM + REC), ==, 0x07000000 | OFLOW);
+    g_assert_cmphex(qtest_readl(qts, DRAM + REC + 4), ==,
+                    (OUT + ROOM + 0x4000) >> 4);
+    g_assert_cmpuint(qtest_readl(qts, DRAM + REC + 12), ==, 0);
     qtest_quit(qts);
 }
 

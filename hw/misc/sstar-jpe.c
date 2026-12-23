@@ -35,7 +35,8 @@
  *   0x51-0x54   OUT_START and OUT_END (its last 16-byte unit) >> 4
  *   0x60-0x62   bit 0 enable, then the result record's address >> 4
  *   0x63-0x68   at the picture's end: OUT_START again, the last 16-byte
- *               unit written, and the bytes written (32 bits)
+ *               unit written, and the bytes written (32 bits); OUT_START
+ *               twice and 0 when the buffer was too small
  *
  * At the picture's end, with reg 0x60 bit 0 set, the JPE also writes a
  * result record to memory, eight 32-bit little-endian words: +0 0x07 in
@@ -240,29 +241,32 @@ static void jpe_done(void *opaque, int ret)
     }
     s->busy = false;
     s->regs[R_CTRL] &= ~CTRL_START;
+    first = j->start >> 4;
+    s->regs[R_RES_START] = first;
+    s->regs[R_RES_START + 1] = first >> 16;
     if (j->end < j->start || len > j->end - j->start) {
+        /* not confirmed on silicon: nothing written, and so reported */
+        len = 0;
+        last = first;
         s->status |= IRQ_OFLOW;
         trace_sstar_jpe_done(s->pictures, 0, true);
     } else {
         sstar_miu_write(&s->miu_as, j->start, j->out->data, len);
         s->pictures++;
         /* not confirmed on silicon: the end is the last unit written */
-        first = j->start >> 4;
-        s->regs[R_RES_START] = first;
-        s->regs[R_RES_START + 1] = first >> 16;
         last = (j->start + len - 1) >> 4;
-        s->regs[R_RES_END] = last;
-        s->regs[R_RES_END + 1] = last >> 16;
-        s->regs[R_RES_COUNT] = len;
-        s->regs[R_RES_COUNT + 1] = len >> 16;
-        /* not confirmed on silicon: a cycle a pixel */
-        cycles = j->width * j->height;
-        s->regs[R_CYCLES] = cycles;
-        s->regs[R_CYCLES + 1] = cycles >> 16;
         s->status |= IRQ_DONE;
         event = IRQ2_DONE;
         trace_sstar_jpe_done(s->pictures, len, false);
     }
+    s->regs[R_RES_END] = last;
+    s->regs[R_RES_END + 1] = last >> 16;
+    s->regs[R_RES_COUNT] = len;
+    s->regs[R_RES_COUNT + 1] = len >> 16;
+    /* not confirmed on silicon: a cycle a pixel */
+    cycles = j->width * j->height;
+    s->regs[R_CYCLES] = cycles;
+    s->regs[R_CYCLES + 1] = cycles >> 16;
     jpe_record(s);
     jpe_job_free(j);
     jpe_update(s);
