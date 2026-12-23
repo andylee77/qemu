@@ -103,6 +103,13 @@ typedef struct AtbmBle {
     uint8_t rand_addr[6];
     bool adv;
     uint8_t adv_type;
+    /* LE Set Scan Parameters, and the scan and address resolution enables */
+    uint8_t scan_param[7];
+    bool scan;
+    bool resolve;
+    /* the resolving list: identity address type and address, no keys */
+    uint8_t resolve_n;
+    uint8_t resolve_list[8 * 7];
     uint8_t adv_len;
     uint8_t adv_data[31];
     uint8_t rsp_len;

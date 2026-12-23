@@ -57,10 +57,20 @@
 #define HCI_OP_LE_SET_ADV_DATA  0x2008
 #define HCI_OP_LE_SET_RSP_DATA  0x2009
 #define HCI_OP_LE_SET_ADV_EN    0x200a
+#define HCI_OP_LE_SET_SCAN_PARAM 0x200b
+#define HCI_OP_LE_SET_SCAN_EN   0x200c
 #define HCI_OP_LE_READ_REMOTE_FEAT 0x2016
+#define HCI_OP_LE_ADD_RESOLVING 0x2027
+#define HCI_OP_LE_REMOVE_RESOLVING 0x2028
+#define HCI_OP_LE_CLEAR_RESOLVING 0x2029
+#define HCI_OP_LE_READ_RESOLVING_SIZE 0x202a
+#define HCI_OP_LE_SET_RESOLVE_EN 0x202d
+#define HCI_OGF_VENDOR          0x3f
 
 #define HCI_STATUS_UNKNOWN_CMD  0x01
 #define HCI_STATUS_UNKNOWN_CONN 0x02
+#define HCI_STATUS_NO_MEMORY    0x07
+#define HCI_STATUS_DISALLOWED   0x0c
 #define HCI_STATUS_INVALID_PARAM 0x12
 #define HCI_REASON_REMOTE_USER  0x13
 #define HCI_REASON_LOCAL_HOST   0x16
@@ -71,6 +81,7 @@
 /* What the controller says of itself: assumed */
 #define LE_BUF_LEN              251
 #define LE_BUF_COUNT            8
+#define RESOLVING_SIZE          8
 #define CONN_HANDLE             0x0001
 #define CONN_INTERVAL           24      /* 30 ms */
 #define CONN_TIMEOUT            200     /* 2 s */
@@ -364,6 +375,13 @@ static bool chr_uuid(const uint8_t *u, unsigned i)
     return !memcmp(u + 1, improv_uuid + 1, 15) && u[0] == i;
 }
 
+/* No Improv service on this device: the phone has nothing to do here */
+static void phone_give_up(AtbmCore *c)
+{
+    c->ble_state.phone_done = true;
+    ble_disconnect(c, HCI_REASON_REMOTE_USER);
+}
+
 /* A phone's ATT request got its answer */
 static void phone_att(AtbmCore *c, const uint8_t *p, unsigned n)
 {
@@ -388,6 +406,9 @@ static void phone_att(AtbmCore *c, const uint8_t *p, unsigned n)
             phone_chars_done(c);
         } else if (n >= 5 && p[4] == 0x0a && b->step == PH_CCCD) {
             phone_cccd_done(c);
+        } else if (n >= 5 && p[4] == 0x0a && b->step == PH_SERVICE &&
+                   !b->svc_start) {
+            phone_give_up(c);
         } else {
             b->step = PH_DONE;
         }
@@ -420,7 +441,7 @@ static void phone_att(AtbmCore *c, const uint8_t *p, unsigned n)
         } else if (b->next && b->next != 1) {
             phone_read_group(c);
         } else {
-            b->step = PH_DONE;
+            phone_give_up(c);
         }
         break;
     case PH_CHARS:
@@ -518,20 +539,14 @@ static void phone_scan(AtbmCore *c)
         (b->adv_type != ADV_IND && b->adv_type != ADV_DIRECT_IND_HI)) {
         return;
     }
-    /* it looks for the Improv service's UUID in the advertising data */
-    for (unsigned i = 0; i + 18 <= b->adv_len; i += b->adv_data[i] + 1u) {
-        if (!b->adv_data[i]) {
-            break;
-        }
-        if (b->adv_data[i] == 17 && b->adv_data[i + 1] >= 6 &&
-            b->adv_data[i + 1] <= 7 &&
-            !memcmp(b->adv_data + i + 2, improv_uuid, 16)) {
-            b->step = PH_ADV;
-            timer_mod(b->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
-                                PHONE_CONNECT_MS);
-            return;
-        }
-    }
+    /*
+     * It connects to a connectable device whatever it advertises, and
+     * looks for the Improv service's UUID there; the data only says
+     * whether that is worth doing
+     */
+    b->step = PH_ADV;
+    timer_mod(b->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
+                        PHONE_CONNECT_MS);
 }
 
 /* ---- the controller ---- */
@@ -663,6 +678,84 @@ static void ble_cmd(AtbmCore *c, const uint8_t *p, size_t len)
         ble_complete(c, op, 0, NULL, 0);
         phone_scan(c);
         return;
+    case HCI_OP_LE_SET_SCAN_PARAM: {
+        /*
+         * type, interval, window (0.625 ms units, 4 to 0x4000), own address
+         * type and filter policy
+         */
+        unsigned iv = plen == 7 ? lduw_le_p(a + 1) : 0;
+        unsigned win = plen == 7 ? lduw_le_p(a + 3) : 0;
+
+        if (plen != 7 || a[0] > 1 || iv < 4 || iv > 0x4000 || win < 4 ||
+            win > iv || a[5] > 3 || a[6] > 3) {
+            status = HCI_STATUS_INVALID_PARAM;
+        } else if (b->scan) {
+            status = HCI_STATUS_DISALLOWED;
+        } else {
+            memcpy(b->scan_param, a, 7);
+        }
+        break;
+    }
+    case HCI_OP_LE_SET_SCAN_EN:
+        /* no other device is on the air: scanning reports nothing */
+        if (plen != 2 || a[0] > 1 || a[1] > 1) {
+            status = HCI_STATUS_INVALID_PARAM;
+            break;
+        }
+        b->scan = a[0];
+        break;
+    case HCI_OP_LE_ADD_RESOLVING:
+    case HCI_OP_LE_REMOVE_RESOLVING:
+    case HCI_OP_LE_CLEAR_RESOLVING: {
+        /* identity address type and address, and (to add) the two keys */
+        unsigned want = op == HCI_OP_LE_ADD_RESOLVING ? 39 :
+                        op == HCI_OP_LE_REMOVE_RESOLVING ? 7 : 0;
+        int i;
+
+        if (plen != want || (want && a[0] > 1)) {
+            status = HCI_STATUS_INVALID_PARAM;
+            break;
+        }
+        if (b->resolve && (b->adv || b->scan)) {
+            status = HCI_STATUS_DISALLOWED;
+            break;
+        }
+        for (i = 0; i < b->resolve_n; i++) {
+            if (want && !memcmp(b->resolve_list + i * 7, a, 7)) {
+                break;
+            }
+        }
+        if (op == HCI_OP_LE_CLEAR_RESOLVING) {
+            b->resolve_n = 0;
+        } else if (op == HCI_OP_LE_ADD_RESOLVING) {
+            if (i < b->resolve_n) {
+                status = HCI_STATUS_INVALID_PARAM;
+            } else if (b->resolve_n == RESOLVING_SIZE) {
+                status = HCI_STATUS_NO_MEMORY;
+            } else {
+                memcpy(b->resolve_list + b->resolve_n++ * 7, a, 7);
+            }
+        } else if (i == b->resolve_n) {
+            status = HCI_STATUS_UNKNOWN_CONN;
+        } else {
+            memmove(b->resolve_list + i * 7, b->resolve_list + (i + 1) * 7,
+                    (--b->resolve_n - i) * 7);
+        }
+        break;
+    }
+    case HCI_OP_LE_READ_RESOLVING_SIZE:
+        ret[0] = RESOLVING_SIZE;
+        n = 1;
+        break;
+    case HCI_OP_LE_SET_RESOLVE_EN:
+        if (plen != 1 || a[0] > 1) {
+            status = HCI_STATUS_INVALID_PARAM;
+        } else if (b->adv || b->scan) {
+            status = HCI_STATUS_DISALLOWED;
+        } else {
+            b->resolve = a[0];
+        }
+        break;
     case HCI_OP_LE_READ_REMOTE_FEAT:
         if (plen != 2 || lduw_le_p(a) != b->conn || !b->conn) {
             ble_status(c, op, plen != 2 ? HCI_STATUS_INVALID_PARAM
@@ -689,7 +782,14 @@ static void ble_cmd(AtbmCore *c, const uint8_t *p, size_t len)
         ble_disconnect(c, HCI_REASON_LOCAL_HOST);
         return;
     default:
-        status = HCI_STATUS_UNKNOWN_CMD;
+        /*
+         * The stock Wyze Bulb Cam host sends vendor commands 0xff01 (1
+         * byte) and 0xff05 (15 bytes: a length and the device name) and
+         * sets its scan parameters again after each one, forever, while
+         * they are answered "unknown command". A vendor command has no
+         * meaning here: it is accepted.
+         */
+        status = op >> 10 == HCI_OGF_VENDOR ? 0 : HCI_STATUS_UNKNOWN_CMD;
         break;
     }
     ble_complete(c, op, status, ret, n);
@@ -752,7 +852,7 @@ static bool atbm_ble_needed(void *opaque)
 
 const VMStateDescription vmstate_atbm_ble = {
     .name = "atbm-core/ble",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .needed = atbm_ble_needed,
     .fields = (const VMStateField[]) {
@@ -778,6 +878,11 @@ const VMStateDescription vmstate_atbm_ble = {
         VMSTATE_UINT16_ARRAY(ble_state.cccd, AtbmCore, 5),
         VMSTATE_UINT8(ble_state.subs, AtbmCore),
         VMSTATE_UINT8(ble_state.state, AtbmCore),
+        VMSTATE_UINT8_ARRAY_V(ble_state.scan_param, AtbmCore, 7, 2),
+        VMSTATE_BOOL_V(ble_state.scan, AtbmCore, 2),
+        VMSTATE_BOOL_V(ble_state.resolve, AtbmCore, 2),
+        VMSTATE_UINT8_V(ble_state.resolve_n, AtbmCore, 2),
+        VMSTATE_UINT8_ARRAY_V(ble_state.resolve_list, AtbmCore, 56, 2),
         VMSTATE_END_OF_LIST()
     },
 };

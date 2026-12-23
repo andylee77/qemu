@@ -1122,6 +1122,15 @@ static void test_6461_wdt_migrate(const void *data)
  */
 #define BLE_QEMU        "-machine ingenic-t41 -device atbm6031x,bus=msc0," \
                         "mac=02:00:00:60:31:01"
+#define BLE_QEMU_6062S  "-machine ingenic-t41 -device atbm6062s,bus=msc0," \
+                        "mac=02:00:00:60:62:01"
+/*
+ * The chip under test: its MAC's second octet, and whether its driver waits
+ * for a confirm of each HCI packet
+ */
+static const char *ble_qemu = BLE_QEMU;
+static uint8_t ble_chip = 0x31;
+static bool ble_cnf = true;
 static const uint8_t improv_uuid[16] = {
     0x00, 0x80, 0x26, 0x78, 0x74, 0x27, 0x63, 0x46,
     0x72, 0x22, 0x28, 0x62, 0x68, 0x77, 0x46, 0x00,
@@ -1145,10 +1154,29 @@ static void ble_boot(QTestState *qts)
 
 static QTestState *ble_start(const char *opts)
 {
-    QTestState *qts = qtest_initf("%s%s", BLE_QEMU, opts);
+    QTestState *qts = qtest_initf("%s%s", ble_qemu, opts);
 
     ble_boot(qts);
     return qts;
+}
+
+/* The ATBM6062S: a Wi-Fi 6 driver, wide headers, no confirm for a packet */
+static QTestState *ble6_start(const char *opts)
+{
+    ble_qemu = BLE_QEMU_6062S;
+    ble_chip = 0x62;
+    ble_cnf = false;
+    tx_hdr = 32;
+    return ble_start(opts);
+}
+
+static void ble6_quit(QTestState *qts)
+{
+    tx_hdr = 8;
+    ble_qemu = BLE_QEMU;
+    ble_chip = 0x31;
+    ble_cnf = true;
+    qtest_quit(qts);
 }
 
 /*
@@ -1160,6 +1188,9 @@ static void ble_push(QTestState *qts, const void *pkt, size_t n)
     Msg c;
 
     msg_push(qts, 0x09c0, pkt, n);
+    if (!ble_cnf) {
+        return;
+    }
     g_assert_true(msg_pop(qts, &c));
     g_assert_cmphex(c.id, ==, 0x0dc0);
     g_assert_cmpuint(c.len, ==, 4);
@@ -1393,7 +1424,7 @@ static void ble_connected(QTestState *qts, Msg *m)
     g_assert_cmpuint(lduw_le_p(m->body + 5), ==, HANDLE);
     g_assert_cmpuint(m->body[7], ==, 1);
     g_assert_cmpmem(m->body + 9, 6,
-                    ((uint8_t[]){ 0x02, 0x31, 0x60, 0x00, 0x00, 0x02 }), 6);
+                    ((uint8_t[]){ 0x02, ble_chip, 0x60, 0x00, 0x00, 0x02 }), 6);
     g_assert_cmpuint(lduw_le_p(m->body + 27), ==, 24);
     g_assert_cmpuint(lduw_le_p(m->body + 31), ==, 200);
     g_assert_true(msg_pop(qts, m));
@@ -1618,7 +1649,7 @@ static void test_6031x_ble_migrate(const void *data)
     qtest_qmp_assert_success(src, "{ 'execute': 'migrate', 'arguments': "
                              "{ 'uri': %s } }", uri);
     wait_status(src, "query-migrate", "active");
-    dst = qtest_initf("%s%s -incoming %s", BLE_QEMU, opts, uri);
+    dst = qtest_initf("%s%s -incoming %s", ble_qemu, opts, uri);
     wait_status(dst, "query-status", "inmigrate");
     qtest_qmp_assert_success(dst, "{ 'execute': 'cont' }");
     if (mid) {
@@ -1630,6 +1661,177 @@ static void test_6031x_ble_migrate(const void *data)
     }
     qtest_quit(dst);
     qtest_quit(src);
+    unlink(path);
+}
+
+/*
+ * The stock Wyze Bulb Cam's BLE host on the ATBM6062S: its start-up in its
+ * own order and with its own values, then its advertising and the scan
+ * set-up it repeats. No packet is confirmed; each gets one answer.
+ */
+static void test_6062s_ble_start(void)
+{
+    QTestState *qts = ble6_start("");
+    static const uint8_t mask[8] = { 0x90, 0x80, 0x00, 0x02, 0x00, 0x80, 0x00,
+                                     0x20 };
+    static const uint8_t mask2[8] = { 0, 0, 0x80 };
+    static const uint8_t lemask[8] = { 0x7f, 0x1e, 0x0f };
+    static const uint8_t adv[32] = {
+        0x18, 0x02, 0x01, 0x06, 0x06, 0x09, 'H', 'L', '_', 'B', 'C',
+        0x0d, 0xff, 0x70, 0x08, 0x0b, 0x01, 0x80, 1, 2, 3, 4, 5, 6, 0, 2
+    };
+    static const uint8_t advp[15] = { 0x80, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0,
+                                      0, 0, 0x07, 0 };
+    static const uint8_t name[15] = { 0x0e, 'w', 'y', 'z', 'e', '-', 'l', 'i',
+                                      'g', 'h', 't', 'b', 'u', 'l', 'b' };
+    static const uint8_t scanp[7] = { 1, 0xa0, 0, 0x32, 0, 0, 0 };
+    static const uint8_t scan_on[2] = { 1, 0 };
+    static const uint8_t scan_off[2] = { 0, 0 };
+    uint8_t one = 1, zero = 0, vend = 0x0e;
+    uint8_t ident[39] = { 1, 1, 2, 3, 4, 5, 6 };
+    uint8_t bad[7];
+    Msg m;
+
+    hci_ok(qts, &m, 0x0c03, NULL, 0, 0);
+    hci_ok(qts, &m, 0x1001, NULL, 0, 8);
+    hci_ok(qts, &m, 0x1003, NULL, 0, 8);
+    hci_ok(qts, &m, 0x0c01, mask, sizeof(mask), 0);
+    hci_ok(qts, &m, 0x0c63, mask2, sizeof(mask2), 0);
+    hci_ok(qts, &m, 0x2001, lemask, sizeof(lemask), 0);
+    hci_ok(qts, &m, 0x2002, NULL, 0, 3);
+    hci_ok(qts, &m, 0x2003, NULL, 0, 8);
+    hci_ok(qts, &m, 0x1009, NULL, 0, 6);
+    g_assert_cmpmem(m.body + 7, 6,
+                    ((uint8_t[]){ 0x01, 0x62, 0x60, 0x00, 0x00, 0x02 }), 6);
+    /* address resolution off, advertising off, its vendor commands */
+    hci_ok(qts, &m, 0x202d, &zero, 1, 0);
+    hci_ok(qts, &m, 0x2029, NULL, 0, 0);
+    hci_ok(qts, &m, 0x2027, ident, sizeof(ident), 0);
+    hci_ok(qts, &m, 0x200a, &zero, 1, 0);
+    hci_ok(qts, &m, 0xff01, &vend, 1, 0);
+    hci_ok(qts, &m, 0x2008, adv, sizeof(adv), 0);
+    hci_ok(qts, &m, 0x2006, advp, sizeof(advp), 0);
+    hci_ok(qts, &m, 0x200a, &one, 1, 0);
+    /* the loop: its vendor command, then the scan parameters */
+    for (int i = 0; i < 3; i++) {
+        hci_ok(qts, &m, 0xff05, name, sizeof(name), 0);
+        hci_ok(qts, &m, 0x200b, scanp, sizeof(scanp), 0);
+    }
+    /* resolution cannot change while advertising */
+    hci_refused(qts, 0x202d, &one, 1, 0x0c);
+    hci_refused(qts, 0x2029, &one, 1, 0x12);
+    /* parameters that are out of range, a window larger than the interval */
+    memcpy(bad, scanp, sizeof(bad));
+    bad[3] = 0xa1;
+    hci_refused(qts, 0x200b, bad, sizeof(bad), 0x12);
+    memcpy(bad, scanp, sizeof(bad));
+    bad[0] = 2;
+    hci_refused(qts, 0x200b, bad, sizeof(bad), 0x12);
+    hci_refused(qts, 0x200b, scanp, 5, 0x12);
+    /* scanning on: the parameters are fixed until it is off */
+    hci_ok(qts, &m, 0x200c, scan_on, sizeof(scan_on), 0);
+    hci_refused(qts, 0x200b, scanp, sizeof(scanp), 0x0c);
+    hci_refused(qts, 0x200c, &one, 1, 0x12);
+    hci_ok(qts, &m, 0x200c, scan_off, sizeof(scan_off), 0);
+    hci_ok(qts, &m, 0x200b, scanp, sizeof(scanp), 0);
+    /* a reset turns the lot off */
+    hci_ok(qts, &m, 0x0c03, NULL, 0, 0);
+    hci_ok(qts, &m, 0x202d, &one, 1, 0);
+    /* the list: eight entries, no duplicate, remove what is there */
+    hci_ok(qts, &m, 0x202d, &zero, 1, 0);
+    hci_ok(qts, &m, 0x202a, NULL, 0, 1);
+    g_assert_cmpuint(m.body[7], ==, 8);
+    hci_ok(qts, &m, 0x2027, ident, sizeof(ident), 0);
+    hci_refused(qts, 0x2027, ident, sizeof(ident), 0x12);
+    hci_ok(qts, &m, 0x2028, ident, 7, 0);
+    hci_refused(qts, 0x2028, ident, 7, 0x02);
+    for (int i = 0; i < 8; i++) {
+        ident[1] = i + 1;
+        hci_ok(qts, &m, 0x2027, ident, sizeof(ident), 0);
+    }
+    ident[1] = 9;
+    hci_refused(qts, 0x2027, ident, sizeof(ident), 0x07);
+    hci_refused(qts, 0x2027, ident, 7, 0x12);
+    hci_ok(qts, &m, 0x2029, NULL, 0, 0);
+    hci_ok(qts, &m, 0x2027, ident, sizeof(ident), 0);
+    ble6_quit(qts);
+}
+
+/*
+ * A phone that connects to a device with no Improv service, as the stock
+ * firmware's advertising has none, finds the GAP service only, and leaves:
+ * once
+ */
+static void test_6062s_ble_phone(void)
+{
+    QTestState *qts = ble6_start(",ble-phone-ssid=lab");
+    static const uint8_t evmask[8] = { 0x10 };
+    static const uint8_t lemask[8] = { 0, 2 };
+    static const uint8_t mtu_rsp[] = { 0x03, 0xf7, 0x00 };
+    static const uint8_t group_gap[] = {
+        0x11, 6, 0x01, 0x00, 0x05, 0x00, 0x00, 0x18
+    };
+    static const uint8_t not_found[] = { 0x01, 0x10, 0x06, 0x00, 0x0a };
+    uint8_t adv[32] = { 6, 2, 1, 6, 2, 9, 'x' };
+    uint8_t param[15] = {};
+    uint8_t on = 1;
+    Msg m;
+
+    hci_ok(qts, &m, 0x0c01, evmask, sizeof(evmask), 0);
+    hci_ok(qts, &m, 0x2001, lemask, sizeof(lemask), 0);
+    hci_ok(qts, &m, 0x2006, param, sizeof(param), 0);
+    hci_ok(qts, &m, 0x2008, adv, sizeof(adv), 0);
+    hci_ok(qts, &m, 0x200a, &on, 1, 0);
+    ble_connected(qts, &m);
+    answer(qts, &m, mtu_rsp, sizeof(mtu_rsp), 0x10, 7);
+    answer(qts, &m, group_gap, sizeof(group_gap), 0x10, 7);
+    g_assert_cmphex(lduw_le_p(m.body + 10), ==, 6);
+    host_att(qts, not_found, sizeof(not_found));
+    g_assert_true(msg_pop(qts, &m));
+    g_assert_cmpuint(m.body[1], ==, 0x13);
+    g_assert_true(msg_pop(qts, &m));
+    g_assert_cmpmem(m.body, 7, ((uint8_t[]){ 4, 5, 4, 0, HANDLE, 0, 0x13 }), 7);
+    g_assert_false(msg_pop(qts, &m));
+    /* advertising again: the phone is done with this device */
+    hci_ok(qts, &m, 0x200a, &on, 1, 0);
+    qtest_clock_step(qts, 5000 * 1000000LL);
+    g_assert_false(msg_pop(qts, &m));
+    ble6_quit(qts);
+}
+
+/* Scanning and the resolving list survive a save and a load */
+static void test_6062s_ble_migrate(void)
+{
+    g_autofree char *path = g_strdup_printf("%s/atbm-ble6-migrate-%d.state",
+                                            g_get_tmp_dir(), getpid());
+    g_autofree char *uri = g_strdup_printf("file:%s", path);
+    static const uint8_t scanp[7] = { 1, 0xa0, 0, 0x32, 0, 0, 0 };
+    static const uint8_t scan_on[2] = { 1, 0 };
+    static const uint8_t scan_off[2] = { 0, 0 };
+    uint8_t one = 1;
+    uint8_t ident[39] = { 1, 1, 2, 3, 4, 5, 6 };
+    QTestState *src, *dst;
+    Msg m;
+
+    src = ble6_start("");
+    hci_ok(src, &m, 0x2027, ident, sizeof(ident), 0);
+    hci_ok(src, &m, 0x200b, scanp, sizeof(scanp), 0);
+    hci_ok(src, &m, 0x200c, scan_on, sizeof(scan_on), 0);
+    qtest_qmp_assert_success(src, "{ 'execute': 'stop' }");
+    qtest_qmp_assert_success(src, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': %s } }", uri);
+    wait_status(src, "query-migrate", "active");
+    dst = qtest_initf("%s -incoming %s", ble_qemu, uri);
+    wait_status(dst, "query-status", "inmigrate");
+    qtest_qmp_assert_success(dst, "{ 'execute': 'cont' }");
+    /* still scanning there: no new parameters, and no resolution change */
+    hci_refused(dst, 0x200b, scanp, sizeof(scanp), 0x0c);
+    hci_refused(dst, 0x202d, &one, 1, 0x0c);
+    hci_ok(dst, &m, 0x200c, scan_off, sizeof(scan_off), 0);
+    hci_refused(dst, 0x2027, ident, sizeof(ident), 0x12);
+    hci_ok(dst, &m, 0x202d, &one, 1, 0);
+    qtest_quit(dst);
+    ble6_quit(src);
     unlink(path);
 }
 
@@ -1647,6 +1849,9 @@ int main(int argc, char **argv)
     }
     if (qtest_has_device("atbm6062s")) {
         qtest_add_func("atbm/6062s/ble", test_6062s_ble);
+        qtest_add_func("atbm/6062s/ble/start", test_6062s_ble_start);
+        qtest_add_func("atbm/6062s/ble/phone", test_6062s_ble_phone);
+        qtest_add_func("atbm/6062s/ble/migrate", test_6062s_ble_migrate);
     }
     if (qtest_has_device("atbm6031x")) {
         qtest_add_data_func("atbm/6031x/ids", "atbm6031x", test_6031x_ids);
