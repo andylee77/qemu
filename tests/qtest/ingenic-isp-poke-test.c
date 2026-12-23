@@ -5,7 +5,8 @@
  * The ISP's registers are written as a guest's would be while a pass runs
  * (the model's x-poke does it, with the BQL released, in each pass): the
  * writes wait, so that the frame comes out as it does with no writes
- * meanwhile, byte for byte, and they take effect as it ends. Frames of
+ * meanwhile, byte for byte, and they take effect as it ends; an interrupt's
+ * acknowledgement does not wait. Frames of
  * several bands, with a second channel scaled down, as the noise reducer's
  * pins run them.
  *
@@ -444,6 +445,46 @@ static void test_reset(const void *data)
     qtest_quit(qts);
 }
 
+/*
+ * An acknowledgement of the last frame's interrupts that lands in a pass
+ * clears what is there then, not what the frame raises after it: a guest
+ * slower than its frames serves one while the next is under way
+ */
+typedef struct Ack {
+    const Scene *sc;
+    const char *what;
+    uint32_t en, sta, clr, bits;        /* those raised as the frame ends */
+} Ack;
+
+static void test_ack(const void *data)
+{
+    const Ack *a = data;
+    Scene sc = *a->sc;
+    g_autofree char *poke = g_strdup_printf("-global ingenic-isp.x-poke="
+                                            "0x%x=0x%x", a->clr, a->bits);
+    QTestState *qts;
+
+    sc.scaled_w = sc.scaled_h = 0;      /* no pass after channel 0's done */
+    qts = start(&sc, poke);
+    setup(qts, &sc);
+    qtest_writel(qts, ISP + a->en, a->bits);
+    vic_start(qts, &sc);
+    first_frame(qts, &sc);
+    if (sc.lay == &lay_t41) {
+        qtest_clock_step(qts, FRAME_NS * 3 / 4);    /* past its last step */
+    }
+    for (unsigned f = 0; f < FRAMES; f++) {
+        int64_t passes = prop(qts, "x-poke-passes");
+
+        push(qts, &sc);
+        qtest_clock_step(qts, FRAME_NS);
+        g_assert_cmpint(prop(qts, "x-poke-passes"), >, passes);
+        g_assert_cmphex(qtest_readl(qts, ISP + a->sta) & a->bits, ==, a->bits);
+        g_assert_cmphex(qtest_readl(qts, CHR(&sc, 0, done_y)), ==, CH_BUF);
+    }
+    qtest_quit(qts);
+}
+
 static void migrate_ref(const Scene *sc, unsigned frames, GString *ref)
 {
     QTestState *src = start(sc, "");
@@ -587,6 +628,19 @@ static const Scene scenes_other[] = {
     OTHER(lay_t40), OTHER(lay_t41),
 };
 
+static const Ack acks[] = {
+    { &scenes_t23[0], "tick", 0xc0, 0xc8, 0xc4, 0x8000 },
+    { &scenes_other[1], "done", 0x30030, 0x30038, 0x30034, 0x1 },
+    { &scenes_other[1], "tick", 0x300a0, 0x300a8, 0x300a4, 0xfffff9b6 },
+    { &scenes_other[2], "done", 0x30030, 0x30038, 0x30034, 0x1 },
+    { &scenes_other[2], "tick", 0x300a0, 0x300a8, 0x300a4, 0xfffffdf6 },
+    { &scenes_other[3], "done", 0x30030, 0x30038, 0x30034, 0x1 },
+    { &scenes_other[3], "tick", 0x300a0, 0x300a8, 0x300a4, 0xfffffdf6 },
+    { &scenes_other[4], "tick", 0x400a0, 0x400a8, 0x400a4, 0x2a000000 },
+    { &scenes_other[5], "tick", 0x400a0, 0x400a8, 0x400a4, 0x7efffffe },
+    { &scenes_other[5], "dma", 0x400b0, 0x400b8, 0x400b4, 0xd },
+};
+
 static void add_layout(const Scene *sc, const char *tag)
 {
     g_autofree char *name = g_strdup_printf("/ingenic-isp/%s/poke/%ux%u",
@@ -621,6 +675,13 @@ int main(int argc, char **argv)
     }
     for (unsigned i = 0; i < ARRAY_SIZE(scenes_other); i++) {
         add_layout(&scenes_other[i], "other");
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(acks); i++) {
+        g_autofree char *name = g_strdup_printf("/ingenic-isp/%s/ack-%s",
+                                                acks[i].sc->lay->name,
+                                                acks[i].what);
+
+        qtest_add_data_func(name, &acks[i], test_ack);
     }
     return g_test_run();
 }
