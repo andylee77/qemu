@@ -302,7 +302,14 @@ static bool fcie_block(SStarFcieState *s, uint32_t *moved)
                         MEMTXATTRS_UNSPECIFIED);
         sdbus_write_data(&s->sdbus, buf, n);
     } else {
-        sdbus_read_data(&s->sdbus, buf, n);
+        /*
+         * By the byte: after a command that a card sending blocks does not
+         * expect, or SEND_STATUS, the card model has none to give and
+         * sdbus_read_data() asserts that it has
+         */
+        for (uint32_t i = 0; i < n; i++) {
+            buf[i] = sdbus_read_byte(&s->sdbus);
+        }
         dma_memory_write(&address_space_memory, addr, buf, n,
                          MEMTXATTRS_UNSPECIFIED);
     }

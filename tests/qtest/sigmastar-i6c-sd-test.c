@@ -560,6 +560,44 @@ static void test_eject(void)
     }
 }
 
+/*
+ * A command that a card sending blocks does not expect, or SEND_STATUS,
+ * before their data: whatever the data is then, QEMU goes on
+ */
+static void test_read_upset(void)
+{
+    static const uint8_t cmds[] = { 13, 17, 9, 55 };
+    QTestState *qts = sd_start(true);
+    uint16_t rca = sd_card_up(qts);
+
+    for (int i = 0; i < ARRAY_SIZE(cmds); i++) {
+        sd_dma(qts, BUF, 100, 1);
+        g_assert_cmphex(sd_job(qts, 18, 0, 5, CTL_DTRX_EN), ==,
+                        EV_CMD_END | EV_DATA_END);
+        sd_job(qts, cmds[i], cmds[i] == 17 ? 0 : rca << 16, 5, 0);
+        sd_dma(qts, BUF, 4 * BLK, 4);
+        qtest_writew(qts, FCIE(SD_CTL), CTL_DTRX_EN | CTL_JOB_START);
+        g_assert_cmphex(sd_job_wait(qts) & EV_DATA_END, ==, EV_DATA_END);
+        sd_error(qts);
+        sd_job(qts, 12, 0, 5, 0);
+        sd_error(qts);
+
+        sd_job(qts, 18, 0, 5, 0);
+        sd_job(qts, cmds[i], cmds[i] == 17 ? 0 : rca << 16, 5, 0);
+        qtest_writew(qts, FCIE(SD_CTL), CTL_DTRX_EN | CTL_JOB_START);
+        g_assert_cmphex(sd_job_wait(qts) & EV_DATA_END, ==, EV_DATA_END);
+        sd_error(qts);
+        sd_job(qts, 12, 0, 5, 0);
+        sd_error(qts);
+    }
+    /* The card is fit for use after it */
+    sd_dma(qts, BUF, BLK, 1);
+    g_assert_cmphex(sd_job(qts, 17, 3 * BLK, 5, CTL_DTRX_EN), ==,
+                    EV_CMD_END | EV_DATA_END);
+    check_blocks(qts, 3, 1);
+    qtest_quit(qts);
+}
+
 /* DMA_LEN 0 takes the length from the blocks; a table ends at its last */
 static void test_lengths(void)
 {
@@ -684,6 +722,7 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/sd/migrate", test_migrate);
     qtest_add_func("sigmastar-i6c/sd/eject", test_eject);
     qtest_add_func("sigmastar-i6c/sd/card-end", test_card_end);
+    qtest_add_func("sigmastar-i6c/sd/read-upset", test_read_upset);
     qtest_add_func("sigmastar-i6c/sd/lengths", test_lengths);
     qtest_add_func("sigmastar-i6c/sd/job-max", test_job_max);
     qtest_add_func("sigmastar-i6c/sd/busy-data", test_busy_data);
