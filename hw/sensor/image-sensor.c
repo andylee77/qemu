@@ -1222,7 +1222,8 @@ static const ImageSensorModel image_sensor_models[] = {
     /* the T33 SDK's driver reads 0x3003, then 0x3002 */
     { "cv2005",  0x35, 2, 0,     { { 0x3003, 0x20 }, { 0x3002, 0x05 } },
       0x3000, 0x01, true, .exposure = &image_sensor_cv2005_exposure,
-      .lines = 3624, .lines_fps = 15 },
+      .lines = 3624, .lines_fps = 15,
+      .line_time = &image_sensor_cv2005_line },
     /* 0x3003 is the high byte: the T32, T40 and T41 drivers agree */
     { "cv8001",  0x35, 2, 0,     { { 0x3002, 0x01 }, { 0x3003, 0x80 } },
       0x3000, 0x01, true },

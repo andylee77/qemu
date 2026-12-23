@@ -366,3 +366,21 @@ static const ImageSensorLineTime image_sensor_sc431hai_line = {
     .modes = image_sensor_sc431hai_line_modes,
     .n = ARRAY_SIZE(image_sensor_sc431hai_line_modes),
 };
+
+/*
+ * CV2005 (the T32 and T33 drivers, one mode): the PLL registers 0x3808 and
+ * 0x380a (1.2 GHz) and the line length HMAX 0x3021:0x3020 (1242) are what
+ * the init table writes, the frame length VMAX 0x301d:0x301c is 3624 at 15
+ * fps. set_fps keeps sclk = 1242 x 3624 x 15 and rewrites VMAX. The
+ * driver's numbers, not measured.
+ */
+static const ImageSensorLineMode image_sensor_cv2005_line_modes[] = {
+    { IMAGE_SENSOR_PART_NONE, 1242, 54360, { 0x64, 0x02 } },
+};
+
+static const ImageSensorLineTime image_sensor_cv2005_line = {
+    .hts = { 0x3021, 0x3020 }, .vts = { 0x301d, 0x301c },
+    .sig = { 0x3808, 0x380a }, .nsig = 2,
+    .modes = image_sensor_cv2005_line_modes,
+    .n = ARRAY_SIZE(image_sensor_cv2005_line_modes),
+};
