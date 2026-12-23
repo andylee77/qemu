@@ -2671,7 +2671,10 @@ static uint32_t isp_pop(uint32_t *fifo, uint32_t *rd, uint32_t *n)
     return v;
 }
 
-static void isp_update(IngenicIspState *s)
+static void isp_raise(IngenicIspState *s, hwaddr off, uint32_t bits);
+
+/* The interrupt lines follow the status words */
+static void isp_lines(IngenicIspState *s)
 {
     const IngenicIspLayout *l = isp_layout(s);
     bool isp = false;
@@ -2720,6 +2723,22 @@ static void isp_update(IngenicIspState *s)
     }
 }
 
+static void isp_update(IngenicIspState *s)
+{
+    /* the bits of a frame's code, unless another thread writes in its pass */
+    if (!s->unlocked && s->raised_n) {
+        unsigned n = s->raised_n;
+
+        s->raised_n = 0;
+        s->raising = true;
+        for (unsigned i = 0; i < n; i++) {
+            isp_raise(s, s->raised[i].off, s->raised[i].bits);
+        }
+        s->raising = false;
+    }
+    isp_lines(s);
+}
+
 /* Pipeline and channel numbers of @ch */
 static void isp_chan_index(IngenicIspState *s, IngenicIspChan *ch,
                            unsigned *p, unsigned *n)
@@ -2728,6 +2747,21 @@ static void isp_chan_index(IngenicIspState *s, IngenicIspChan *ch,
 
     *p = i / INGENIC_ISP_CHANS;
     *n = i % INGENIC_ISP_CHANS;
+}
+
+static void isp_raise_later(IngenicIspState *s, hwaddr off, uint32_t bits)
+{
+    unsigned i;
+
+    for (i = 0; i < s->raised_n && s->raised[i].off != off; i++) {
+    }
+    assert(i < ARRAY_SIZE(s->raised));
+    if (i == s->raised_n) {
+        s->raised_n++;
+        s->raised[i].off = off;
+        s->raised[i].bits = 0;
+    }
+    s->raised[i].bits |= bits;
 }
 
 /* Status bits the hardware raises in register @off */
@@ -2741,6 +2775,11 @@ static void isp_raise(IngenicIspState *s, hwaddr off, uint32_t bits)
         bits &= ~isp_layout(s)->end_stats;
     }
     if (!bits) {
+        return;
+    }
+    if (s->txn && !s->raising) {
+        /* a pass's bits show together, whatever the guest writes meanwhile */
+        isp_raise_later(s, off, bits);
         return;
     }
     R(off) |= bits;
@@ -3395,6 +3434,9 @@ static void isp_txn_end(IngenicIspState *s)
         return;
     }
     s->khz_ok = false;
+    if (s->raised_n) {
+        isp_update(s);
+    }
     isp_sensors_release(s);
     if (!s->flushing) {
         s->flushing = true;
@@ -12686,7 +12728,9 @@ static void isp_reg_write(IngenicIspState *s, hwaddr off, uint32_t v)
 /*
  * The registers that only drive the interrupt lines: written at once while a
  * pass runs, as no pass reads them, since a handler that acknowledges or
- * masks a level would be run again for as long as it were held
+ * masks a level would be run again for as long as it were held. So are a
+ * T41's statistics RAM ports, which its handler rewinds and then reads, and
+ * the LCE bank it hands back.
  */
 static bool isp_irq_reg(IngenicIspState *s, hwaddr off)
 {
@@ -12694,8 +12738,25 @@ static bool isp_irq_reg(IngenicIspState *s, hwaddr off)
     hwaddr reg;
     int vic = isp_vic(s, off, &reg);
 
+    if (!off) {
+        return false;
+    }
     for (unsigned p = 0; p < l->pipes; p++) {
-        if (off == l->pipe[p].int_en || off == l->pipe[p].int_clr) {
+        if (off == l->pipe[p].int_en || off == l->pipe[p].int_clr ||
+            off == l->pipe[p].done_en || off == l->pipe[p].done_clr) {
+            return true;
+        }
+    }
+    if (l->stats && l->stats->t41 &&
+        (isp_t41_ram_port(off) >= 0 || off == 0xe010)) {
+        return true;
+    }
+    if (off == l->tick.en || off == l->tick.clr || off == l->dma.en ||
+        off == l->dma.clr || off == l->err_clr) {
+        return true;
+    }
+    for (unsigned k = 0; k < ARRAY_SIZE(l->lists); k++) {
+        if (off == l->lists[k].en || off == l->lists[k].clr) {
             return true;
         }
     }

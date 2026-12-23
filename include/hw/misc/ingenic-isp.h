@@ -37,6 +37,7 @@ OBJECT_DECLARE_TYPE(IngenicIspState, IngenicIspClass, INGENIC_ISP)
 #define INGENIC_ISP_MASKS   4               /* privacy masks a channel */
 #define INGENIC_ISP_VICS    3
 #define INGENIC_ISP_FIFO    16
+#define INGENIC_ISP_RAISED      8       /* status words a frame raises */
 #define INGENIC_ISP_SENSORS 4
 #define INGENIC_ISP_LATCHED 128     /* words that wait for a latch */
 #define INGENIC_ISP_SHD_RAM 512     /* the T41's shadow port's pairs */
@@ -229,6 +230,13 @@ struct IngenicIspState {
     int64_t start_at;                   /* when, or -1: none waits */
     bool hold_stats;                    /* a frame's statistics are made */
     uint32_t held_stats;                /* their bits, for its end */
+    /* the status bits a frame's code raised, shown as isp_update() runs */
+    struct {
+        hwaddr off;
+        uint32_t bits;
+    } raised[INGENIC_ISP_RAISED];
+    unsigned raised_n;
+    bool raising;                       /* isp_raise() takes effect */
     bool core_kicked;                   /* the driver lets it take the next */
     bool core_busy;                     /* took one whose end is unserved */
     uint32_t core_turn;                 /* the input whose turn it is */
