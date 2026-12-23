@@ -5,7 +5,9 @@
  * it (WREG to the decoder core, its enable bit, RREG of the status back to
  * DRAM, a JMP with no target ready), the status and exe-address registers
  * and the interrupt, and the post-processor's output geometry on a picture
- * that fails to decode (mid-grey). Runs with or without libavcodec.
+ * that fails to decode (mid-grey); a job's time in guest time, and with the
+ * vCPUs run the threads that keep it on a slow host. Runs with or without
+ * libavcodec.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -13,6 +15,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
 #include "libqtest.h"
 
 #define VDEC            0x13100000
@@ -322,6 +325,286 @@ static void test_pp_crop(void)
     qtest_quit(qts);
 }
 
+/*
+ * A grey picture of width/8 and height/8 in pic (bit 0: not intra), its
+ * window len bytes of a junk slice, and a stall for its end
+ */
+static void job_start(QTestState *qts, uint32_t mode, uint32_t pic,
+                      uint32_t len)
+{
+    const uint8_t h264[] = { 0, 0, 0, 1, 0x65, 0x88, 0x84 };
+    const uint8_t hevc[] = { 0, 0, 0, 1, 0x02, 0x01, 0x80 };
+    const uint32_t buf[] = {
+        OP_WREG(1, 0x100c), mode << 27,
+        OP_WREG(1, 0x1010), pic,
+        OP_WREG(1, 0x1018), len,
+        OP_WREG(1, 0x12a4), RAM + 0x100000,
+        OP_WREG(1, 0x1104), RAM + 0x200000,
+        OP_WREG(1, 0x118c), RAM + 0x600000,
+        OP_WREG(1, 0x1408), 0x80000,
+        OP_WREG(1, 0x140c), 0,
+        OP_WREG(1, 0x1004), 1,
+        OP_STALL(0x100), 0,
+        OP_RREG(1, 0x1004), STATUS, 0, 0,
+        OP_JMP, 0, 0, 3,
+    };
+
+    qtest_writel(qts, RAM + 0x200000, 0);
+    qtest_writel(qts, STATUS, 0);
+    qtest_memwrite(qts, RAM + 0x100000, mode == 0x0f ? h264 : hevc, 7);
+    put(qts, RAM, buf, ARRAY_SIZE(buf));
+    qtest_writel(qts, VCMD + 0x48, 0xffff00ff);
+    qtest_writel(qts, VCMD + 0x50, RAM);
+    qtest_writel(qts, VCMD + 0x58, ARRAY_SIZE(buf) / 2);
+    qtest_writel(qts, VCMD + 0x40, 0x01);
+}
+
+static bool job_done(QTestState *qts)
+{
+    return qtest_readl(qts, VCMD + 0x44) == 2;
+}
+
+/* The picture and the registers are there with the interrupt; clears it */
+static void job_check(QTestState *qts)
+{
+    g_assert_true(job_done(qts));
+    g_assert_true(qtest_get_irq(qts, 42));
+    g_assert_cmphex(qtest_readl(qts, STATUS), ==, 0x1100);
+    g_assert_cmphex(qtest_readl(qts, RAM + 0x200000), ==, 0x80808080);
+    qtest_writel(qts, VCMD + 0x44, 2);
+    g_assert_false(qtest_get_irq(qts, 42));
+}
+
+#define PIC(w, h, p)    ((w) / 8 << 19 | (h) / 8 << 6 | (p))
+
+/* A job takes the time measured on an A1N, in guest time */
+static void test_job_time(void)
+{
+    static const struct {
+        uint32_t mode, pic, len;
+        int64_t ns;
+    } jobs[] = {
+        { 0x0f, PIC(640, 368, 1), 7000, 497889 },
+        { 0x0f, PIC(640, 368, 1), 84200, 1128280 },
+        { 0x0c, PIC(640, 360, 1), 7000, 459878 },
+        { 0x0c, PIC(640, 360, 0), 89800, 1472720 },
+        { 0x0c, PIC(1920, 1080, 1), 60000, 4138905 },
+        { 0x0c, PIC(1920, 1080, 0), 141800, 3545856 },
+    };
+    QTestState *qts = qtest_init("-machine ingenic-a1");
+
+    qtest_irq_intercept_in(qts, "/machine/soc/intc");
+    for (unsigned i = 0; i < ARRAY_SIZE(jobs); i++) {
+        job_start(qts, jobs[i].mode, jobs[i].pic, jobs[i].len);
+        qtest_clock_step(qts, jobs[i].ns - 1);
+        g_assert_false(job_done(qts));
+        qtest_clock_step(qts, 1);
+        job_check(qts);
+    }
+    qtest_quit(qts);
+
+    /* off, the mean of them, whatever the job */
+    qts = qtest_init("-machine ingenic-a1 "
+                     "-global ingenic-a1-vc8000d.silicon-time=off");
+    qtest_irq_intercept_in(qts, "/machine/soc/intc");
+    job_start(qts, 0x0c, PIC(1920, 1080, 1), 60000);
+    qtest_clock_step(qts, 543999);
+    g_assert_false(job_done(qts));
+    qtest_clock_step(qts, 1);
+    job_check(qts);
+    qtest_quit(qts);
+}
+
+/*
+ * CPU0 runs the chain and waits for its end, over and over, and keeps how
+ * long that takes by the 24 MHz OST. CPU1 reads a register of the decoder
+ * all the time. An exception on either leaves its cause.
+ */
+#define PROG_LOAD       0x80010000
+#define MB_PA           0x00400000
+#define MB_CAUSE        0x00
+#define MB_ROUNDS       0x04
+#define MB_DONE         0x08
+#define MB_READS        0x0c
+#define MB_TIME         0x10
+#define MB_GO           0x14
+#define MB_EPC          0x18
+
+static const uint32_t program[] = {
+    /* CPU0 */
+    0x3c10a040,         /* 00: lui s0, 0xa040 */
+    0x40806000,         /* 04: mtc0 zero, c0_status */
+    0x8e080014,         /* 08: lw t0, 20(s0) */
+    0x1100fffe,         /* 0c: beqz t0, 08 */
+    0x8e140004,         /* 10: lw s4, 4(s0) */
+    0x3c088001,         /* 14: lui t0, 0x8001 */
+    0x35080084,         /* 18: ori t0, t0, 0x84 */
+    0x3c09b220,         /* 1c: lui t1, 0xb220 */
+    0xad280f00,         /* 20: sw t0, 3840(t1) */
+    0xad200040,         /* 24: sw zero, 64(t1) */
+    0x8e08000c,         /* 28: lw t0, 12(s0) */
+    0x1100fffe,         /* 2c: beqz t0, 28 */
+    0x00009025,         /* 30: or s2, zero, zero */
+    0x3c11b310,         /* 34: lui s1, 0xb310 */
+    0x24130001,         /* 38: li s3, 1 */
+    0x24150002,         /* 3c: li s5, 2 */
+    0x3c16b200,         /* 40: lui s6, 0xb200 */
+    0x3c0a0100,         /* 44: lui t2, 0x100 */
+    0x8ed70010,         /* 48: lw s7, 16(s6) */
+    0xae2a0050,         /* 4c: sw t2, 80(s1) */
+    0xae330040,         /* 50: sw s3, 64(s1) */
+    0x8e280044,         /* 54: lw t0, 68(s1) */
+    0x1515fffe,         /* 58: bne t0, s5, 54 */
+    0x00000000,         /* 5c: nop */
+    0x26520001,         /* 60: addiu s2, s2, 1 */
+    0x1654fff9,         /* 64: bne s2, s4, 4c */
+    0xae350044,         /* 68: sw s5, 68(s1) */
+    0x8ec80010,         /* 6c: lw t0, 16(s6) */
+    0x01174023,         /* 70: subu t0, t0, s7 */
+    0xae080010,         /* 74: sw t0, 16(s0) */
+    0xae120008,         /* 78: sw s2, 8(s0) */
+    0x1000ffff,         /* 7c: b 7c */
+    0x00000000,         /* 80: nop */
+    /* CPU1 */
+    0x3c10a040,         /* 84: lui s0, 0xa040 */
+    0x40806000,         /* 88: mtc0 zero, c0_status */
+    0x3c11b310,         /* 8c: lui s1, 0xb310 */
+    0x00009025,         /* 90: or s2, zero, zero */
+    0x8e201000,         /* 94: lw zero, 4096(s1) */
+    0x26520001,         /* 98: addiu s2, s2, 1 */
+    0x1000fffd,         /* 9c: b 94 */
+    0xae12000c,         /* a0: sw s2, 12(s0) */
+};
+
+/* The general exception vector */
+static const uint32_t vector[] = {
+    0x3c1aa040,         /* lui k0, 0xa040 */
+    0x401b7000,         /* mfc0 k1, c0_epc */
+    0xaf5b0018,         /* sw k1, 24(k0) */
+    0x401b6800,         /* mfc0 k1, c0_cause */
+    0x377b0001,         /* ori k1, k1, 1 */
+    0xaf5b0000,         /* sw k1, 0(k0) */
+    0x1000ffff,         /* b . */
+    0x00000000,         /* nop */
+};
+
+/* The guest's clock is the host's here, and the decoder has its threads */
+static QTestState *thread_init(unsigned host_delay_ms, char **path)
+{
+    uint8_t img[64 + sizeof(program)] = { 0 };
+    int fd = g_file_open_tmp("ingenic-a1-vdec-XXXXXX", path, NULL);
+    QTestState *qts;
+
+    stl_be_p(img, 0x27051956);
+    stl_be_p(img + 12, sizeof(program));
+    stl_be_p(img + 16, PROG_LOAD);
+    stl_be_p(img + 20, PROG_LOAD);
+    img[28] = 5;                        /* Linux */
+    img[29] = 5;                        /* MIPS */
+    img[30] = 2;                        /* kernel */
+    for (unsigned i = 0; i < ARRAY_SIZE(program); i++) {
+        stl_le_p(img + 64 + 4 * i, program[i]);
+    }
+    g_assert(write(fd, img, sizeof(img)) == sizeof(img));
+    close(fd);
+    qts = qtest_initf("-machine ingenic-a1 -smp 2 -accel tcg -kernel %s "
+                      "-global ingenic-a1-vc8000d.x-host-delay-ms=%u",
+                      *path, host_delay_ms);
+    for (unsigned i = 0; i < ARRAY_SIZE(vector); i++) {
+        qtest_writel(qts, 0x180 + 4 * i, vector[i]);
+    }
+    qtest_irq_intercept_in(qts, "/machine/soc/intc");
+    return qts;
+}
+
+static void thread_wait(QTestState *qts)
+{
+    for (int i = 0; i < 20000 && !job_done(qts); i++) {
+        g_usleep(500);
+    }
+}
+
+/*
+ * A host that takes 20 ms over a job of 0.5: to the guest it takes less than
+ * 10, and neither core's accesses fail meanwhile
+ */
+static void test_thread_smp(void)
+{
+    const unsigned rounds = 50;
+    g_autofree char *img = NULL;
+    QTestState *qts = thread_init(20, &img);
+    uint32_t cause = 0, done = 0, time;
+
+    /* fills in the buffer and the registers, and runs it once */
+    job_start(qts, 0x0f, PIC(640, 368, 1), 7000);
+    thread_wait(qts);
+    job_check(qts);
+    qtest_writel(qts, MB_PA + MB_ROUNDS, rounds);
+    qtest_writel(qts, MB_PA + MB_GO, 1);
+    for (int t = 0; t < 6000 && !cause && done != rounds; t++) {
+        g_usleep(10 * 1000);
+        done = qtest_readl(qts, MB_PA + MB_DONE);
+        cause = qtest_readl(qts, MB_PA + MB_CAUSE);
+    }
+    time = qtest_readl(qts, MB_PA + MB_TIME);
+    g_test_message("cause 0x%x at 0x%x, %u rounds, %u us each", cause,
+                   qtest_readl(qts, MB_PA + MB_EPC), done,
+                   time / 24 / rounds);
+    g_assert_cmphex(cause, ==, 0);
+    g_assert_cmpuint(done, ==, rounds);
+    g_assert_cmpuint(time / 24 / rounds, >=, 497);
+    g_assert_cmpuint(time / 24 / rounds, <, 10000);
+    g_assert_cmpuint(qtest_readl(qts, MB_PA + MB_READS), >, rounds);
+    qtest_quit(qts);
+    unlink(img);
+}
+
+/*
+ * A stop with a job in flight has it done, in RAM, and the chain goes on
+ * after cont; the clock runs again for the next job
+ */
+static void test_thread_stop(void)
+{
+    g_autofree char *img = NULL;
+    QTestState *qts = thread_init(200, &img);
+
+    for (int i = 0; i < 3; i++) {
+        job_start(qts, 0x0f, PIC(640, 368, 1), 7000);
+        g_usleep(i * 50 * 1000);
+        g_assert_cmphex(qtest_readl(qts, RAM + 0x200000), ==, 0);
+        qtest_qmp_assert_success(qts, "{'execute': 'stop'}");
+        g_assert_cmphex(qtest_readl(qts, RAM + 0x200000), ==, 0x80808080);
+        g_usleep(50 * 1000);
+        g_assert_false(job_done(qts));
+        qtest_qmp_assert_success(qts, "{'execute': 'cont'}");
+        thread_wait(qts);
+        job_check(qts);
+    }
+    qtest_quit(qts);
+    unlink(img);
+}
+
+/* A reset drops the job in flight, and lets go of the clock */
+static void test_thread_reset(void)
+{
+    g_autofree char *img = NULL;
+    QTestState *qts = thread_init(100, &img);
+
+    for (int i = 0; i < 3; i++) {
+        job_start(qts, 0x0f, PIC(640, 368, 1), 7000);
+        g_usleep(i * 25 * 1000);
+        qtest_system_reset(qts);
+        g_usleep(150 * 1000);
+        g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 0);
+        g_assert_cmphex(qtest_readl(qts, RAM + 0x200000), ==, 0);
+        job_start(qts, 0x0f, PIC(640, 368, 1), 7000);
+        thread_wait(qts);
+        job_check(qts);
+    }
+    qtest_quit(qts);
+    unlink(img);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -336,5 +619,9 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-a1-vc8000d/empty-stream", test_empty_stream);
     qtest_add_func("ingenic-a1-vc8000d/pp-downscale", test_pp_downscale);
     qtest_add_func("ingenic-a1-vc8000d/pp-crop", test_pp_crop);
+    qtest_add_func("ingenic-a1-vc8000d/job-time", test_job_time);
+    qtest_add_func("ingenic-a1-vc8000d/thread/smp", test_thread_smp);
+    qtest_add_func("ingenic-a1-vc8000d/thread/stop", test_thread_stop);
+    qtest_add_func("ingenic-a1-vc8000d/thread/reset", test_thread_reset);
     return g_test_run();
 }

@@ -413,6 +413,7 @@ config INGENIC_AIP
 
 config INGENIC_A1_VC8000D
     bool
+    select INGENIC_HOLD
 
 config INGENIC_A1_IPU
     bool

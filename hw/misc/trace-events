@@ -595,6 +595,7 @@ ingenic_a1_vc8000d_run(uint64_t addr, unsigned len) "cmdbuf 0x%" PRIx64 ", %u un
 ingenic_a1_vc8000d_cmd(uint64_t addr, uint32_t w0) "0x%" PRIx64 ": 0x%08x"
 ingenic_a1_vc8000d_rreg(uint64_t addr, uint32_t reg, unsigned cnt, uint64_t dest) "0x%" PRIx64 ": reg 0x%04x x%u -> 0x%" PRIx64 ""
 ingenic_a1_vc8000d_job(uint32_t mode, uint32_t strm, uint32_t len, uint32_t out) "mode %u, stream 0x%08x len %u, output 0x%08x"
+ingenic_a1_vc8000d_done(int64_t late_ns) "job done %" PRId64 " ns of virtual time after its time"
 ingenic_a1_vc8000d_reg(unsigned idx, uint32_t val) "swreg[0x%03x] = 0x%08x"
 ingenic_a1_vc8000d_unimp(const char *what, uint32_t off, uint32_t val) "%s 0x%05x 0x%08x"
 ingenic_a1_vc8000d_strm(uint32_t addr, const char *hex) "0x%08x: %s"

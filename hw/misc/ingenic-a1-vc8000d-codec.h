@@ -24,8 +24,6 @@ void vc8000d_codec_reset(Vc8000dCodec *c);
  * job at a time: they share the streams' decoders. NULL when the registers
  * hold no job for libavcodec; they report it.
  */
-typedef struct Vc8000dJob Vc8000dJob;
-
 Vc8000dJob *vc8000d_job_new(IngenicA1Vc8000dState *s);
 void vc8000d_job_compute(Vc8000dJob *j);
 void vc8000d_job_finish(Vc8000dJob *j);

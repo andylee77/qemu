@@ -17,6 +17,13 @@
  * when it ends: the kernel links the next jobs' buffers onto a running
  * chain and fills them while the sequencer works on the earlier ones.
  *
+ * A job takes the part's own time in guest time (silicon-time). The host
+ * takes longer over most: it decodes on a thread of its own, and the guest's
+ * clock stands still from the moment the job's time is up until the picture
+ * is there. Without that a full chain of 16 jobs takes the guest 100 ms for
+ * 8, and libimp, which has the pool for one job a stream in flight, fails
+ * the stream's next picture ("decode error! rv=-99").
+ *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -26,13 +33,20 @@
 #include "qemu/bitops.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/main-loop.h"
+#include "qemu/rcu.h"
 #include "qemu/timer.h"
+#include "qapi/error.h"
+#include "exec/icount.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/misc/ingenic-a1-vc8000d.h"
+#include "hw/misc/ingenic-hold.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
 #include "system/memory.h"
+#include "system/qtest.h"
+#include "system/runstate.h"
 #include "ingenic-a1-vc8000d-codec.h"
 #include "trace.h"
 
@@ -65,9 +79,22 @@
 
 /*
  * A bench A1N waits 544 us on average (5 us to 3.5 ms) between a job's
- * stall buffer and the next buffer, decoding 640x360 H.264 and H.265.
+ * stall buffer and the next buffer, decoding 640x360 H.264 and H.265: the
+ * mean of its jobs' times. A stall without a job that has a time takes it.
  */
 #define STALL_NS        (544 * 1000)
+
+/*
+ * A job's time on a bench A1N, its enable bit set to clear (medians): the
+ * larger of the picture's, in ps a coded pixel, and the stream's, in ps a
+ * byte. H.264 640x368: P 498 us, an 84 KB IDR 1130 us. H.265 640x360: P
+ * 460 us, a 90 KB intra 1475 us; 1920x1080: P 4104 us, intra 3558 us.
+ */
+#define PS_PIXEL_H264   2114
+#define PS_PIXEL_HEVC_P 1996
+#define PS_PIXEL_HEVC_I 1710
+#define PS_BYTE_H264    13400
+#define PS_BYTE_HEVC    16400
 
 /* a status address still in the first page is waited for, 100 ms at most */
 #define PATCH_MIN       0x1000
@@ -77,6 +104,9 @@
 /* decoder core registers */
 #define DEC_ID          0
 #define DEC_CTRL        1
+#define DEC_MODE        3       /* [31:27] */
+#define DEC_PICSIZE     4       /* width/8, height/8, bit 0: not intra */
+#define DEC_STRM_LEN    6
 #define DEC_CFG_H264    50      /* 0xc8 */
 #define DEC_CFG_PP      54      /* 0xd8 */
 #define DEC_CFG_HEVC    56      /* 0xe0 */
@@ -108,6 +138,115 @@ static void vc8000d_update_irq(IngenicA1Vc8000dState *s)
     qemu_set_irq(s->irq, (st & en) != 0);
 }
 
+static int64_t vc8000d_job_ns(IngenicA1Vc8000dState *s)
+{
+    uint32_t pic = s->dec[DEC_PICSIZE];
+    uint64_t px = 64 * extract32(pic, 19, 13) * extract32(pic, 6, 13);
+    uint64_t len = s->dec[DEC_STRM_LEN];
+
+    if (s->silicon_time) {
+        switch (s->dec[DEC_MODE] >> 27) {
+        case 0x0f:
+            return MAX(px * PS_PIXEL_H264, len * PS_BYTE_H264) / 1000;
+        case 0x0c:
+            return MAX(px * (pic & 1 ? PS_PIXEL_HEVC_P : PS_PIXEL_HEVC_I),
+                       len * PS_BYTE_HEVC) / 1000;
+        }
+    }
+    return STALL_NS;
+}
+
+static void vc8000d_arm(IngenicA1Vc8000dState *s, int64_t at)
+{
+    s->due = at;
+    qemu_mutex_lock(&s->due_lock);
+    s->armed = true;
+    qemu_mutex_unlock(&s->due_lock);
+    timer_mod(s->timer, at);
+}
+
+/* Drop the time armed for, and the holds on the clock that are s's */
+static void vc8000d_disarm(IngenicA1Vc8000dState *s)
+{
+    bool held;
+
+    qemu_mutex_lock(&s->due_lock);
+    held = s->held;
+    s->armed = s->held = false;
+    qemu_mutex_unlock(&s->due_lock);
+    timer_del(s->timer);
+    s->time_up = false;
+    if (held) {
+        ingenic_hold_release();
+    }
+    if (s->holding) {
+        s->holding = false;
+        ingenic_hold_release();
+    }
+}
+
+static void vc8000d_job_end(IngenicA1Vc8000dState *s)
+{
+    s->dec[DEC_CTRL] &= ~DEC_CTRL_E;
+    s->dec[DEC_CTRL] |= DEC_CTRL_IRQ;
+}
+
+/* Start the job in the registers */
+static void vc8000d_job_start(IngenicA1Vc8000dState *s)
+{
+    int64_t at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + vc8000d_job_ns(s);
+    Vc8000dJob *j;
+
+    if (s->job) {
+        return;                         /* the core is at work already */
+    }
+    j = vc8000d_job_new(s);
+    if (j && s->due_ctx) {
+        s->job = j;
+        qatomic_set(&s->job_done, false);
+        qemu_event_reset(&s->job_event);
+        qemu_sem_post(&s->job_wake);
+        vc8000d_arm(s, at);
+        return;
+    }
+    if (j) {
+        vc8000d_job_compute(j);
+        vc8000d_job_finish(j);
+        vc8000d_job_free(j);
+    }
+    vc8000d_job_end(s);
+    if (s->silicon_time) {
+        s->due = at;
+    }
+}
+
+/*
+ * The job's results to the guest, once the host is done with it. This waits
+ * with the BQL held, which the decoding does not take: a register access may
+ * get here, and must not let the other core in. With job_done seen it waits
+ * for the event all the same, or the thread could set it under the next job.
+ */
+static void vc8000d_job_reap(IngenicA1Vc8000dState *s)
+{
+    Vc8000dJob *j = s->job;
+
+    qemu_event_wait(&s->job_event);
+    s->job = NULL;
+    vc8000d_job_finish(j);
+    vc8000d_job_free(j);
+    vc8000d_job_end(s);
+    trace_ingenic_a1_vc8000d_done(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
+                                  s->due);
+}
+
+/* Have the job in flight done now, whatever its time */
+static void vc8000d_job_wait(IngenicA1Vc8000dState *s)
+{
+    if (s->job) {
+        vc8000d_job_reap(s);
+    }
+}
+
 static uint32_t vc8000d_dec_read(IngenicA1Vc8000dState *s, unsigned idx)
 {
     return idx < VC8000D_DEC_WORDS ? s->dec[idx] : 0;
@@ -131,15 +270,7 @@ static void vc8000d_dec_write(IngenicA1Vc8000dState *s, unsigned idx,
     case DEC_CTRL:
         s->dec[DEC_CTRL] = val;
         if (val & DEC_CTRL_E) {
-            Vc8000dJob *j = vc8000d_job_new(s);
-
-            if (j) {
-                vc8000d_job_compute(j);
-                vc8000d_job_finish(j);
-                vc8000d_job_free(j);
-            }
-            s->dec[DEC_CTRL] &= ~DEC_CTRL_E;
-            s->dec[DEC_CTRL] |= DEC_CTRL_IRQ;
+            vc8000d_job_start(s);
         }
         return;
     default:
@@ -204,6 +335,12 @@ static bool vc8000d_run(IngenicA1Vc8000dState *s, uint64_t addr)
         }
         trace_ingenic_a1_vc8000d_cmd(addr, w[0]);
         op = w[0] >> 27;
+        if (s->job && op != OP_STALL) {
+            /* the core is at work: nothing reads or changes it yet */
+            s->resume = addr;
+            s->stalled = true;
+            return false;
+        }
         switch (op) {
         case OP_WREG:
             cnt = extract32(w[0], 16, 11);
@@ -224,8 +361,11 @@ static bool vc8000d_run(IngenicA1Vc8000dState *s, uint64_t addr)
         case OP_STALL:
             s->resume = addr + 8;
             s->stalled = true;
-            timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                      STALL_NS);
+            if (!s->job) {
+                int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+                vc8000d_arm(s, s->due ? MAX(s->due, now) : now + STALL_NS);
+            }
             return false;
         case OP_RREG:
             if (!vc8000d_fetch(s, addr, w, 4)) {
@@ -247,8 +387,8 @@ static bool vc8000d_run(IngenicA1Vc8000dState *s, uint64_t addr)
                 s->patch_waits++;
                 s->resume = addr;
                 s->stalled = true;
-                timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                          PATCH_WAIT_NS);
+                vc8000d_arm(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                            PATCH_WAIT_NS);
                 return false;
             }
             s->patch_waits = 0;
@@ -308,21 +448,141 @@ static void vc8000d_start(IngenicA1Vc8000dState *s)
         s->vcmd_latched = true;
     }
     trace_ingenic_a1_vc8000d_run(addr, len);
-    timer_del(s->timer);
+    vc8000d_job_wait(s);
+    vc8000d_disarm(s);
     s->stalled = false;
     s->patch_waits = 0;
+    s->due = 0;
     if (vc8000d_run(s, addr)) {
         vc8000d_update_irq(s);
     }
 }
 
-static void vc8000d_stall_done(void *opaque)
+/* The job's or the stall's time is up, and the host is done with the job */
+static void vc8000d_advance(IngenicA1Vc8000dState *s)
+{
+    if (!s->time_up || (s->job && !qatomic_load_acquire(&s->job_done))) {
+        return;
+    }
+    s->time_up = false;
+    if (s->job) {
+        vc8000d_job_reap(s);
+    }
+    s->due = 0;
+    if (s->stalled) {
+        s->stalled = false;
+        if (vc8000d_run(s, s->resume)) {
+            vc8000d_update_irq(s);
+        }
+    }
+    if (s->holding) {
+        s->holding = false;
+        ingenic_hold_release();
+    }
+}
+
+static void vc8000d_time_up(void *opaque)
 {
     IngenicA1Vc8000dState *s = opaque;
 
-    s->stalled = false;
-    if (vc8000d_run(s, s->resume)) {
-        vc8000d_update_irq(s);
+    s->time_up = true;
+    vc8000d_advance(s);
+}
+
+/*
+ * The main loop's timers come as late as the main loop is busy, or the host.
+ * So a light thread with an AioContext of its own has the job's time: it
+ * stops the guest's clock as the time comes, and the rest, with the BQL,
+ * takes the guest no time. The timer's callback takes no BQL itself, as
+ * pause_all_vcpus() waits with it for the virtual clock's callbacks.
+ */
+static void vc8000d_due_fire(void *opaque)
+{
+    IngenicA1Vc8000dState *s = opaque;
+
+    qemu_mutex_lock(&s->due_lock);
+    if (s->armed) {
+        s->armed = false;
+        s->held = true;
+        ingenic_hold();
+        qemu_bh_schedule(s->due_bh);
+    }
+    qemu_mutex_unlock(&s->due_lock);
+}
+
+/* On the due thread: the time is up, or the host has done the job */
+static void vc8000d_due_bh(void *opaque)
+{
+    IngenicA1Vc8000dState *s = opaque;
+    bool held;
+
+    BQL_LOCK_GUARD();
+    qemu_mutex_lock(&s->due_lock);
+    held = s->held;
+    s->held = false;
+    qemu_mutex_unlock(&s->due_lock);
+    if (held) {
+        s->holding = true;
+        s->time_up = true;
+    }
+    vc8000d_advance(s);
+}
+
+/* The device is not unrealized: both threads run to the end */
+static void *vc8000d_due_thread(void *opaque)
+{
+    IngenicA1Vc8000dState *s = opaque;
+
+    rcu_register_thread();
+    qemu_set_current_aio_context(s->due_ctx);
+    for (;;) {
+        aio_poll(s->due_ctx, true);
+    }
+    return NULL;
+}
+
+static void *vc8000d_job_thread(void *opaque)
+{
+    IngenicA1Vc8000dState *s = opaque;
+
+    for (;;) {
+        qemu_sem_wait(&s->job_wake);
+        if (s->host_delay_ms) {
+            g_usleep(s->host_delay_ms * 1000);
+        }
+        vc8000d_job_compute(s->job);
+        qatomic_store_release(&s->job_done, true);
+        qemu_event_set(&s->job_event);
+        qemu_bh_schedule(s->due_bh);
+    }
+    return NULL;
+}
+
+/*
+ * A stop has the job in flight done, into RAM not yet saved; the chain goes
+ * on when the machine does
+ */
+static void vc8000d_settle(IngenicA1Vc8000dState *s)
+{
+    bool up;
+
+    if (!s->due_ctx) {
+        return;
+    }
+    vc8000d_job_wait(s);
+    qemu_mutex_lock(&s->due_lock);
+    up = s->held;
+    qemu_mutex_unlock(&s->due_lock);
+    if (up || s->time_up) {
+        vc8000d_disarm(s);
+        vc8000d_arm(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
+}
+
+static void vc8000d_vm_change(void *opaque, bool running, RunState state)
+{
+    if (!running) {
+        vc8000d_settle(opaque);
     }
 }
 
@@ -380,6 +640,11 @@ static void vc8000d_reset(DeviceState *dev)
 {
     IngenicA1Vc8000dState *s = INGENIC_A1_VC8000D(dev);
 
+    if (s->job) {
+        qemu_event_wait(&s->job_event);
+        vc8000d_job_free(s->job);
+        s->job = NULL;
+    }
     memset(s->vcmd, 0, sizeof(s->vcmd));
     memset(s->dec, 0, sizeof(s->dec));
     memset(s->cache, 0, sizeof(s->cache));
@@ -390,8 +655,9 @@ static void vc8000d_reset(DeviceState *dev)
     s->vcmd[0x4c / 4] = 0x80008000;
     s->vcmd[0x5c / 4] = 0x00100000;
     s->vcmd_latched = false;
-    timer_del(s->timer);
+    vc8000d_disarm(s);
     s->stalled = false;
+    s->due = 0;
     s->dec[DEC_ID] = s->dec_id;
     s->dec[DEC_BUILD_ID] = s->build_id;
     s->dec[2] = 0x454;
@@ -418,7 +684,32 @@ static void vc8000d_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq);
     s->codec = vc8000d_codec_new(s);
-    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vc8000d_stall_done, s);
+    qemu_mutex_init(&s->due_lock);
+    if (!s->silicon_time || qtest_enabled() || icount_enabled()) {
+        /* the clock is the test's or the vCPUs', and waits for the host */
+        s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vc8000d_time_up, s);
+        return;
+    }
+    s->due_ctx = aio_context_new(errp);
+    if (!s->due_ctx) {
+        return;
+    }
+    s->timer = aio_timer_new(s->due_ctx, QEMU_CLOCK_VIRTUAL, SCALE_NS,
+                             vc8000d_due_fire, s);
+    s->due_bh = aio_bh_new(s->due_ctx, vc8000d_due_bh, s);
+    qemu_sem_init(&s->job_wake, 0);
+    qemu_event_init(&s->job_event, false);
+    qemu_thread_create(&s->due_thread, "a1-vdec-due", vc8000d_due_thread, s,
+                       QEMU_THREAD_DETACHED);
+    qemu_thread_create(&s->job_thread, "a1-vdec-job", vc8000d_job_thread, s,
+                       QEMU_THREAD_DETACHED);
+    qdev_add_vm_change_state_handler(dev, vc8000d_vm_change, NULL, s);
+}
+
+static int vc8000d_pre_save(void *opaque)
+{
+    vc8000d_settle(opaque);
+    return 0;
 }
 
 static int vc8000d_post_load(void *opaque, int version_id)
@@ -426,7 +717,7 @@ static int vc8000d_post_load(void *opaque, int version_id)
     IngenicA1Vc8000dState *s = opaque;
 
     if (s->stalled) {
-        timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + STALL_NS);
+        vc8000d_arm(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + STALL_NS);
     }
     return 0;
 }
@@ -435,6 +726,7 @@ static const VMStateDescription vc8000d_vmstate = {
     .name = TYPE_INGENIC_A1_VC8000D,
     .version_id = 3,
     .minimum_version_id = 2,
+    .pre_save = vc8000d_pre_save,
     .post_load = vc8000d_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_BOOL(vcmd_latched, IngenicA1Vc8000dState),
@@ -454,6 +746,9 @@ static const Property vc8000d_props[] = {
                        0x43421200),
     DEFINE_PROP_UINT32("id", IngenicA1Vc8000dState, dec_id, 0x80018000),
     DEFINE_PROP_UINT32("build-id", IngenicA1Vc8000dState, build_id, 0x1f87),
+    DEFINE_PROP_BOOL("silicon-time", IngenicA1Vc8000dState, silicon_time, true),
+    DEFINE_PROP_UINT32("x-host-delay-ms", IngenicA1Vc8000dState,
+                       host_delay_ms, 0),
 };
 
 static void vc8000d_class_init(ObjectClass *klass, const void *data)
