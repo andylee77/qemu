@@ -65,6 +65,7 @@
 #define HCI_OP_LE_CLEAR_RESOLVING 0x2029
 #define HCI_OP_LE_READ_RESOLVING_SIZE 0x202a
 #define HCI_OP_LE_SET_RESOLVE_EN 0x202d
+#define HCI_OP_LE_SET_PRIVACY_MODE 0x204e
 #define HCI_OGF_VENDOR          0x3f
 
 #define HCI_STATUS_UNKNOWN_CMD  0x01
@@ -747,6 +748,28 @@ static void ble_cmd(AtbmCore *c, const uint8_t *p, size_t len)
         ret[0] = RESOLVING_SIZE;
         n = 1;
         break;
+    case HCI_OP_LE_SET_PRIVACY_MODE: {
+        /* identity address type and address, then network or device mode */
+        int i;
+
+        if (plen != 8 || a[0] > 1 || a[7] > 1) {
+            status = HCI_STATUS_INVALID_PARAM;
+            break;
+        }
+        if (b->resolve && (b->adv || b->scan)) {
+            status = HCI_STATUS_DISALLOWED;
+            break;
+        }
+        for (i = 0; i < b->resolve_n; i++) {
+            if (!memcmp(b->resolve_list + i * 7, a, 7)) {
+                break;
+            }
+        }
+        if (i == b->resolve_n) {
+            status = HCI_STATUS_UNKNOWN_CONN;
+        }
+        break;
+    }
     case HCI_OP_LE_SET_RESOLVE_EN:
         if (plen != 1 || a[0] > 1) {
             status = HCI_STATUS_INVALID_PARAM;

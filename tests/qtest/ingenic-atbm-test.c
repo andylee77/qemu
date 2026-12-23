@@ -1707,6 +1707,13 @@ static void test_6062s_ble_start(void)
     hci_ok(qts, &m, 0x202d, &zero, 1, 0);
     hci_ok(qts, &m, 0x2029, NULL, 0, 0);
     hci_ok(qts, &m, 0x2027, ident, sizeof(ident), 0);
+    /* its privacy mode: device mode for the device it just listed */
+    ident[7] = 1;
+    hci_ok(qts, &m, 0x204e, ident, 8, 0);
+    ident[1] = 2;
+    hci_refused(qts, 0x204e, ident, 8, 0x02);
+    ident[1] = 1;
+    hci_refused(qts, 0x204e, ident, 7, 0x12);
     hci_ok(qts, &m, 0x200a, &zero, 1, 0);
     hci_ok(qts, &m, 0xff01, &vend, 1, 0);
     hci_ok(qts, &m, 0x2008, adv, sizeof(adv), 0);
