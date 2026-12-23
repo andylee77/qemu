@@ -16,11 +16,13 @@
  * speed (PORTSC at 0x30, the bus monitor's speed at 0x40) with its port
  * change in USBSTS; the frame list's rollover raises the interrupt,
  * which clearing USBSTS lowers; the glue's registers from 0x80 hold
- * what is written.
+ * what is written. A low half written as two bytes, in either order and
+ * with a save between them, takes effect whole.
  */
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "sigmastar-i6c-migrate.h"
 
 #define RIU                 0x1F000000
 #define REG(bank, r)        (RIU + (bank) * 0x200 + (r) * 4)
@@ -40,6 +42,8 @@
 #define USBCMD              0x10
 #define USBSTS              0x14
 #define USBINTR             0x18
+#define FRINDEX             0x1c
+#define ASYNCLISTADDR       0x28
 #define PORTSC              0x30
 #define BMCS                0x40
 #define GLUE_MIU            0x80
@@ -134,8 +138,19 @@ static void test_ehci(void)
     qtest_writeb(qts, UHC_LO(PORTSC) + 1, PORT_PPOWER >> 8);
     qtest_writew(qts, UHC_HI(PORTSC), 0);
     g_assert_cmphex(ehci_rd(qts, PORTSC) & PORT_CSC, ==, PORT_CSC);
-    ehci_wr(qts, PORTSC, PORT_PPOWER | PORT_CSC);
-    g_assert_cmphex(ehci_rd(qts, PORTSC) & PORT_CSC, ==, 0);
+    qtest_writeb(qts, UHC_LO(PORTSC), PORT_CSC);
+    qtest_writeb(qts, UHC_LO(PORTSC) + 1, PORT_PPOWER >> 8);
+    qtest_writew(qts, UHC_HI(PORTSC), 0);
+    g_assert_cmphex(ehci_rd(qts, PORTSC) & (PORT_CSC | PORT_PPOWER), ==,
+                    PORT_PPOWER);
+
+    /* The same with the byte that clears written last */
+    qtest_writeb(qts, UHC_LO(USBSTS) + 1, 0);
+    qtest_writeb(qts, UHC_LO(USBSTS), STS_FLR);
+    qtest_writew(qts, UHC_HI(USBSTS), 0);
+    g_assert_cmphex(ehci_rd(qts, USBSTS) & (STS_FLR | STS_PCD), ==, STS_PCD);
+    qtest_clock_step(qts, 1100 * 1000 * 1000);
+    g_assert_true(qtest_get_irq(qts, SPI_IRQ(UHC_LINE)));
     ehci_wr(qts, USBSTS, STS_FLR | STS_PCD);
     g_assert_cmphex(ehci_rd(qts, USBSTS) & (STS_FLR | STS_PCD), ==, 0);
     g_assert_false(qtest_get_irq(qts, SPI_IRQ(UHC_LINE)));
@@ -153,11 +168,66 @@ static void test_ehci(void)
     qtest_quit(qts);
 }
 
+/* A low half of two byte writes: the second keeps the first */
+static void test_ehci_bytes(void)
+{
+    QTestState *qts = qtest_init("-machine ssc377d");
+    uint32_t index;
+
+    qtest_writeb(qts, UHC_LO(ASYNCLISTADDR), 0x40);
+    qtest_writeb(qts, UHC_LO(ASYNCLISTADDR) + 1, 0x50);
+    g_assert_cmphex(ehci_rd(qts, ASYNCLISTADDR), ==, 0);
+    qtest_writew(qts, UHC_HI(ASYNCLISTADDR), 0x0020);
+    g_assert_cmphex(ehci_rd(qts, ASYNCLISTADDR), ==, 0x00205040);
+
+    qtest_writeb(qts, UHC_LO(ASYNCLISTADDR) + 1, 0x60);
+    qtest_writeb(qts, UHC_LO(ASYNCLISTADDR), 0x80);
+    qtest_writew(qts, UHC_HI(ASYNCLISTADDR), 0x0030);
+    g_assert_cmphex(ehci_rd(qts, ASYNCLISTADDR), ==, 0x00306080);
+
+    /* Nothing is held now: a byte's other one is the register's, here 0 */
+    ehci_wr(qts, USBCMD, CMD_ITC_HI << 16 | CMD_HCRESET);
+    g_assert_cmphex(ehci_rd(qts, ASYNCLISTADDR), ==, 0);
+    qtest_writeb(qts, UHC_LO(ASYNCLISTADDR), 0x40);
+    qtest_writew(qts, UHC_HI(ASYNCLISTADDR), 0x0020);
+    g_assert_cmphex(ehci_rd(qts, ASYNCLISTADDR), ==, 0x00200040);
+
+    /* A machine reset drops the bytes that are held */
+    qtest_writeb(qts, UHC_LO(ASYNCLISTADDR), 0xc0);
+    qtest_writeb(qts, UHC_LO(FRINDEX), 0);
+    qtest_system_reset(qts);
+    qtest_writeb(qts, UHC_LO(ASYNCLISTADDR) + 1, 0x50);
+    qtest_writew(qts, UHC_HI(ASYNCLISTADDR), 0x0020);
+    g_assert_cmphex(ehci_rd(qts, ASYNCLISTADDR), ==, 0x00205000);
+
+    /* So the frame index, counted since, keeps its byte not written */
+    ehci_wr(qts, USBINTR, STS_FLR);
+    ehci_wr(qts, USBCMD, CMD_ITC_HI << 16 | CMD_RUN);
+    qtest_clock_step(qts, 200 * 1000 * 1000);
+    ehci_wr(qts, USBCMD, CMD_ITC_HI << 16);
+    qtest_clock_step(qts, 10 * 1000 * 1000);
+    index = ehci_rd(qts, FRINDEX);
+    g_assert_cmphex(index & 0xff00, !=, 0);
+    qtest_writeb(qts, UHC_LO(FRINDEX), 0);
+    qtest_writew(qts, UHC_HI(FRINDEX), 0);
+    g_assert_cmphex(ehci_rd(qts, FRINDEX), ==, index & 0xff00);
+
+    /* A save between the two bytes keeps it */
+    qtest_writeb(qts, UHC_LO(ASYNCLISTADDR), 0x40);
+    qts = i6c_migrate(qts, "-machine ssc377d");
+    g_assert_cmphex(ehci_rd(qts, ASYNCLISTADDR), ==, 0x00205000);
+    qtest_writeb(qts, UHC_LO(ASYNCLISTADDR) + 1, 0x70);
+    qtest_writew(qts, UHC_HI(ASYNCLISTADDR), 0x0020);
+    g_assert_cmphex(ehci_rd(qts, ASYNCLISTADDR), ==, 0x00207040);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
 
     qtest_add_func("sigmastar-i6c/usb/utmi-cal", test_utmi_cal);
     qtest_add_func("sigmastar-i6c/usb/ehci", test_ehci);
+    qtest_add_func("sigmastar-i6c/usb/ehci-bytes", test_ehci_bytes);
     return g_test_run();
 }
