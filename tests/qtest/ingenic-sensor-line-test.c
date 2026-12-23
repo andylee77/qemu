@@ -28,9 +28,12 @@
 #define I2C0            0x10050000
 #define SECONDS         4
 
-static void write_reg(QTestState *qts, uint16_t reg, uint8_t val)
+static void write_reg(QTestState *qts, unsigned reg_bytes, uint16_t reg,
+                      uint8_t val)
 {
-    qtest_writel(qts, I2C0 + 0x10, reg >> 8);
+    if (reg_bytes > 1) {
+        qtest_writel(qts, I2C0 + 0x10, reg >> 8);
+    }
     qtest_writel(qts, I2C0 + 0x10, reg & 0xff);
     qtest_writel(qts, I2C0 + 0x10, 0x200 | val);
 }
@@ -40,9 +43,19 @@ typedef struct {
     uint8_t val;
 } Write;
 
+/* The VIC's start; a T32's and T33's control register is 0x10 into it */
+static uint32_t vic_start(const char *machine)
+{
+    return !strcmp(machine, "ingenic-t20") ? 0 :
+           !strcmp(machine, "ingenic-t33") ? 0x80010 :
+           !strcmp(machine, "ingenic-t21") ? 0x10000 :
+           !strcmp(machine, "ingenic-t23") || !strcmp(machine, "ingenic-t31") ?
+           0xe0000 : 0x80000;
+}
+
 /* Frames the sensor sends in SECONDS, @w written first */
 static uint64_t frames_of(const char *machine, const char *model, uint8_t addr,
-                          const Write *w, unsigned n_w)
+                          unsigned reg_bytes, const Write *w, unsigned n_w)
 {
     QTestState *qts = qtest_initf("-machine %s -device image-sensor,"
                                   "mclk-gate=off,id=sens,model=%s,"
@@ -67,12 +80,9 @@ static uint64_t frames_of(const char *machine, const char *model, uint8_t addr,
     qtest_writel(qts, I2C0 + 0x04, addr);
     qtest_writel(qts, I2C0 + 0x6c, 1);
     for (unsigned i = 0; i < n_w; i++) {
-        write_reg(qts, w[i].reg, w[i].val);
+        write_reg(qts, reg_bytes, w[i].reg, w[i].val);
     }
-    /* VIC start: a T32's and T33's control register is at 0x10 of its block */
-    qtest_writel(qts, ISP + (!strcmp(machine, "ingenic-t20") ? 0 :
-                             !strcmp(machine, "ingenic-t33") ? 0x80010 :
-                             0x80000), 1);
+    qtest_writel(qts, ISP + vic_start(machine), 1);
     qtest_clock_step(qts, 100000000);
     rsp = qtest_qmp(qts, "{'execute': 'qom-get', 'arguments': {"
                     "'path': '/machine/peripheral/sens', "
@@ -97,7 +107,7 @@ static uint64_t frames(const char *machine, uint8_t pll1, uint8_t pll2,
         { 0x0340, vts >> 8 }, { 0x0341, vts & 0xff },
     };
 
-    return frames_of(machine, "gc4023", 0x29, w, ARRAY_SIZE(w));
+    return frames_of(machine, "gc4023", 0x29, 2, w, ARRAY_SIZE(w));
 }
 
 static void check(const char *machine, uint8_t pll1, uint8_t pll2,
@@ -138,7 +148,8 @@ static void check_cv2005(uint8_t pll, uint16_t hts, uint16_t vts, double want)
         { 0x3021, hts >> 8 }, { 0x3020, hts & 0xff },
         { 0x301d, vts >> 8 }, { 0x301c, vts & 0xff },
     };
-    uint64_t got = frames_of("ingenic-t33", "cv2005", 0x35, w, ARRAY_SIZE(w));
+    uint64_t got = frames_of("ingenic-t33", "cv2005", 0x35, 2, w,
+                             ARRAY_SIZE(w));
 
     g_test_message("cv2005 pll %02x hts %u vts %u: %" PRIu64 " frames, want "
                    "%.0f", pll, hts, vts, got, want * SECONDS);
@@ -158,6 +169,109 @@ static void test_cv2005(void)
     check_cv2005(0x65, 1242, 3624, 30);
 }
 
+/*
+ * The models whose frame rate follows the frame length and line length of
+ * their drivers' init tables: the registers (high byte first), the values
+ * the table writes and the fps they give
+ */
+typedef struct {
+    const char *model, *machine;
+    uint8_t addr, reg_bytes;
+    uint16_t hts_reg[2], vts_reg[2];
+    uint16_t hts, vts;
+    double fps;
+    bool stream_on;             /* streams while 0x0100 is set */
+} Row;
+
+static const Row rows[] = {
+    { "sc1a4t", "ingenic-t23", 0x30, 2,
+      { 0x320c, 0x320d }, { 0x320e, 0x320f }, 1600, 3000, 15, true },
+    { "sc2232", "ingenic-t21", 0x30, 2,
+      { 0x320c, 0x320d }, { 0x320e, 0x320f }, 2080, 1500, 25, true },
+    { "sc2235", "ingenic-t23", 0x30, 2,
+      { 0x320c, 0x320d }, { 0x320e, 0x320f }, 2250, 1440, 25, true },
+    { "sc2235", "ingenic-t31", 0x30, 2,
+      { 0x320c, 0x320d }, { 0x320e, 0x320f }, 2250, 1440, 25, true },
+    { "sc223a", "ingenic-t31", 0x30, 2,
+      { 0x320c, 0x320d }, { 0x320e, 0x320f }, 2250, 1440, 25, true },
+    { "sc223a", "ingenic-t40", 0x30, 2,
+      { 0x320c, 0x320d }, { 0x320e, 0x320f }, 2250, 1440, 25, true },
+    { "sc2310", "ingenic-t20", 0x30, 2,
+      { 0x320c, 0x320d }, { 0x320e, 0x320f }, 1125, 1440, 25, true },
+    { "sc2310", "ingenic-t23", 0x30, 2,
+      { 0x320c, 0x320d }, { 0x320e, 0x320f }, 1100, 1125, 30, true },
+    { "sc2310", "ingenic-t31", 0x30, 2,
+      { 0x320c, 0x320d }, { 0x320e, 0x320f }, 1125, 1440, 25, true },
+    { "sc2310", "ingenic-t40", 0x30, 2,
+      { 0x320c, 0x320d }, { 0x320e, 0x320f }, 1125, 1440, 25, true },
+    { "sc2331", "ingenic-t23", 0x30, 2,
+      { 0x320c, 0x320d }, { 0x320e, 0x320f }, 2124, 1130, 30, true },
+    { "sc2331", "ingenic-t40", 0x30, 2,
+      { 0x320c, 0x320d }, { 0x320e, 0x320f }, 2124, 1130, 30, true },
+    { "sc301iot", "ingenic-t23", 0x30, 2,
+      { 0x320c, 0x320d }, { 0x320e, 0x320f }, 1125, 1920, 25, true },
+    { "sc301iot", "ingenic-t31", 0x30, 2,
+      { 0x320c, 0x320d }, { 0x320e, 0x320f }, 1125, 1920, 25, true },
+    { "sc5235", "ingenic-t20", 0x30, 2,
+      { 0x320c, 0x320d }, { 0x320e, 0x320f }, 1500, 2666, 15, true },
+    { "sc5235", "ingenic-t23", 0x30, 2,
+      { 0x320c, 0x320d }, { 0x320e, 0x320f }, 1500, 2666, 15, true },
+    { "sc5235", "ingenic-t40", 0x30, 2,
+      { 0x320c, 0x320d }, { 0x320e, 0x320f }, 1500, 2666, 15, true },
+    { "sc835hai", "ingenic-t41", 0x30, 2,
+      { 0x320c, 0x320d }, { 0x320e, 0x320f }, 2100, 2400, 25, true },
+    { "jxf37", "ingenic-t23", 0x40, 1, { 0x21, 0x20 }, { 0x23, 0x22 },
+      1280, 1350, 25 },
+    { "jxf37", "ingenic-t31", 0x40, 1, { 0x21, 0x20 }, { 0x23, 0x22 },
+      1280, 1350, 25 },
+    { "jxf37", "ingenic-t40", 0x40, 1, { 0x21, 0x20 }, { 0x23, 0x22 },
+      1280, 1350, 25 },
+    { "jxk04", "ingenic-t40", 0x40, 1, { 0x21, 0x20 }, { 0x23, 0x22 },
+      800, 1500, 15 },
+    { "jxq03", "ingenic-t23", 0x40, 1, { 0x21, 0x20 }, { 0x23, 0x22 },
+      900, 1600, 25 },
+    { "jxq03", "ingenic-t31", 0x40, 1, { 0x21, 0x20 }, { 0x23, 0x22 },
+      900, 1600, 25 },
+    { "jxq03", "ingenic-t40", 0x40, 1, { 0x21, 0x20 }, { 0x23, 0x22 },
+      900, 1600, 25 },
+    { "jxq03p", "ingenic-t23", 0x40, 1, { 0x21, 0x20 }, { 0x23, 0x22 },
+      900, 1600, 25 },
+    { "jxq03p", "ingenic-t31", 0x40, 1, { 0x21, 0x20 }, { 0x23, 0x22 },
+      900, 1600, 25 },
+    { "cv8001", "ingenic-t40", 0x35, 2, { 0x302d, 0x302c }, { 0x3029, 0x3028 },
+      608, 6604, 20 },
+    { "ov2710", "ingenic-t20", 0x36, 2, { 0x380c, 0x380d }, { 0x380e, 0x380f },
+      2420, 1324, 25 },
+};
+
+static void check_row(const Row *r, unsigned hts_mul)
+{
+    const Write w[] = {
+        { r->hts_reg[0], r->hts * hts_mul >> 8 },
+        { r->hts_reg[1], r->hts * hts_mul & 0xff },
+        { r->vts_reg[0], r->vts >> 8 }, { r->vts_reg[1], r->vts & 0xff },
+        { 0x0100, 1 },
+    };
+    double want = r->fps / hts_mul * SECONDS;
+    uint64_t got = frames_of(r->machine, r->model, r->addr, r->reg_bytes, w,
+                             ARRAY_SIZE(w) - !r->stream_on);
+
+    g_test_message("%s on %s hts %u vts %u: %" PRIu64 " frames, want %.1f",
+                   r->model, r->machine, r->hts * hts_mul, r->vts, got, want);
+    g_assert_cmpfloat(fabs(got - want), <=, 1.5);
+}
+
+static void test_rows(void)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(rows); i++) {
+        if (qtest_has_machine(rows[i].machine)) {
+            /* the driver's table, then a line twice as long: half the rate */
+            check_row(&rows[i], 1);
+            check_row(&rows[i], 2);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -168,5 +282,6 @@ int main(int argc, char **argv)
     if (qtest_has_machine("ingenic-t33")) {
         qtest_add_func("sensor-line/cv2005", test_cv2005);
     }
+    qtest_add_func("sensor-line/driver-tables", test_rows);
     return g_test_run();
 }

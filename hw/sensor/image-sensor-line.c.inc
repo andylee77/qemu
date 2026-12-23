@@ -384,3 +384,184 @@ static const ImageSensorLineTime image_sensor_cv2005_line = {
     .modes = image_sensor_cv2005_line_modes,
     .n = ARRAY_SIZE(image_sensor_cv2005_line_modes),
 };
+
+/*
+ * The SC1A4T, SC2232, SC2235, SC223A, SC2310, SC2331, SC301IOT, SC5235 and
+ * SC835HAI, one mode a part: the line length 0x320c:0x320d and the frame
+ * length 0x320e:0x320f the driver's init table writes (its total height) at
+ * the frame rate of its first window size, simulated; the rate is that
+ * frame length x fps. The driver's numbers, not measured.
+ */
+static const ImageSensorLineMode image_sensor_sc1a4t_line_modes[] = {
+    { IMAGE_SENSOR_PART_T23, 1600, 45000, .any_sig = true },
+};
+
+static const ImageSensorLineTime image_sensor_sc1a4t_line = {
+    .hts = { 0x320c, 0x320d }, .vts = { 0x320e, 0x320f },
+    .modes = image_sensor_sc1a4t_line_modes,
+    .n = ARRAY_SIZE(image_sensor_sc1a4t_line_modes),
+};
+
+static const ImageSensorLineMode image_sensor_sc2232_line_modes[] = {
+    { IMAGE_SENSOR_PART_T21, 2080, 37500, .any_sig = true },
+};
+
+static const ImageSensorLineTime image_sensor_sc2232_line = {
+    .hts = { 0x320c, 0x320d }, .vts = { 0x320e, 0x320f },
+    .modes = image_sensor_sc2232_line_modes,
+    .n = ARRAY_SIZE(image_sensor_sc2232_line_modes),
+};
+
+static const ImageSensorLineMode image_sensor_sc2235_line_modes[] = {
+    { IMAGE_SENSOR_PART_T23, 2250, 36000, .any_sig = true },
+    { IMAGE_SENSOR_PART_T31, 2250, 36000, .any_sig = true },
+};
+
+static const ImageSensorLineTime image_sensor_sc2235_line = {
+    .hts = { 0x320c, 0x320d }, .vts = { 0x320e, 0x320f },
+    .modes = image_sensor_sc2235_line_modes,
+    .n = ARRAY_SIZE(image_sensor_sc2235_line_modes),
+};
+
+static const ImageSensorLineMode image_sensor_sc223a_line_modes[] = {
+    { IMAGE_SENSOR_PART_T31, 2250, 36000, .any_sig = true },
+    { IMAGE_SENSOR_PART_T40, 2250, 36000, .any_sig = true },
+};
+
+static const ImageSensorLineTime image_sensor_sc223a_line = {
+    .hts = { 0x320c, 0x320d }, .vts = { 0x320e, 0x320f },
+    .modes = image_sensor_sc223a_line_modes,
+    .n = ARRAY_SIZE(image_sensor_sc223a_line_modes),
+};
+
+static const ImageSensorLineMode image_sensor_sc2310_line_modes[] = {
+    { IMAGE_SENSOR_PART_APICAL, 1125, 36000, .any_sig = true },
+    { IMAGE_SENSOR_PART_T23, 1100, 33750, .any_sig = true },
+    { IMAGE_SENSOR_PART_T31, 1125, 36000, .any_sig = true },
+    { IMAGE_SENSOR_PART_T40, 1125, 36000, .any_sig = true },
+};
+
+static const ImageSensorLineTime image_sensor_sc2310_line = {
+    .hts = { 0x320c, 0x320d }, .vts = { 0x320e, 0x320f },
+    .modes = image_sensor_sc2310_line_modes,
+    .n = ARRAY_SIZE(image_sensor_sc2310_line_modes),
+};
+
+static const ImageSensorLineMode image_sensor_sc2331_line_modes[] = {
+    { IMAGE_SENSOR_PART_T23, 2124, 33900, .any_sig = true },
+    { IMAGE_SENSOR_PART_T40, 2124, 33900, .any_sig = true },
+};
+
+static const ImageSensorLineTime image_sensor_sc2331_line = {
+    .hts = { 0x320c, 0x320d }, .vts = { 0x320e, 0x320f },
+    .modes = image_sensor_sc2331_line_modes,
+    .n = ARRAY_SIZE(image_sensor_sc2331_line_modes),
+};
+
+static const ImageSensorLineMode image_sensor_sc301iot_line_modes[] = {
+    { IMAGE_SENSOR_PART_T23, 1125, 48000, .any_sig = true },
+    { IMAGE_SENSOR_PART_T31, 1125, 48000, .any_sig = true },
+};
+
+static const ImageSensorLineTime image_sensor_sc301iot_line = {
+    .hts = { 0x320c, 0x320d }, .vts = { 0x320e, 0x320f },
+    .modes = image_sensor_sc301iot_line_modes,
+    .n = ARRAY_SIZE(image_sensor_sc301iot_line_modes),
+};
+
+static const ImageSensorLineMode image_sensor_sc5235_line_modes[] = {
+    { IMAGE_SENSOR_PART_APICAL, 1500, 39990, .any_sig = true },
+    { IMAGE_SENSOR_PART_T23, 1500, 39990, .any_sig = true },
+    { IMAGE_SENSOR_PART_T40, 1500, 39990, .any_sig = true },
+};
+
+static const ImageSensorLineTime image_sensor_sc5235_line = {
+    .hts = { 0x320c, 0x320d }, .vts = { 0x320e, 0x320f },
+    .modes = image_sensor_sc5235_line_modes,
+    .n = ARRAY_SIZE(image_sensor_sc5235_line_modes),
+};
+
+static const ImageSensorLineMode image_sensor_sc835hai_line_modes[] = {
+    { IMAGE_SENSOR_PART_T41, 2100, 60000, .any_sig = true },
+};
+
+static const ImageSensorLineTime image_sensor_sc835hai_line = {
+    .hts = { 0x320c, 0x320d }, .vts = { 0x320e, 0x320f },
+    .modes = image_sensor_sc835hai_line_modes,
+    .n = ARRAY_SIZE(image_sensor_sc835hai_line_modes),
+};
+
+/*
+ * The JXF37, JXK04, JXQ03 and JXQ03P: the line length 0x21:0x20 and the
+ * frame length 0x23:0x22 the init table writes, at the first window size's
+ * frame rate. The driver's numbers, not measured.
+ */
+static const ImageSensorLineMode image_sensor_jxf37_line_modes[] = {
+    { IMAGE_SENSOR_PART_T23, 1280, 33750, .any_sig = true },
+    { IMAGE_SENSOR_PART_T31, 1280, 33750, .any_sig = true },
+    { IMAGE_SENSOR_PART_T40, 1280, 33750, .any_sig = true },
+};
+
+static const ImageSensorLineTime image_sensor_jxf37_line = {
+    .hts = { 0x21, 0x20 }, .vts = { 0x23, 0x22 },
+    .modes = image_sensor_jxf37_line_modes,
+    .n = ARRAY_SIZE(image_sensor_jxf37_line_modes),
+};
+
+static const ImageSensorLineMode image_sensor_jxk04_line_modes[] = {
+    { IMAGE_SENSOR_PART_T40, 800, 22500, .any_sig = true },
+};
+
+static const ImageSensorLineTime image_sensor_jxk04_line = {
+    .hts = { 0x21, 0x20 }, .vts = { 0x23, 0x22 },
+    .modes = image_sensor_jxk04_line_modes,
+    .n = ARRAY_SIZE(image_sensor_jxk04_line_modes),
+};
+
+static const ImageSensorLineMode image_sensor_jxq03_line_modes[] = {
+    { IMAGE_SENSOR_PART_T23, 900, 40000, .any_sig = true },
+    { IMAGE_SENSOR_PART_T31, 900, 40000, .any_sig = true },
+    { IMAGE_SENSOR_PART_T40, 900, 40000, .any_sig = true },
+};
+
+static const ImageSensorLineTime image_sensor_jxq03_line = {
+    .hts = { 0x21, 0x20 }, .vts = { 0x23, 0x22 },
+    .modes = image_sensor_jxq03_line_modes,
+    .n = ARRAY_SIZE(image_sensor_jxq03_line_modes),
+};
+
+static const ImageSensorLineMode image_sensor_jxq03p_line_modes[] = {
+    { IMAGE_SENSOR_PART_T23, 900, 40000, .any_sig = true },
+    { IMAGE_SENSOR_PART_T31, 900, 40000, .any_sig = true },
+};
+
+static const ImageSensorLineTime image_sensor_jxq03p_line = {
+    .hts = { 0x21, 0x20 }, .vts = { 0x23, 0x22 },
+    .modes = image_sensor_jxq03p_line_modes,
+    .n = ARRAY_SIZE(image_sensor_jxq03p_line_modes),
+};
+
+/*
+ * The CV8001 (the T40 driver) and the OV2710 (the T10, T20 and T30 drivers):
+ * the init table's line and frame length at the first window size's frame
+ * rate. The driver's numbers, not measured.
+ */
+static const ImageSensorLineMode image_sensor_cv8001_line_modes[] = {
+    { IMAGE_SENSOR_PART_T40, 608, 132080, .any_sig = true },
+};
+
+static const ImageSensorLineTime image_sensor_cv8001_line = {
+    .hts = { 0x302d, 0x302c }, .vts = { 0x3029, 0x3028 },
+    .modes = image_sensor_cv8001_line_modes,
+    .n = ARRAY_SIZE(image_sensor_cv8001_line_modes),
+};
+
+static const ImageSensorLineMode image_sensor_ov2710_line_modes[] = {
+    { IMAGE_SENSOR_PART_APICAL, 2420, 33100, .any_sig = true },
+};
+
+static const ImageSensorLineTime image_sensor_ov2710_line = {
+    .hts = { 0x380c, 0x380d }, .vts = { 0x380e, 0x380f },
+    .modes = image_sensor_ov2710_line_modes,
+    .n = ARRAY_SIZE(image_sensor_ov2710_line_modes),
+};
