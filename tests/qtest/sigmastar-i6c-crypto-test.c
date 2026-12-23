@@ -191,6 +191,35 @@ static void test_aes(void)
     qtest_quit(qts);
 }
 
+/*
+ * The key's two halves show at the same registers. A byte written to one
+ * keeps the other byte of that half
+ */
+static void test_aes_key_bytes(void)
+{
+    QTestState *qts = qtest_init("-machine ssc377d");
+
+    for (int i = 0; i < 8; i++) {
+        uint64_t reg = AESDMA(AES_KEY + i);
+
+        wr(qts, AES_ENG3, 0);
+        wr(qts, AES_KEY + i, 0x1122);
+        wr(qts, AES_ENG3, AES_KEY_UPPER);
+        wr(qts, AES_KEY + i, 0xaabb);
+        qtest_writeb(qts, reg, 0xcc);
+        g_assert_cmphex(rd(qts, AES_KEY + i), ==, 0xaacc);
+        qtest_writeb(qts, reg + 1, 0xdd);
+        g_assert_cmphex(rd(qts, AES_KEY + i), ==, 0xddcc);
+        wr(qts, AES_ENG3, 0);
+        g_assert_cmphex(rd(qts, AES_KEY + i), ==, 0x1122);
+        qtest_writeb(qts, reg + 1, 0x33);
+        g_assert_cmphex(rd(qts, AES_KEY + i), ==, 0x3322);
+        wr(qts, AES_ENG3, AES_KEY_UPPER);
+        g_assert_cmphex(rd(qts, AES_KEY + i), ==, 0xddcc);
+    }
+    qtest_quit(qts);
+}
+
 /* The output stops at the destination's end address, the last byte of it */
 static void test_aes_end(void)
 {
@@ -492,6 +521,7 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
 
     qtest_add_func("sigmastar-i6c/crypto/aes", test_aes);
+    qtest_add_func("sigmastar-i6c/crypto/aes-key-bytes", test_aes_key_bytes);
     qtest_add_func("sigmastar-i6c/crypto/aes-end", test_aes_end);
     qtest_add_func("sigmastar-i6c/crypto/aes-irq", test_aes_irq);
     qtest_add_func("sigmastar-i6c/crypto/sha", test_sha);

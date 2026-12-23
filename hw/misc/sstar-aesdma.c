@@ -583,7 +583,9 @@ static void aesdma_write(void *opaque, hwaddr addr, uint64_t value,
 {
     SStarAesdmaState *s = SSTAR_AESDMA(opaque);
     unsigned r = SSTAR_RIU_REG(addr);
-    uint16_t old = s->regs[r];
+    bool upper = r >= R_AES_KEY && r < R_AES_KEY + 8 &&
+                 (s->regs[R_AES_ENG3] & AES_KEY_UPPER);
+    uint16_t old = upper ? s->key_hi[r - R_AES_KEY] : s->regs[r];
     uint16_t v = sstar_riu_slot_write(old, addr, size, value);
     uint16_t mode = s->regs[R_RSA_IND_MODE];
     uint8_t ia = s->regs[R_RSA_IND_ADDR];
@@ -648,7 +650,7 @@ static void aesdma_write(void *opaque, hwaddr addr, uint64_t value,
         aesdma_update_irq(s);
         break;
     case R_AES_KEY ... R_AES_KEY + 7:
-        if (s->regs[R_AES_ENG3] & AES_KEY_UPPER) {
+        if (upper) {
             s->key_hi[r - R_AES_KEY] = v;
         } else {
             s->regs[r] = v;
