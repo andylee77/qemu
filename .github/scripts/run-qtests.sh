@@ -2,6 +2,7 @@
 # Run every tests/qtest/ingenic-*-test in BUILD_DIR against its
 # qemu-system-mipsel, JOBS at a time, each under a TIMEOUT-second limit.
 # Per-test logs go to LOGS; exits 1 and names the tests if any failed.
+# TESTS and SKIP, extended regular expressions, choose among them by name.
 # usage: run-qtests.sh BUILD_DIR LOGS
 set -u
 build=$(cd "$1" && pwd)
@@ -13,7 +14,9 @@ logs=$(cd "$logs" && pwd)
 export QTEST_QEMU_BINARY="$build/qemu-system-mipsel" build logs TIMEOUT
 
 # the test sources are the list, so a new test needs no edit here
-names=$(cd "$(dirname "$0")/../../tests/qtest" && ls ingenic-*-test.c | sed 's/\.c$//')
+names=$(cd "$(dirname "$0")/../../tests/qtest" && ls ingenic-*-test.c | sed 's/\.c$//' |
+        grep -E "${TESTS:-.}" | grep -vE "${SKIP:-^$}")
+[ -n "$names" ] || { echo "no test matches"; exit 1; }
 
 (cd "$build" && ninja $(for t in $names; do echo "tests/qtest/$t"; done)) || exit 1
 

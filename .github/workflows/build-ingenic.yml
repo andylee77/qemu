@@ -12,6 +12,8 @@ on:
 # it over a UNIX socket, and the ATBM6461) and qemu-system-nds32 (the
 # ATBM6441) for all but Windows.
 # Both Linux jobs run the Ingenic qtests; x86_64 also checks the device pages.
+# A third Linux job builds with clang (warnings are errors) and runs those of
+# the vector code.
 # A further job builds qemu-system-mipsel for WebAssembly (wasm64) in the
 # tree's Emscripten container; it gates nothing.
 # The release is published without waiting for macOS: hosted macOS runners
@@ -207,6 +209,84 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: qtest-logs-aarch64
+          path: qtest-logs/
+
+  # clang is the host compiler of macOS builds and of anyone building with
+  # CC=clang; this job keeps the tree compiling with it on x86_64 (a gcc-only
+  # construct, e.g. a loop counter reaching an intrinsic's immediate, broke it
+  # once). Warnings are errors here, with the runner's clang pinned. Gates the
+  # release like the other Linux jobs.
+  linux-clang:
+    name: Linux (x86_64, clang)
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang-18
+      CXX: clang++-18
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 ninja-build ccache nasm pkg-config libglib2.0-dev \
+            libslirp-dev libpixman-1-dev zlib1g-dev libfdt-dev flex bison \
+            libgmp-dev libncurses-dev libzstd-dev
+
+      - name: Restore ccache
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/ccache
+          key: linux-x86_64-clang-${{ github.sha }}
+          restore-keys: |
+            linux-x86_64-clang-
+
+      - name: Configure ccache
+        run: |
+          ccache --max-size=${{ env.CCACHE_MAXSIZE }}
+          ccache -z
+
+      - name: Restore FFmpeg
+        id: ffmpeg
+        uses: actions/cache@v5
+        with:
+          path: ~/ffmpeg
+          key: ffmpeg-linux-x86_64-ubuntu2404-${{ hashFiles('.github/scripts/build-ffmpeg.sh') }}
+
+      - name: Build FFmpeg (static, H.264 and HEVC decoders, for the A1 decoder model)
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: sh .github/scripts/build-ffmpeg.sh "$HOME/ffmpeg"
+
+      - name: Configure
+        run: |
+          mkdir build
+          cd build
+          PKG_CONFIG_PATH="$HOME/ffmpeg/lib/pkgconfig" ../configure \
+            --target-list=${{ env.TARGETS }} \
+            --enable-werror \
+            --enable-ingenic-vdec-avcodec \
+            --enable-slirp \
+            --cc="ccache $CC" --cxx="ccache $CXX"
+
+      - name: Build
+        run: ninja -C build qemu-system-mipsel qemu-system-riscv32 qemu-system-nds32
+
+      - name: ccache stats
+        run: ccache -s
+
+      # the code that differs by compiler: the coders' and the ISP's kernels.
+      # isp-poke is left to the gcc jobs, it takes as long as the rest together
+      - name: Ingenic qtests (coders and ISP)
+        env:
+          TESTS: avpu|hera|helix|jpeg|ipu|isp
+          SKIP: isp-poke
+        run: sh .github/scripts/run-qtests.sh build qtest-logs
+
+      - name: Upload qtest logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: qtest-logs-clang
           path: qtest-logs/
 
   macos:
@@ -477,7 +557,7 @@ jobs:
 
   release:
     name: Publish release on tag
-    needs: [linux, linux-arm64, windows, distros]
+    needs: [linux, linux-arm64, linux-clang, windows, distros]
     if: startsWith(github.ref, 'refs/tags/ingenic-')
     runs-on: ubuntu-26.04
     permissions:
