@@ -419,6 +419,11 @@ static void bach_init(Object *obj)
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, bach_wdma1_timer_cb, s);
 }
 
+static void bach_finalize(Object *obj)
+{
+    timer_free(SSTAR_BACH(obj)->timer);
+}
+
 static void bach_realize(DeviceState *dev, Error **errp)
 {
     SStarBachState *s = SSTAR_BACH(dev);
@@ -501,6 +506,7 @@ static const TypeInfo bach_type_info = {
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(SStarBachState),
     .instance_init = bach_init,
+    .instance_finalize = bach_finalize,
     .class_init = bach_class_init,
 };
 

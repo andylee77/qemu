@@ -210,6 +210,11 @@ static void vif_init(Object *obj)
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vif_frame, s);
 }
 
+static void vif_finalize(Object *obj)
+{
+    timer_free(SSTAR_VIF(obj)->timer);
+}
+
 static const VMStateDescription vmstate_sstar_vif = {
     .name = TYPE_SSTAR_VIF,
     .version_id = 1,
@@ -241,6 +246,7 @@ static const TypeInfo vif_type_info = {
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(SStarVifState),
     .instance_init = vif_init,
+    .instance_finalize = vif_finalize,
     .class_init = vif_class_init,
 };
 
