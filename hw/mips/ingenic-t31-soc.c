@@ -322,6 +322,23 @@ static const T31Variant *ingenic_t31_find_variant(const char *name)
     return &t31_variants[ARRAY_SIZE(t31_variants) - 2];
 }
 
+const char *ingenic_t31_variant_name(IngenicT31State *s)
+{
+    const T31Variant *v = ingenic_t31_find_variant(s->soc_variant);
+
+    if (!g_str_has_prefix(v->name, "qemu")) {
+        return v->name;
+    }
+    switch (extract32(v->cpuid, 12, 16)) {
+    case 0x0031:
+        return "t31";
+    case 0x0033:
+        return "t33";
+    default:
+        return NULL;
+    }
+}
+
 void ingenic_t31_check_ram(IngenicT31State *s, uint64_t ram_size)
 {
     const T31Variant *v = ingenic_t31_find_variant(s->soc_variant);

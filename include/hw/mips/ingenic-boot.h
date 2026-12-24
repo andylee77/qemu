@@ -23,6 +23,12 @@ void ingenic_boot_linux(MachineState *machine, MIPSCPU *cpu,
                         hwaddr kernel_start, hwaddr kernel_end);
 
 /*
+ * Name the SoC to the image sensors created after this, for their "info"
+ * text: ingenic_*_variant_name() of the one the machine runs, NULL for none
+ */
+void ingenic_boot_name_soc(const char *variant);
+
+/*
  * The DDR controller's window above @ram_size bytes of RAM at @base, up to
  * @window: reads give 0 and writes go nowhere, without a bus error
  */

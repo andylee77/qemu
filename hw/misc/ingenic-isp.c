@@ -9928,7 +9928,7 @@ static void isp_stats_ae_awb(IngenicIspState *s, ImageSensorState *sensor,
     nae = ae ? isp_t31_spans(ga.col, qw, aes) : 0;
     /* what the other passes keep, when pic is the plain draw of it */
     share = have_wf && !pipe && !stats_raw && isp_pic_plain(s) &&
-            sel == IMAGE_SENSOR_FUSED;
+            sel == IMAGE_SENSOR_FUSED && !sensor->info_now;
     shared = share ? isp_pic_find(s, sensor, frame, qw, qh) : NULL;
     if (s->stats_cache && !st->t31 && !st->t41 && !shared) {
         kbuf = (IspStatsKey){ { 1, 2, 3, 4 } };
@@ -11457,6 +11457,7 @@ static void isp_frame_run(IngenicIspVic *v)
     ImageSensorState *sensor = isp_vic_sensor(s, v->n);
     const char *held;
     bool waited = v->waiting;
+    uint32_t size;
     int64_t next, began, now, host;
 
     if (!(s->vic_running & BIT(v->n)) || s->gated) {
@@ -11525,6 +11526,8 @@ static void isp_frame_run(IngenicIspVic *v)
     v->away = 0;
     isp_vic_wait(v, NULL);
     v->frame++;
+    size = VIC(v->n, l->vic_size ?: VIC_SIZE);
+    image_sensor_set_size(sensor, size >> 16, size & 0xffff);
     if (!image_sensor_frame_start(sensor, v->frame)) {
         /* the sensor sent nothing: no VIC count, statistics or interrupt */
         timer_mod(v->timer, next);

@@ -484,6 +484,13 @@ static const A1Variant *ingenic_a1_find_variant(const char *name)
     return &a1_variants[ARRAY_SIZE(a1_variants) - 2];
 }
 
+const char *ingenic_a1_variant_name(IngenicA1State *s)
+{
+    const A1Variant *v = ingenic_a1_find_variant(s->soc_variant);
+
+    return g_str_has_prefix(v->name, "qemu") ? "a1" : v->name;
+}
+
 void ingenic_a1_check_ram(IngenicA1State *s, uint64_t ram_size)
 {
     const A1Variant *v = ingenic_a1_find_variant(s->soc_variant);

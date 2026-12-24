@@ -143,6 +143,7 @@ static void ingenic_a1_board_init(MachineState *machine)
         qdev_prop_set_string(DEVICE(s), "soc-variant", "a1n");
     }
     ingenic_a1_check_ram(s, machine->ram_size);
+    ingenic_boot_name_soc(ingenic_a1_variant_name(s));
 
     cpuclk = ingenic_a1_cpu_clock(s);
 

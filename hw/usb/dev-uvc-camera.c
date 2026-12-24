@@ -523,6 +523,7 @@ static void uvc_next_frame(UVCCamera *s, int64_t now)
     uint64_t n = s->frame_no++;
 
     if (s->sensor) {
+        image_sensor_take_info(s->sensor);
         image_sensor_render(s->sensor, n, w, h, nv);
     } else {
         uvc_pattern(nv, w, h, n);

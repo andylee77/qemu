@@ -39,6 +39,7 @@
 
 typedef struct {
     QTestState *qts;
+    uint32_t interval;          /* asked for, in 100 ns */
 } Host;
 
 static uint32_t reg_r(Host *h, uint32_t off)
@@ -117,7 +118,7 @@ static void stream_set(Host *h, unsigned cs, unsigned fmt, unsigned frame)
 
     blk[2] = fmt;
     blk[3] = frame;
-    stl_le_p(blk + 4, INTERVAL);
+    stl_le_p(blk + 4, h->interval);
     g_assert_cmpint(ctrl(h, 1, CLASS_IF_OUT, 0x01, cs << 8, 1, 34, blk), ==, 0);
 }
 
@@ -157,7 +158,7 @@ static size_t picture(Host *h, uint8_t *buf, size_t max, uint32_t *pts,
 
 static void run_camera(const char *extra, const char *camera)
 {
-    Host h = { 0 };
+    Host h = { .interval = INTERVAL };
     uint8_t d[512], *cfg = g_malloc(8192), *pic = g_malloc(1 << 20);
     unsigned len, nfmt = 0, nframe = 0, niad = 0;
     bool vs = false;
@@ -256,6 +257,37 @@ static void run_camera(const char *extra, const char *camera)
         }
         g_assert_cmpuint(got, ==, pts1 / (INTERVAL * 3));
         g_assert_cmpuint(got, >, 1);
+    }
+
+    /*
+     * The sensor's "info" text, switched on and off at 1 frame a second: a
+     * corner of its box, at (136, 348), is black (with the brightness, 36) on
+     * the bright side of the ramp, and so is its mode line from the model's
+     * name to the frame's number. The sensor's rate is not the camera's.
+     */
+    h.interval = 10000000;
+    stream_set(&h, 1, 2, 1);
+    stream_set(&h, 2, 2, 1);
+    for (int on = 1; *extra && on >= 0; on--) {
+        const uint8_t *corner = pic + (365 * 640 + 502) * 2;
+
+        qtest_qmp_assert_success(h.qts, "{ 'execute': 'qom-set', 'arguments': "
+                                 "{ 'path': '/machine/peripheral/sen', "
+                                 "'property': 'info', 'value': %i } }", on);
+        /* one may have been drawn already */
+        picture(&h, pic, 1 << 20, &pts0, &fid1);
+        picture(&h, pic, 1 << 20, &pts1, &fid1);
+        g_assert_cmpuint(pts1 - pts0, ==, h.interval * 3);
+        if (on) {
+            g_assert_cmpuint(*corner, ==, 36);
+            for (int y = 400; y < 416; y++) {
+                for (int x = 140 + strlen("sc2336p") * 8; x < 396; x++) {
+                    g_assert_cmpuint(pic[(y * 640 + x) * 2], ==, 36);
+                }
+            }
+        } else {
+            g_assert_cmpuint(*corner, >, 100);
+        }
     }
 
     qtest_quit(h.qts);

@@ -248,6 +248,12 @@ uint32_t ingenic_t40_l2_cache_size(IngenicT40State *s);
 /* Whether the second core has COP2 (MXU3): the T41's does, the T40's not */
 bool ingenic_t40_cpu1_has_cop2(IngenicT40State *s);
 
+/*
+ * The variant the SoC is, which need not be the one asked for: its name, or
+ * the family's for a "qemu" one
+ */
+const char *ingenic_t40_variant_name(IngenicT40State *s);
+
 /* Warn when @ram_size is less than the variant's DDR, before realize */
 void ingenic_t40_check_ram(IngenicT40State *s, uint64_t ram_size);
 

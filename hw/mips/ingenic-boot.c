@@ -24,6 +24,7 @@
 #include "hw/core/loader.h"
 #include "hw/mips/ingenic-boot.h"
 #include "hw/misc/ingenic-nemc.h"
+#include "hw/sensor/image-sensor.h"
 #include "system/address-spaces.h"
 #include "system/block-backend.h"
 #include "system/blockdev.h"
@@ -458,6 +459,14 @@ void ingenic_boot_linux(MachineState *machine, MIPSCPU *cpu,
     cpu->env.active_tc.gpr[5] = (int32_t)(argv_phys | 0x80000000);
     cpu->env.active_tc.gpr[6] = 0;
     cpu->env.active_tc.gpr[7] = 0;
+}
+
+void ingenic_boot_name_soc(const char *variant)
+{
+    object_register_sugar_prop(TYPE_IMAGE_SENSOR, "vendor", "Ingenic", false);
+    if (variant) {
+        object_register_sugar_prop(TYPE_IMAGE_SENSOR, "soc", variant, false);
+    }
 }
 
 /*
