@@ -41,8 +41,9 @@
  * and a stream that is not understood is refused as a whole: a layer
  * guessed wrong gives a picture full of objects that are not there. A field
  * that has one value in all known streams must have it, and one that is known
- * to follow from others must do so, but for the few listed below. What the
- * reading costs is counted too, and at an end after about a second.
+ * to follow from others must do so, except for the few listed below, which
+ * may not be all. What the reading costs is counted too, and at an end after
+ * about a second.
  *
  * These vary in the known streams, and are read past, as their meaning is
  * not known (H is the first word of a packet, R0 its unit's register 0):

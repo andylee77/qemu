@@ -2809,9 +2809,11 @@ that takes too long to read, or asks for too much memory or arithmetic,
 is refused too: the longest that passes takes a second or so. So is one in
 which a layer reads what no layer before it wrote, or not all of a tensor,
 and one with a packet that no known stream has, or with another value in a
-field that is the same in all of them, or that follows from others. Fields
-that vary there and are not understood are ignored; the head of
-`hw/misc/sstar-ipu-net.c` lists them.
+field that is the same in all of them, or that follows from others. A few
+such rules are not checked, and fields that vary there and are not
+understood are ignored; the head of `hw/misc/sstar-ipu-net.c` lists both.
+So a network altered by hand, which no compiler wrote, can run and give
+wrong values.
 
 A camera computes a layer tile by tile, the model computes it whole. So it
 checks that the tiles say the same as the whole: each has the input, the
