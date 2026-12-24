@@ -136,6 +136,15 @@ struct ImageSensorState {
     bool object;                /* a square crossing the ramp */
     bool motion;                /* the stripe and the square move */
     bool stamp;                 /* the frame number in cells, top left */
+    bool info;                  /* what it was taken from, in text */
+    bool info_now;              /* the same, as this frame has it */
+    char *vendor;               /* the machine's, for the text */
+    char *soc;
+    uint32_t in_w, in_h;        /* what its video input takes, 0: not told */
+    uint32_t rate;              /* measured, 1/1000 fps, 0: not yet */
+    int64_t rate_since;         /* since this QEMU_CLOCK_VIRTUAL ns */
+    int64_t rate_last;          /* the last frame's, 0: none yet */
+    uint32_t rate_frames;
     char *ircut;                /* thingino.json's pins: one, or two */
     char *irled;                /* GPIOs, or pwmN channels */
     char *scene;                /* a YUV4MPEG2 file or FIFO, else the bars */
@@ -207,6 +216,7 @@ struct ImageSensorState {
 
     ImageSensorExposureSel exposure;    /* what render puts out */
     bool untinted;                      /* without the light's tint */
+    bool measured;                      /* for statistics: without the text */
     uint64_t frame;             /* the last frame rendered */
     uint64_t ramp_frame;        /* the frame a ramp started at */
     uint32_t ramp_from;
@@ -246,6 +256,16 @@ void image_sensor_release(ImageSensorState *s);
  */
 bool image_sensor_frame_start(ImageSensorState *s, uint64_t frame);
 
+/*
+ * Have the pictures drawn from here on with or without the text as "info" is
+ * now. image_sensor_frame_start() does it, so that all the pictures of a frame
+ * are alike; whoever draws without that calls this before each picture
+ */
+void image_sensor_take_info(ImageSensorState *s);
+
+/* The size of the frames the video input takes, for the "info" text */
+void image_sensor_set_size(ImageSensorState *s, uint32_t w, uint32_t h);
+
 /* Out of standby: sending frames */
 bool image_sensor_streaming(ImageSensorState *s);
 
@@ -283,7 +303,10 @@ bool image_sensor_exposure_modelled(ImageSensorState *s);
 void image_sensor_render(ImageSensorState *s, uint64_t frame, uint32_t w,
                          uint32_t h, uint8_t *nv12);
 
-/* The same, of one exposure alone in WDR mode */
+/*
+ * The same for the statistics, of one exposure alone in WDR mode: without
+ * the "info" text, which a guest's AE and AWB would take for the scene
+ */
 void image_sensor_render_exposure(ImageSensorState *s, uint64_t frame,
                                   uint32_t w, uint32_t h, uint8_t *nv12,
                                   ImageSensorExposureSel exposure);

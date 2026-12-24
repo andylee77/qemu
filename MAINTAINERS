@@ -1643,6 +1643,7 @@ Camera image sensors
 M: Alfonso Gamboa <gtxent@gmail.com>
 S: Maintained
 F: hw/sensor/image-sensor.c
+F: hw/sensor/image-sensor-info.c.inc
 F: hw/sensor/image-sensor-raw.c.inc
 F: include/hw/sensor/image-sensor.h
 

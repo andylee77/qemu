@@ -860,6 +860,7 @@ static void test_t21_cache(void)
 #define T31_DEFOG       0x01010000
 #define T31_AF          0x01020000
 #define T31_AE          0x01030000
+#define T31_CHAN        0x01100000      /* a channel's picture */
 #define T31_ADR_HIST    194
 #define T31_ADR_END     0x218
 
@@ -2257,6 +2258,48 @@ static uint32_t t31_ae_mean(QTestState *qts, uint32_t buf, uint32_t *n)
     return *n ? sum / *n : 0;
 }
 
+/*
+ * The sensor's "info" text is not in what AE measures, though a channel puts
+ * the picture out with it, at the same size and through the same gains, and
+ * the ADR takes that. The passes share a picture only without the lens
+ * correction, which is on until its bypass bit is set.
+ */
+static void test_t31_info(void)
+{
+    QTestState *qts = t31_start_on(",motion=off");
+    g_autofree uint32_t *w = g_new(uint32_t, 1024);
+    uint32_t off[256], on[256];
+    uint64_t adr;
+
+    qtest_writel(qts, ISP + 0x1804, 0x04000600);
+    qtest_writel(qts, ISP + 0x1808, 0x04000600);
+    qtest_writel(qts, ISP + 0x0c, qtest_readl(qts, ISP + 0x0c) | BIT(18));
+    qtest_writel(qts, ISP + 0x9900, (W / 2) << 16 | (H / 2));
+    qtest_writel(qts, ISP + 0x9900 + 0x80, W / 2);
+    qtest_writel(qts, ISP + 0x9900 + 0x98, W / 2);
+    for (int i = 0; i < 8; i++) {
+        qtest_writel(qts, ISP + 0x9900 + 0x6c, T31_CHAN);
+        qtest_writel(qts, ISP + 0x9900 + 0x84, T31_CHAN + W / 2 * (H / 2));
+    }
+    qtest_writel(qts, ISP + 0x9804, 1);
+    qtest_clock_step(qts, 2 * FRAME_NS);
+    qtest_memread(qts, T31_AE + 0x1000, off, sizeof(off));
+    t31_adr(qts, w);
+    adr = t31_adr_luma(w);
+    check(qtest_qmp(qts, "{ 'execute': 'qom-set', 'arguments': { "
+                    "'path': '/machine/peripheral/cam', 'property': 'info', "
+                    "'value': true } }"));
+    qtest_clock_step(qts, 2 * FRAME_NS);
+    qtest_memread(qts, T31_AE + 0x1000, on, sizeof(on));
+    t31_adr(qts, w);
+    g_assert_cmpuint(t31_adr_luma(w), !=, adr);
+    for (int i = 0; i < 256; i++) {
+        g_assert_cmphex(le32_to_cpu(on[i]) & 0x1fffff, ==,
+                        le32_to_cpu(off[i]) & 0x1fffff);
+    }
+    qtest_quit(qts);
+}
+
 static void test_t31_wdr(void)
 {
     QTestState *qts = t31_wdr_start(true);
@@ -2960,6 +3003,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ingenic-isp-stats/t21", test_t21);
     qtest_add_func("/ingenic-isp-stats/t21/free", test_t21_free);
     qtest_add_func("/ingenic-isp-stats/t21/awb-grey", test_t21_awb_grey);
+    qtest_add_func("/ingenic-isp-stats/t31/info", test_t31_info);
     qtest_add_func("/ingenic-isp-stats/t31/adr", test_t31_adr);
     qtest_add_func("/ingenic-isp-stats/t31/defog", test_t31_defog);
     qtest_add_func("/ingenic-isp-stats/t31/awb", test_t31_awb);

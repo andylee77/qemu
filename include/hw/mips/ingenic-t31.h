@@ -242,6 +242,12 @@ extern const hwaddr ingenic_t31_memmap[];
  */
 void ingenic_t31_cpu_props(IngenicT31State *s, DeviceState *cpu);
 
+/*
+ * The variant the SoC is, which need not be the one asked for: its name, or
+ * the family's for a "qemu" one, NULL if it has none
+ */
+const char *ingenic_t31_variant_name(IngenicT31State *s);
+
 /* Warn when @ram_size is less than the variant's DDR, before realize */
 void ingenic_t31_check_ram(IngenicT31State *s, uint64_t ram_size);
 

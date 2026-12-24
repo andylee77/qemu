@@ -945,7 +945,7 @@ Each render takes the frame at the size it asks for (main, sub and raw
 from one source), averaging the source pixels each lands on, so a source
 of the main channel's size and aspect shows undistorted. The light and
 its ramp, `kelvin`, IR and the IR-cut filter, `noise`, `sensor-noise`,
-each input's mirror and flip and `stamp` apply on top, as on the bars;
+each input's mirror and flip, `stamp` and `info` apply on top, as on the bars;
 `object` is the bars' and `grey` replaces the scene. A file or stream that
 is not 4:2:0 YUV4MPEG2 is refused at start (`-pix_fmt yuv420p`).
 
@@ -958,6 +958,57 @@ readout (BGGR for most, RGGB for the gc2053 and gc4023, GRBG for the
 gc4653); `bayer=rggb`, `grbg`, `gbrg` or `bggr` sets another. A real
 sensor's order moves with its own mirror and flip, which the model does
 not follow.
+
+### Still shots that say what they show
+
+`info=on` writes over the sensor's picture, in large text on a dark box,
+what it was taken from: the vendor and the SoC of the machine, the sensor's
+model, the size the video input takes and the frame rate (`fps=`, or less
+where the registers the guest wrote to the sensor give a longer frame), the
+frame's number, the rate measured in guest time over about the last second,
+and the integration time in lines and milliseconds and the gain of that
+frame as the guest's driver set them (in WDR, the long exposure's). What is
+not known is left out: the exposure and gain of a sensor whose registers are
+not modelled, or before the guest writes them, and the measured rate for the
+first second. A pause of more than a second in the frames (or of four frame
+periods, if that is longer) is left out of that rate, which then starts
+anew; a shorter one counts. A machine whose `soc-variant` names no part
+gives its family, T31 say. The text grows with the picture, so that it can
+still be read when a 3840x2160 one is scaled to 640x360, and stays upright
+on an input whose picture is mirrored or flipped.
+
+The box is centred in the grey ramp below the colour bars and hides none of
+them, and is in the same place over a `scene=` and whichever of its lines
+are there. On an input whose picture is upside down the ramp is at the top,
+and the box with it. The square of `object=on` passes behind it. A small
+picture, a 320x240 sub stream say, has no room for it: under 310 rows
+(upside down, 310 and three times the height of the stamp, which is a 64th
+of the width) the box reaches over the bars, and under 368 columns its
+longest lines are cut off.
+
+```bash
+-device image-sensor,id=cam,model=gc2053,bus=i2c0,info=on
+ffmpeg -rtsp_transport tcp -i rtsp://user:pass@camera/ch0 -frames:v 1 still.png
+```
+
+It switches while the machine runs, in the monitor:
+
+```text
+qom-set /machine/peripheral/cam info on
+qom-set /machine/peripheral/cam info off
+```
+
+The AE and AWB statistics are measured on the picture without the text, so
+the guest's exposure and white balance do not move with it. Nor do the ISP's
+AF and motion statistics on the T10, T20 and T30, and the WDR statistics on
+the T31 and T41. The other blocks that look at the picture see the text
+(elsewhere AF, and the tone mapping's and defog's statistics), and so does
+what the guest works out from its pictures, motion detection say, and
+everything that takes a raw frame, the statistics of a raw frame that the
+guest feeds back to the ISP included. A `usb-uvc-camera` with `sensor=` has
+the text in its picture, without the size, the set rate and the measured
+rate. `vendor=` and `soc=` give other names than the machine's; an empty one
+leaves the name out.
 
 ### Lens correction
 

@@ -1867,7 +1867,8 @@ static void t20_isp_stats(IngenicT20IspState *s, ImageSensorState *sensor)
         return;
     }
     pic = g_malloc(qw * qh * 3 / 2);
-    image_sensor_render(sensor, s->frame, qw, qh, pic);
+    image_sensor_render_exposure(sensor, s->frame, qw, qh, pic,
+                                 IMAGE_SENSOR_FUSED);
     if (awb && image_sensor_tinted(sensor) &&
         image_sensor_raw_response(sensor, IMAGE_SENSOR_PART_APICAL, rf)) {
         /* the light's tint rounded into the 8-bit chroma biases a dim grey */
@@ -2083,6 +2084,8 @@ static void t20_isp_frame(void *opaque)
     }
     if (!s->mid_frame) {
         s->frame++;
+        image_sensor_set_size(sensor, R(CORE_WIDTH) & 0xfffe,
+                              R(CORE_HEIGHT) & 0xfffe);
         trace_ingenic_t20_isp_frame(s->frame, "starts");
         qemu_irq_pulse(s->frame_start);
         t20_isp_event(s, EV_FRAME_START);

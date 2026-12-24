@@ -636,6 +636,17 @@ bool ingenic_t40_cpu1_has_cop2(IngenicT40State *s)
     return ingenic_t40_find_variant(s->soc_variant)->t41;
 }
 
+const char *ingenic_t40_variant_name(IngenicT40State *s)
+{
+    const T40Variant *v = ingenic_t40_find_variant(s->soc_variant);
+
+    if (!g_str_has_prefix(v->name, "qemu")) {
+        return v->name;
+    }
+    /* their CPU IDs are the same */
+    return v->t41 ? "t41" : "t40";
+}
+
 void ingenic_t40_check_ram(IngenicT40State *s, uint64_t ram_size)
 {
     const T40Variant *v = ingenic_t40_find_variant(s->soc_variant);

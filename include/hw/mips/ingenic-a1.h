@@ -229,6 +229,12 @@ extern const hwaddr ingenic_a1_memmap[];
  */
 Clock *ingenic_a1_cpu_clock(IngenicA1State *s);
 
+/*
+ * The variant the SoC is, which need not be the one asked for: its name, or
+ * the family's for the "qemu" one
+ */
+const char *ingenic_a1_variant_name(IngenicA1State *s);
+
 /* Warn when @ram_size is less than the variant's DDR, before realize */
 void ingenic_a1_check_ram(IngenicA1State *s, uint64_t ram_size);
 

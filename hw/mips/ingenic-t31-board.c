@@ -158,6 +158,7 @@ static void ingenic_t31_board_init(MachineState *machine)
         }
     }
     ingenic_t31_check_ram(s, machine->ram_size);
+    ingenic_boot_name_soc(ingenic_t31_variant_name(s));
 
     /* CPU, as the variant's reports itself, clocked as the CPM sets */
     cpudev = qdev_new(machine->cpu_type);

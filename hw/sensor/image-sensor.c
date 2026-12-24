@@ -88,6 +88,19 @@
  * 1 0, the input's 2 bits, the frame's low 24 bits (high first), the even
  * parity of those 26, then 1 0 1.
  *
+ * With "info" the picture says what it was taken from, in text on a dark
+ * box in the middle of the ramp, in the same place over a scene, unmirrored
+ * and at full contrast: the "vendor" and the "soc", which the machine
+ * gives, the model, the size its video input takes and the frame rate it
+ * sends at (see "fps"), the frame's number, the rate measured in guest time
+ * over about the last second, and the integration time and the gain of this
+ * frame (of the long exposure in WDR). What is not known is left out, the
+ * measured rate for a second after a pause of over a second in the frames
+ * too. The box hides no bar in a picture of 310 rows or more (upside down,
+ * 310 and three times the stamp's height); "object" passes behind it.
+ * image_sensor_render_exposure(), which the statistics take, leaves the text
+ * out: AE and AWB do not see it.
+ *
  * With "scene" naming a YUV4MPEG2 file (4:2:0, as ffmpeg's -f yuv4mpegpipe
  * -pix_fmt yuv420p writes) or a FIFO the scene is that video instead of the
  * bars: a file loops, the guest's frame n showing the file's frame n
@@ -151,6 +164,7 @@
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "hw/sensor/image-sensor.h"
+#include "ui/vgafont.h"
 #ifdef CONFIG_AVX2_OPT
 #include "host/cpuinfo.h"
 #include <immintrin.h>
@@ -2190,9 +2204,35 @@ static uint32_t image_sensor_gain(ImageSensorState *s)
     return gain;
 }
 
+/* The rows of a picture of @h that are the bars, over the ramp */
+static uint32_t image_sensor_bars_rows(uint32_t h)
+{
+    return h * 2 / 3;
+}
+
+/* A side of the stamp's cells */
+static uint32_t image_sensor_stamp_cell(uint32_t w)
+{
+    return MAX(w / 64, 2) & ~1;
+}
+
+#include "image-sensor-info.c.inc"
+
+void image_sensor_set_size(ImageSensorState *s, uint32_t w, uint32_t h)
+{
+    s->in_w = w;
+    s->in_h = h;
+}
+
+void image_sensor_take_info(ImageSensorState *s)
+{
+    s->info_now = s->info;
+}
+
 bool image_sensor_frame_start(ImageSensorState *s, uint64_t frame)
 {
     s->frame = frame;
+    image_sensor_take_info(s);
     image_sensor_latch(s, frame);
     if (!image_sensor_streaming(s)) {
         return true;
@@ -2204,6 +2244,7 @@ bool image_sensor_frame_start(ImageSensorState *s, uint64_t frame)
         trace_image_sensor_fault(s->input, "skip", frame, 0);
         return false;
     }
+    image_sensor_info_count(s);
     return true;
 }
 
@@ -2685,7 +2726,7 @@ static void image_sensor_tint_row(uint8_t *row, uint32_t w, const double *g)
 static void image_sensor_stamp(ImageSensorState *s, uint64_t frame, uint32_t w,
                                uint32_t h, uint8_t *luma, uint8_t *uv)
 {
-    uint32_t cs = MAX(w / 64, 2) & ~1;
+    uint32_t cs = image_sensor_stamp_cell(w);
     uint32_t bits = (s->input & 3) << 24 | (frame & 0xffffff);
     uint8_t cell[32] = { 1, 0 };
 
@@ -2714,7 +2755,9 @@ void image_sensor_render_exposure(ImageSensorState *s, uint64_t frame,
                                   ImageSensorExposureSel exposure)
 {
     s->exposure = exposure;
+    s->measured = true;
     image_sensor_render(s, frame, w, h, nv12);
+    s->measured = false;
     s->exposure = IMAGE_SENSOR_FUSED;
 }
 
@@ -3580,7 +3623,7 @@ static void image_sensor_draw(ImageSensorState *s, uint64_t frame, uint32_t w,
     uint64_t t = s->motion ? frame : 0;
     uint32_t stripe = MAX(w / 64, 2);
     uint32_t x0 = t * w / (2 * s->fps) % w;
-    uint32_t bars_h = h * 2 / 3;
+    uint32_t bars_h = image_sensor_bars_rows(h);
     uint8_t lut[256], clut[256];
     double vis, ir, amb, it, fuse = 0;
     g_autofree double *rows = NULL;
@@ -3713,6 +3756,9 @@ overlays:
     }
     if (s->stamp) {
         image_sensor_stamp(s, frame, w, h, luma, uv);
+    }
+    if (s->info_now && !s->measured) {
+        image_sensor_info(s, frame, it, w, h, luma, uv);
     }
 }
 
@@ -4018,6 +4064,9 @@ static void image_sensor_reset_hold(Object *obj, ResetType type)
     s->latch_frame = 0;
     s->n_latches = s->n_held = s->n_writes = s->n_dropped = s->n_nacked = 0;
     s->n_late = s->n_frames = s->n_skipped = 0;
+    s->in_w = s->in_h = 0;
+    s->rate = 0;
+    s->rate_last = 0;
     /* an empty entry ends the list: PixelPlus keeps its ID in register 0 */
     for (int i = 0; i < ARRAY_SIZE(s->model->id) &&
                     (s->model->id[i].reg || s->model->id[i].val); i++) {
@@ -4210,6 +4259,9 @@ static void image_sensor_init(Object *obj)
     object_property_add(obj, "stamp", "bool",
                         &bool_type_info, image_sensor_get_flag,
                         image_sensor_set_flag, NULL, &s->stamp);
+    object_property_add(obj, "info", "bool",
+                        &bool_type_info, image_sensor_get_flag,
+                        image_sensor_set_flag, NULL, &s->info);
     object_property_add(obj, "read-noise", "number",
                         &number_type_info, image_sensor_get_number,
                         image_sensor_set_number, NULL, &s->read_noise);
@@ -4266,6 +4318,28 @@ static const VMStateDescription vmstate_image_sensor_flicker = {
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(mains_hz, ImageSensorState),
         VMSTATE_UINT32(flicker_depth, ImageSensorState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+/*
+ * The size and the rate are not saved: the next frame tells the one, those of
+ * a second the other
+ */
+static bool image_sensor_info_needed(void *opaque)
+{
+    ImageSensorState *s = opaque;
+
+    return s->info;
+}
+
+static const VMStateDescription vmstate_image_sensor_info = {
+    .name = "image-sensor/info",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = image_sensor_info_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(info, ImageSensorState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -4327,6 +4401,7 @@ static const VMStateDescription vmstate_image_sensor = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_image_sensor_reset_busy,
         &vmstate_image_sensor_flicker,
+        &vmstate_image_sensor_info,
         NULL
     }
 };
@@ -4342,6 +4417,8 @@ static const Property image_sensor_props[] = {
     DEFINE_PROP_STRING("scene", ImageSensorState, scene),
     DEFINE_PROP_STRING("bayer", ImageSensorState, bayer_name),
     DEFINE_PROP_STRING("reset", ImageSensorState, reset),
+    DEFINE_PROP_STRING("vendor", ImageSensorState, vendor),
+    DEFINE_PROP_STRING("soc", ImageSensorState, soc),
     DEFINE_PROP_BOOL("mclk-gate", ImageSensorState, mclk_gate, true),
     DEFINE_PROP_UINT32("reset-busy-us", ImageSensorState, reset_busy_us,
                        UINT32_MAX),

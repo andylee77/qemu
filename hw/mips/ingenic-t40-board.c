@@ -148,6 +148,7 @@ static void ingenic_t40_board_init(MachineState *machine)
         }
     }
     ingenic_t40_check_ram(s, machine->ram_size);
+    ingenic_boot_name_soc(ingenic_t40_variant_name(s));
 
     cpuclk = ingenic_t40_cpu_clock(s);
 
