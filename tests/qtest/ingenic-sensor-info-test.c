@@ -3,14 +3,14 @@
  * text, read back from a T20 ISP's 640x360 picture with the font it is
  * drawn in, says the machine, the sensor's mode, the measured frame rate,
  * the exposure and gain the guest writes over I2C, and the frame's number.
- * Outside its box, which leaves the colour bars alone at every size it fits
- * in, and with the overlay off, the picture is the one without it, and the
- * AE's histogram is the same either way. The box stands still while the
- * numbers change. The text reads the same over a white picture, from a
- * mirrored and an upside-down input (a T40's second and third sensor) and
- * from a machine saved and loaded. A long pause is not in the frame rate,
- * a frame has the text or has it not from its start to its end, and a machine
- * that is no known part names the family it is of.
+ * Outside its box, which is centred on the colour bars' edge with the ramp at
+ * every size it fits in there, and with the overlay off, the picture is the
+ * one without it, and the AE's histogram is the same either way. The box
+ * stands still while the numbers change. The text reads the same over a white
+ * picture, from a mirrored and an upside-down input (a T40's second and third
+ * sensor) and from a machine saved and loaded. A long pause is not in the
+ * frame rate, a frame has the text or has it not from its start to its end,
+ * and a machine that is no known part names the family it is of.
  *
  * Copyright (c) 2026 andylee77 <andylee77@users.noreply.github.com>
  *
@@ -46,7 +46,7 @@
 #define BARS_H          (H * 2 / 3)
 /* its height with @n lines below the name; its top, whatever their number */
 #define BOX_H(n)        ((3 + (n)) * FONT_HEIGHT + FONT_WIDTH)
-#define BOX_Y           (BARS_H + (H - BARS_H - BOX_H(3)) / 2)
+#define BOX_Y           (BARS_H - BOX_H(3) / 2)
 
 static const char args[] = "-machine ingenic-t20 -device image-sensor,"
                            "mclk-gate=off,id=sens,bus=i2c0,fps=25,motion=off,"
@@ -317,7 +317,7 @@ static void test_still(void)
         }
         frame(qts, on);
         head(on, 3, &n);
-        /* the ramp's exposure moves with the guest's: the box's edges */
+        /* the picture's exposure moves with the guest's: the box's edges */
         for (int y = BOX_Y; y < BOX_Y + BOX_H(3); y++) {
             g_assert_cmpuint(on[y * W + BOX_X], ==, 16);
             g_assert_cmpuint(on[y * W + BOX_X + BOX_W - 1], ==, 16);
@@ -417,7 +417,7 @@ static void test_whole(void)
     qtest_quit(qts);
 }
 
-/* With all of its lines, at each size */
+/* With all of its lines, centred on the bars' edge, at each size */
 static void test_sizes(void)
 {
     static const struct {
@@ -427,14 +427,13 @@ static void test_sizes(void)
         { 3840, 2160, 6 },
         { 1920, 1080, 3 }, { 1280, 720, 2 }, { 1280, 960, 2 },
         { 704, 576, 1 }, { 640, 480, 1 }, { 640, 360, 1 },
-        { 368, 312, 1 }, { 720, 1280, 1 },
+        { 368, 156, 1 }, { 720, 1280, 1 },
     };
 
     for (int i = 0; i < ARRAY_SIZE(size); i++) {
         int w = size[i].w, h = size[i].h, px = size[i].px;
-        int bars = h * 2 / 3;
         int x0 = (w - BOX_W * px) / 2;
-        int y0 = bars + (h - bars - BOX_H(3) * px) / 2;
+        int y0 = (h * 2 / 3 - BOX_H(3) * px / 2) & ~1;
         size_t n = w * h * 3 / 2;
         g_autofree uint8_t *off = g_malloc(n);
         g_autofree uint8_t *on = g_malloc(n);
@@ -447,8 +446,6 @@ static void test_sizes(void)
         set_info(qts, true);
         qtest_clock_step(qts, FRAME_NS);
         qtest_memread(qts, BUF, on, n);
-        y0 += y0 & 1;
-        g_assert_cmpint(y0, >=, bars);
         g_assert_cmpint(y0 + BOX_H(3) * px, <=, h);
         g_assert_cmpuint(on[(y0 + 1) * w + x0], ==, 16);
         check_box(on, off, w, h, x0, y0, x0 + BOX_W * px, y0 + BOX_H(3) * px);
@@ -457,21 +454,24 @@ static void test_sizes(void)
 }
 
 /*
- * No room below the bars, or for the longest lines: the box goes up over the
- * bars, not over the stamp, and is cut off at the picture's edges. The name
- * is where it is in a picture that has room, as far as it goes.
+ * No room for the box around the bars' edge, or for the longest lines: it goes
+ * up, whichever lines are there, but not over the stamp, and is cut off at the
+ * picture's edges. The name is where it is in a picture that has room, as far
+ * as it goes.
  */
 static void test_small(void)
 {
     static const struct {
         int w, h;
         int x0, y0, x1, y1;
+        int lines;              /* below the name */
     } size[] = {
-        { 320, 240, 0, 240 - BOX_H(3), 320, 240 },      /* cut in x */
-        { 640, 272, BOX_X, 272 - BOX_H(3), BOX_X + BOX_W, 272 },
-        { 640, 96, BOX_X, 10, BOX_X + BOX_W, 96 },      /* in y */
-        { 160, 92, 0, 2, 160, 92 },                     /* in both */
-        { 240, 1280, 0, 1014, 240, 1014 + BOX_H(3) },   /* a narrow one */
+        { 320, 240, 0, 108, 320, 108 + BOX_H(3), 3 },   /* cut in x */
+        { 640, 140, BOX_X, 36, BOX_X + BOX_W, 140, 3 },
+        { 640, 140, BOX_X, 36, BOX_X + BOX_W, 36 + BOX_H(1), 1 },
+        { 640, 96, BOX_X, 10, BOX_X + BOX_W, 96, 3 },   /* in y */
+        { 160, 92, 0, 2, 160, 92, 3 },                  /* in both */
+        { 240, 1280, 0, 800, 240, 800 + BOX_H(3), 3 },  /* a narrow one */
     };
     g_autofree uint8_t *full = g_malloc(SIZE);
     const int name_h = 3 * FONT_HEIGHT + FONT_WIDTH / 2;
@@ -491,8 +491,10 @@ static void test_small(void)
         g_autofree uint8_t *on = g_malloc(n);
 
         qts = start_size("", w, h);
-        qtest_clock_step(qts, SECOND_NS);
-        expose(qts, 0x00);
+        if (size[i].lines == 3) {
+            qtest_clock_step(qts, SECOND_NS);
+            expose(qts, 0x00);
+        }
         qtest_clock_step(qts, FRAME_NS);
         qtest_memread(qts, BUF, off, n);
         set_info(qts, true);
@@ -637,43 +639,37 @@ static uint16_t *vic2_frame(int w, int h, bool on)
 }
 
 /*
- * Input 2 sees it upside down, the ramp at the top: the box is there, between
- * the stamp and the bars, and in a wide picture, whose stamp is high, smaller
- * than its rows alone would have it
+ * Input 2 sees it upside down, the ramp at the top: the box is there, centred
+ * on the edge of the bars below it, or in a small picture right below the stamp
  */
 static void test_flip(void)
 {
     static const struct {
-        int w, h, stamp;
+        int h, top;
     } size[] = {
-        { W, H, 10 }, { 2560, 720, 40 },
+        { H, H / 3 - BOX_H(3) / 2 }, { 180, 10 },
     };
 
     for (int i = 0; i < ARRAY_SIZE(size); i++) {
-        int w = size[i].w, h = size[i].h, stamp = size[i].stamp;
-        int ramp = h - h * 2 / 3, x0 = (w - BOX_W) / 2;
-        int top = (stamp + (ramp - stamp - BOX_H(3)) / 2 + 1) & ~1;
-        g_autofree uint16_t *off = vic2_frame(w, h, false);
-        g_autofree uint16_t *on = vic2_frame(w, h, true);
+        int h = size[i].h, top = size[i].top;
+        g_autofree uint16_t *off = vic2_frame(W, h, false);
+        g_autofree uint16_t *on = vic2_frame(W, h, true);
+        g_autofree uint8_t *pic = g_malloc(W * h);
+        g_autofree char *mode = g_strdup_printf("jxq03 640x%d 25 fps  ", h);
+        unsigned n;
 
-        g_assert_cmpint(top + BOX_H(3), <=, ramp);
         for (int y = 0; y < h; y++) {
-            const uint16_t *a = off + y * w, *b = on + y * w;
-            bool box = y >= top && y < top + BOX_H(1);
+            const uint16_t *a = off + y * W, *b = on + y * W;
+            size_t same = (y >= top && y < top + BOX_H(1) ? BOX_X : W) * 2;
 
-            g_assert_cmpmem(a, (box ? x0 : w) * 2, b, (box ? x0 : w) * 2);
-            g_assert_cmpmem(a + w - x0, x0 * 2, b + w - x0, x0 * 2);
+            g_assert_cmpmem(a, same, b, same);
+            g_assert_cmpmem(a + W - BOX_X, BOX_X * 2, b + W - BOX_X, BOX_X * 2);
         }
-        if (w == W) {
-            g_autofree uint8_t *pic = g_malloc(W * H);
-            unsigned n;
-
-            for (int p = 0; p < W * H; p++) {
-                pic[p] = on[p] ? 235 : 16;
-            }
-            head_at(pic, top, "T40N", "jxq03 640x360 25 fps  ", &n);
-            g_assert_cmpuint(n, ==, 1);
+        for (int p = 0; p < W * h; p++) {
+            pic[p] = on[p] ? 235 : 16;
         }
+        head_at(pic, top, "T40N", mode, &n);
+        g_assert_cmpuint(n, ==, 1);
     }
 }
 

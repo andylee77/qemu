@@ -977,14 +977,20 @@ gives its family, T31 say. The text grows with the picture, so that it can
 still be read when a 3840x2160 one is scaled to 640x360, and stays upright
 on an input whose picture is mirrored or flipped.
 
-The box is centred in the grey ramp below the colour bars and hides none of
-them, and is in the same place over a `scene=` and whichever of its lines
-are there. On an input whose picture is upside down the ramp is at the top,
-and the box with it. The square of `object=on` passes behind it. A small
-picture, a 320x240 sub stream say, has no room for it: under 310 rows
-(upside down, 310 and three times the height of the stamp, which is a 64th
-of the width) the box reaches over the bars, and under 368 columns its
-longest lines are cut off.
+The box is centred on the edge where the colour bars meet the grey ramp. It
+covers the middle of the lower part of the bars and of the upper part of the
+ramp, and the rest of both stays in view. With all of its lines it lies half
+over each, on rows 564 to 876 of 1080, and it starts at the same place over a
+`scene=` and whichever of its lines are there. On an input whose picture is
+upside down that edge is a third of the way down, and the box with it. The
+side of the `object=on` square towards the bars can pass behind it.
+
+A picture of 154 rows or more has room for the box there (upside down, 154
+and three times the height of the stamp, which is a 64th of the width). In a
+smaller one it moves, to stay inside the picture and below the stamp, and
+with fewer rows than the stamp's height and 104 its last ones are cut off.
+Under 368 columns the box is as wide as the picture, and its longest lines
+are cut off.
 
 ```bash
 -device image-sensor,id=cam,model=gc2053,bus=i2c0,info=on
@@ -1007,8 +1013,9 @@ what the guest works out from its pictures, motion detection say, and
 everything that takes a raw frame, the statistics of a raw frame that the
 guest feeds back to the ISP included. A `usb-uvc-camera` with `sensor=` has
 the text in its picture, without the size, the set rate and the measured
-rate. `vendor=` and `soc=` give other names than the machine's; an empty one
-leaves the name out.
+rate, except when the SoC's own video input takes frames from the same sensor
+device: then that input's figures are shown there too. `vendor=` and `soc=`
+give other names than the machine's; an empty one leaves the name out.
 
 ### Lens correction
 

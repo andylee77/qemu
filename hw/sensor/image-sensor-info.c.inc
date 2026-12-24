@@ -1,6 +1,6 @@
 /*
  * The image sensor's information overlay ("info"): what a still picture was
- * taken from, in text on a dark box over the ramp below the colour bars
+ * taken from, in text on a dark box over the colour bars' edge with the ramp
  *
  * Copyright (c) 2026 andylee77 <andylee77@users.noreply.github.com>
  *
@@ -123,12 +123,11 @@ static void image_sensor_info_text(ImageSensorState *s, uint64_t frame,
 }
 
 /*
- * The text over the picture, in the middle of the ramp: below the bars, or
- * between the stamp and the bars where the input's picture is upside down.
- * The place is the one for all of the lines, so that the box does not move
- * when one appears. In a picture too small for that the box reaches over the
- * bars, but starts below the stamp, and what does not fit is cut off at the
- * picture's edges.
+ * The text over the picture, centred on the edge where the bars meet the
+ * ramp, so that part of both stays in view. The place is the one for all of
+ * the lines, so that the box does not move when one appears. In a picture too
+ * small for that the box moves to stay inside it, but starts below the stamp,
+ * and what does not fit is cut off at the picture's edges.
  */
 static void image_sensor_info(ImageSensorState *s, uint64_t frame, double it,
                               uint32_t w, uint32_t h, uint8_t *luma,
@@ -136,28 +135,19 @@ static void image_sensor_info(ImageSensorState *s, uint64_t frame, double it,
 {
     const uint32_t full = INFO_LINES * FONT_HEIGHT + FONT_WIDTH;
     uint32_t bars_h = image_sensor_bars_rows(h);
+    uint32_t edge = s->input & 2 ? h - bars_h : bars_h;
     uint32_t cell = image_sensor_stamp_cell(w);
-    bool flip = s->input & 2;
-    uint32_t top = flip ? cell : bars_h, end = flip ? h - bars_h : h;
-    uint32_t px = MAX(h / INFO_ROWS, 1);
     ImageSensorInfo t = { 0 };
-    uint32_t bw, bh, room, x0, y0, x1, y1;
+    uint32_t px, bw, bh, room, x0, y0, x1, y1;
 
     image_sensor_info_text(s, frame, it, &t);
     /* a border of half a character's width */
-    while (px > 1 && ((t.cols + FONT_WIDTH) * px > w ||
-                      top + full * px > end)) {
-        px--;
-    }
+    px = MAX(MIN(h / INFO_ROWS, w / (t.cols + FONT_WIDTH)), 1);
     bw = (t.cols + FONT_WIDTH) * px;
     bh = (t.rows + FONT_WIDTH) * px;
     room = full * px;
     x0 = bw < w ? ((w - bw) / 2) & ~1 : 0;
-    if (top + room <= end) {
-        y0 = (top + (end - top - room) / 2 + 1) & ~1;
-    } else {
-        y0 = flip || cell + room > h ? cell : (h - room) & ~1;
-    }
+    y0 = (MAX(MIN(edge + room / 2, h), cell + room) - room) & ~1;
     x1 = MIN(x0 + bw, w) & ~1;
     y1 = MIN(y0 + bh, h) & ~1;
     for (uint32_t y = y0; y < y1; y++) {
