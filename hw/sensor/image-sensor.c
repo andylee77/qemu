@@ -89,15 +89,17 @@
  * parity of those 26, then 1 0 1.
  *
  * With "info" the picture says what it was taken from, in text on a dark
- * box in the middle of the ramp, in the same place over a scene, unmirrored
- * and at full contrast: the "vendor" and the "soc", which the machine
- * gives, the model, the size its video input takes and the frame rate it
- * sends at (see "fps"), the frame's number, the rate measured in guest time
- * over about the last second, and the integration time and the gain of this
- * frame (of the long exposure in WDR). What is not known is left out, the
+ * box centred on the bars' edge with the ramp, in the same place over a
+ * scene, unmirrored and at full contrast: the "vendor" and the "soc", which
+ * the machine gives, the model, the size its video input takes and the frame
+ * rate it sends at (see "fps"), the frame's number, the rate measured in guest
+ * time over about the last second, and the integration time and the gain of
+ * this frame (of the long exposure in WDR). What is not known is left out, the
  * measured rate for a second after a pause of over a second in the frames
- * too. The box hides no bar in a picture of 310 rows or more (upside down,
- * 310 and three times the stamp's height); "object" passes behind it.
+ * too. The box covers the middle of the bars' lower part and of the ramp's
+ * upper part, and can cover the side of "object" towards the bars.
+ * In a picture under 154 rows (upside down, 154 and three times the stamp's
+ * height) it moves off the edge, to stay in the picture and below the stamp.
  * image_sensor_render_exposure(), which the statistics take, leaves the text
  * out: AE and AWB do not see it.
  *

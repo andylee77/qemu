@@ -260,16 +260,17 @@ static void run_camera(const char *extra, const char *camera)
     }
 
     /*
-     * The sensor's "info" text, switched on and off at 1 frame a second: a
-     * corner of its box, at (136, 348), is black (with the brightness, 36) on
-     * the bright side of the ramp, and so is its mode line from the model's
-     * name to the frame's number. The sensor's rate is not the camera's.
+     * The sensor's "info" text, switched on and off at 1 frame a second: the
+     * last corner of its box, from (136, 268) to (504, 340), is black (with
+     * the brightness, 36) on the bright side of the ramp, and so is its mode
+     * line from the model's name to the frame's number. The sensor's rate is
+     * not the camera's.
      */
     h.interval = 10000000;
     stream_set(&h, 1, 2, 1);
     stream_set(&h, 2, 2, 1);
     for (int on = 1; *extra && on >= 0; on--) {
-        const uint8_t *corner = pic + (365 * 640 + 502) * 2;
+        const uint8_t *corner = pic + (339 * 640 + 502) * 2;
 
         qtest_qmp_assert_success(h.qts, "{ 'execute': 'qom-set', 'arguments': "
                                  "{ 'path': '/machine/peripheral/sen', "
@@ -280,7 +281,7 @@ static void run_camera(const char *extra, const char *camera)
         g_assert_cmpuint(pts1 - pts0, ==, h.interval * 3);
         if (on) {
             g_assert_cmpuint(*corner, ==, 36);
-            for (int y = 400; y < 416; y++) {
+            for (int y = 320; y < 336; y++) {
                 for (int x = 140 + strlen("sc2336p") * 8; x < 396; x++) {
                     g_assert_cmpuint(pic[(y * 640 + x) * 2], ==, 36);
                 }

@@ -366,10 +366,10 @@ static void test_info(void)
     scl_port1(qts, 640, 360);
     qtest_clock_step(qts, 2 * FRAME);
     qtest_memread(qts, DRAM + SCL_MIU, luma, 640 * 360);
-    /* below row 240, where the bars end in a picture that has them */
-    text_is(luma, 140, 252, 3, "SigmaStar");
-    text_is(luma, 140 + 29 * FONT_WIDTH, 252 + 12, 2, "SSC377D");
-    text_is(luma, 140, 252 + 48, 1, "gc4653 2560x1440 30 fps");
+    /* its box is centred on row 240, where the bars end in a picture */
+    text_is(luma, 140, 192, 3, "SigmaStar");
+    text_is(luma, 140 + 29 * FONT_WIDTH, 192 + 12, 2, "SSC377D");
+    text_is(luma, 140, 192 + 48, 1, "gc4653 2560x1440 30 fps");
 
     g_assert_cmpint(ae_flat(qts, AE_MIU), ==, 56);
     g_assert_cmpuint(hist_sum(qts, HIST_MIU, &bin), ==, 128 * 90);
