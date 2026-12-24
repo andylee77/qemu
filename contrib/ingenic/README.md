@@ -2725,8 +2725,11 @@ A kernel of the mainline port boots with its device tree:
 More of the board: `-drive if=sd,format=raw,file=sd.img` puts a card in
 the SD slot; `-device image-sensor,model=gc4653,bus=i2c1` puts a sensor on
 the second I2C master, for the video input to run (another `model=` for
-another camera); `-global sstar-bach.mic=tone:1000` gives the microphone
-a test tone, as for the Ingenic codec (see [Audio](#audio)).
+another camera), and with `info=on` the picture names the part, the mode
+and the exposure it was taken at (see
+[Still shots](#still-shots-that-say-what-they-show));
+`-global sstar-bach.mic=tone:1000` gives the microphone a test tone, as
+for the Ingenic codec (see [Audio](#audio)).
 
 The sensors of the Infinity6C cameras Thingino runs, by the camera's
 module, each with its board's machine; the frame rate follows the frame

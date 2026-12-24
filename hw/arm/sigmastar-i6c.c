@@ -64,6 +64,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
 #include "hw/misc/unimp.h"
+#include "hw/sensor/image-sensor.h"
 #include "qobject/qlist.h"
 #include "system/address-spaces.h"
 #include "system/blockdev.h"
@@ -982,6 +983,11 @@ static void i6c_init(MachineState *machine)
                      "in; give one of them", sc->part);
         exit(1);
     }
+
+    /* for the image sensor's "info" text */
+    object_register_sugar_prop(TYPE_IMAGE_SENSOR, "vendor", "SigmaStar",
+                               false);
+    object_register_sugar_prop(TYPE_IMAGE_SENSOR, "soc", sc->part, false);
 
     object_initialize_child(OBJECT(machine), "cpu", &s->cpu,
                             machine->cpu_type);

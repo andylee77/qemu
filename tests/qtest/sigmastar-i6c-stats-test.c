@@ -22,11 +22,13 @@
  * written to the sensor over I2C, doubles the values, until they clip at
  * 255. The histogram's bins sum to the blocks in its window. A write to
  * the sensor lands on the same frame with the scaler drawing the picture
- * too as without it.
+ * too as without it. The sensor's "info" text is in the scaler's picture,
+ * the machine's names first, and in none of the statistics.
  */
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "../../ui/vgafont.c"
 
 #define RIU                 0x1F000000
 #define REG(bank, r)        (RIU + (bank) * 0x200 + (r) * 4)
@@ -291,6 +293,18 @@ static void test_gain_limit(void)
     }
 }
 
+/* The scaler's port 1 writes @w x @h to SCL_MIU, luma alone */
+static void scl_port1(QTestState *qts, uint16_t w, uint16_t h)
+{
+    qtest_writew(qts, ISP(0x03), 1);
+    qtest_writew(qts, PORT1(0x02), w / 16);
+    qtest_writew(qts, PORT1(0x03), h);
+    qtest_writew(qts, PORT1(0x05), w);
+    qtest_writew(qts, PORT1(0x06), SCL_MIU >> 4 & 0xffff);
+    qtest_writew(qts, PORT1(0x07), SCL_MIU >> 20);
+    qtest_writew(qts, PORT1(0x00), 0x11);
+}
+
 /* The AE values of @n frames from a doubled gain on, the scaler on or off */
 static void latch_run(bool scl, uint8_t *ae, int n)
 {
@@ -299,13 +313,7 @@ static void latch_run(bool scl, uint8_t *ae, int n)
     /* The scaler sees fewer frames than the sensor has sent */
     qtest_clock_step(qts, 10 * FRAME);
     if (scl) {
-        qtest_writew(qts, ISP(0x03), 1);
-        qtest_writew(qts, PORT1(0x02), 640 / 16);
-        qtest_writew(qts, PORT1(0x03), 352);
-        qtest_writew(qts, PORT1(0x05), 640);
-        qtest_writew(qts, PORT1(0x06), SCL_MIU >> 4 & 0xffff);
-        qtest_writew(qts, PORT1(0x07), SCL_MIU >> 20);
-        qtest_writew(qts, PORT1(0x00), 0x11);
+        scl_port1(qts, 640, 352);
     }
     expose(qts, 1100, 64);
     sensor_write(qts, 0x02b8, 2);
@@ -328,6 +336,49 @@ static void test_latch(void)
     g_assert_cmpuint(off[0], ==, 56);
     g_assert_cmpuint(off[5], >, 100);
     g_assert_cmpmem(on, sizeof(on), off, sizeof(off));
+}
+
+/* @want in the 640 x 360 picture @luma at (@x0, @y), @size to a font pixel */
+static void text_is(const uint8_t *luma, int x0, int y, int size,
+                    const char *want)
+{
+    for (int i = 0; want[i]; i++) {
+        for (int r = 0; r < FONT_HEIGHT; r++) {
+            uint8_t row = vgafont16[want[i] * FONT_HEIGHT + r];
+
+            for (int c = 0; c < FONT_WIDTH; c++) {
+                int x = x0 + (i * FONT_WIDTH + c) * size;
+
+                g_assert_cmpuint(luma[(y + r * size) * 640 + x], ==,
+                                 row & 0x80 >> c ? 235 : 16);
+            }
+        }
+    }
+}
+
+static void test_info(void)
+{
+    QTestState *qts = stats_start(",grey=126,motion=off,info=on");
+    g_autofree uint8_t *luma = g_malloc(640 * 360);
+    g_autofree uint8_t *awb = g_malloc(AWB_SIZE);
+    int bin;
+
+    scl_port1(qts, 640, 360);
+    qtest_clock_step(qts, 2 * FRAME);
+    qtest_memread(qts, DRAM + SCL_MIU, luma, 640 * 360);
+    /* below row 240, where the bars end in a picture that has them */
+    text_is(luma, 140, 252, 3, "SigmaStar");
+    text_is(luma, 140 + 29 * FONT_WIDTH, 252 + 12, 2, "SSC377D");
+    text_is(luma, 140, 252 + 48, 1, "gc4653 2560x1440 30 fps");
+
+    g_assert_cmpint(ae_flat(qts, AE_MIU), ==, 56);
+    g_assert_cmpuint(hist_sum(qts, HIST_MIU, &bin), ==, 128 * 90);
+    g_assert_cmpint(bin, ==, 28);
+    qtest_memread(qts, DRAM + AWB_MIU, awb, AWB_SIZE);
+    for (int i = 0; i < AWB_SIZE; i++) {
+        g_assert_cmpuint(awb[i], ==, awb[i % 3]);
+    }
+    qtest_quit(qts);
 }
 
 static void test_histogram(void)
@@ -369,6 +420,7 @@ int main(int argc, char **argv)
     qtest_add_func("/sigmastar-i6c/stats/exposure", test_exposure);
     qtest_add_func("/sigmastar-i6c/stats/gain_limit", test_gain_limit);
     qtest_add_func("/sigmastar-i6c/stats/latch", test_latch);
+    qtest_add_func("/sigmastar-i6c/stats/info", test_info);
     qtest_add_func("/sigmastar-i6c/stats/histogram", test_histogram);
 
     return g_test_run();

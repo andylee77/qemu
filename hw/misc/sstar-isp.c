@@ -309,6 +309,19 @@ static bool isp_tap_balanced(uint16_t tap)
     return tap == 3 || tap == 5;
 }
 
+/* The input's size as the guest set it, false until it has */
+static bool isp_input_size(SStarIspState *s, uint32_t *w, uint32_t *h)
+{
+    *w = s->regs[1][R1_WIDTH_M1] & 0x1fff;
+    *h = s->regs[1][R1_HEIGHT_M1] & 0x1fff;
+    if (!*w || !*h) {
+        return false;
+    }
+    ++*w;
+    ++*h;
+    return true;
+}
+
 static void isp_statistics(SStarIspState *s)
 {
     ImageSensorState *sensor = image_sensor_find(0);
@@ -323,8 +336,7 @@ static void isp_statistics(SStarIspState *s)
     IspGrid *grids[3];
     bool wb[3];
     int n = 0;
-    g_autofree uint8_t *luma = NULL;
-    g_autofree uint8_t *uv = NULL;
+    g_autofree uint8_t *pic = NULL;
 
     if (!s->miu || !sensor) {
         return;
@@ -340,21 +352,16 @@ static void isp_statistics(SStarIspState *s)
     hbx = MIN((isp_sta(s, STA_HIST_BLK + 2) & 0x7f) + 1, AWB_MAX_X);
     hby = MIN((isp_sta(s, STA_HIST_BLK + 3) & 0x7f) + 1, AWB_MAX_Y);
 
-    /* the input's size, else what the AE grid spans */
-    fw = s->regs[1][R1_WIDTH_M1] & 0x1fff;
-    fh = s->regs[1][R1_HEIGHT_M1] & 0x1fff;
-    if (fw && fh) {
-        fw++;
-        fh++;
-    } else {
+    /* else what the AE grid spans */
+    if (!isp_input_size(s, &fw, &fh)) {
         fw = (isp_sta(s, STA_AE_OFF) & 0xfff) + AE_BLOCKS * aw;
         fh = (isp_sta(s, STA_AE_OFF + 1) & 0xfff) + AE_BLOCKS * ah;
     }
     sw = MAX(fw / STATS_SUB, 2) & ~1u;
     sh = MAX(fh / STATS_SUB, 2) & ~1u;
-    luma = g_malloc((size_t)sw * sh);
-    uv = g_malloc((size_t)sw * sh / 2);
-    image_sensor_render_planes(sensor, sensor->frame, sw, sh, luma, uv);
+    pic = g_malloc((size_t)sw * sh * 3 / 2);
+    image_sensor_render_exposure(sensor, sensor->frame, sw, sh, pic,
+                                 IMAGE_SENSOR_FUSED);
 
     image_sensor_raw_factors(sensor, IMAGE_SENSOR_PART_NONE, f);
     for (int i = 0; i < 3; i++) {
@@ -385,7 +392,7 @@ static void isp_statistics(SStarIspState *s)
         wb[n] = isp_tap_balanced(isp_sta(s, STA_HIST_TAP));
         grids[n++] = &hist;
     }
-    isp_sample(luma, uv, sw, sh, grids, wb, n, raw);
+    isp_sample(pic, pic + (size_t)sw * sh, sw, sh, grids, wb, n, raw);
 
     if (en & STA_AE_EN) {
         uint8_t rec[AE_BLOCKS * AE_BLOCKS][4];
@@ -432,6 +439,8 @@ static void isp_statistics(SStarIspState *s)
 static void isp_frame(void *opaque, int n, int level)
 {
     SStarIspState *s = opaque;
+    ImageSensorState *sensor = image_sensor_find(0);
+    uint32_t w, h;
     bool to_scl;
 
     if (!level) {
@@ -441,6 +450,9 @@ static void isp_frame(void *opaque, int n, int level)
         s->in_frame = s->regs[0][R_EN] & EN_ISP;
         if (!s->in_frame) {
             return;
+        }
+        if (sensor && isp_input_size(s, &w, &h)) {
+            image_sensor_set_size(sensor, w, h);
         }
         trace_sstar_isp_frame("start");
         s->busy = true;
