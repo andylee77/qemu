@@ -122,7 +122,7 @@
 #define RXB             0x00830000
 #define STRIDE          32              /* 8-word descriptors, ATDS */
 
-static const uint8_t ME[6] = { 0x02, 0x38, 0xb2, 0xc9, 0x0d, 0x0d };
+static const uint8_t ME[6] = { 0x02, 0x12, 0x34, 0x56, 0x78, 0x9a };
 static const uint8_t SRC[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
 static const uint8_t OTHER[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
 static const uint8_t BCAST[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
@@ -445,7 +445,7 @@ static void test_pad_fcs(void)
     g_assert_true(loop1(qts, &su, &f, 0, &rx));
     g_assert_cmphex(rx.d0[0], ==, 0x00400320);
     g_assert_cmpmem(rx.data[0], 60, f.d, 60);
-    g_assert_cmphex((uint32_t)ldl_le_p(rx.data[0] + 60), ==, 0xee222ddb);
+    g_assert_cmphex((uint32_t)ldl_le_p(rx.data[0] + 60), ==, 0x17994622);
     g_assert_cmphex(tx_status(qts, 0) & TD_OWN, ==, 0);
     g_assert_cmphex(tx_status(qts, 0), ==, TD_FS | TD_LS | TD_TER);
     /* the DMA idle at a descriptor it does not own: no current buffer */
