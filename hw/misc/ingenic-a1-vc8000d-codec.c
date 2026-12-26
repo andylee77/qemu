@@ -5,9 +5,10 @@
  * per run: the stream buffer and the bit the data starts at, the
  * picture's size and its output and reference addresses. The hardware
  * walks the NAL units from there, decodes every slice of the picture,
- * writes it to the output address and leaves its stream position in the
- * stream address register. This file does the same with libavcodec when
- * it is built in, and with a mid-grey picture when it is not.
+ * writes it to the output address and leaves the address behind the bytes it
+ * took in the stream address register: start and length together, in all of
+ * 288 pictures an A1N was given one at a time. This file does the same with
+ * libavcodec when it is built in, and with a mid-grey picture when it is not.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -39,6 +40,7 @@
 
 /* H.264 job registers, in words */
 #define R_MODE          3
+#define MODE_PLAIN_REF  BIT(8)  /* reference pictures are not compressed */
 #define R_PICSIZE       4       /* [31:19] width/8, [18:6] height/8 */
 #define R_STRM_BIT      5       /* [31:25] start bit */
 #define R_STRM_LEN      6
@@ -47,6 +49,7 @@
 #define R_STRM_BASE     0xa9    /* the ring's base, then the read position */
 #define R_RING_SIZE     0x102
 #define R_RING_OFFSET   0x103
+#define R_REF_STRIDE    0x13a   /* luma [31:16], chroma [15:0] */
 
 #define MAX_STREAM      (8 * MiB)
 #define MAX_DIM         4096
@@ -78,6 +81,7 @@ struct Vc8000dJob {
     bool hevc;
     bool ok;            /* the decoder gave a picture */
     uint32_t base, ring, off, len, out, out_uv;
+    uint32_t ref_stride;    /* of the tiles; 0: raster */
     unsigned w, h, nslices;
     size_t end;
     GByteArray *all;
@@ -383,6 +387,28 @@ void vc8000d_job_compute(Vc8000dJob *j)
     }
 }
 
+/*
+ * A plane of rows of w bytes as the part writes a picture that is not
+ * compressed: 4x4 bytes after 4x4 bytes, a row of them every stride bytes
+ */
+static void tiles_store(AddressSpace *as, uint32_t addr, uint32_t stride,
+                        const uint8_t *img, unsigned w, unsigned rows)
+{
+    g_autofree uint8_t *line = g_malloc((size_t)w * 4);
+
+    for (unsigned y = 0; y < rows; y += 4) {
+        const uint8_t *src = img + (size_t)y * w;
+
+        for (unsigned x = 0; x < w; x += 4) {
+            for (unsigned k = 0; k < 4; k++) {
+                memcpy(line + 4 * x + 4 * k, src + k * w + x, 4);
+            }
+        }
+        address_space_write(as, addr + (hwaddr)(y / 4) * stride,
+                            MEMTXATTRS_UNSPECIFIED, line, (size_t)w * 4);
+    }
+}
+
 void vc8000d_job_finish(Vc8000dJob *j)
 {
     IngenicA1Vc8000dState *s = j->c->s;
@@ -409,9 +435,17 @@ void vc8000d_job_finish(Vc8000dJob *j)
                 s->warned_nodec = true;
             }
         }
-        address_space_write(s->as, j->out, MEMTXATTRS_UNSPECIFIED, j->img, n);
-        address_space_write(s->as, j->out_uv, MEMTXATTRS_UNSPECIFIED,
-                            j->img + n, n / 2);
+        if (j->ref_stride) {
+            tiles_store(s->as, j->out, j->ref_stride >> 16, j->img, j->w,
+                        j->h);
+            tiles_store(s->as, j->out_uv, j->ref_stride & 0xffff, j->img + n,
+                        j->w, j->h / 2);
+        } else {
+            address_space_write(s->as, j->out, MEMTXATTRS_UNSPECIFIED, j->img,
+                                n);
+            address_space_write(s->as, j->out_uv, MEMTXATTRS_UNSPECIFIED,
+                                j->img + n, n / 2);
+        }
         if (j->ok) {
             trace_ingenic_a1_vc8000d_pic(j->out, j->w, j->h, j->crc_y,
                                          j->crc_uv);
@@ -422,9 +456,9 @@ void vc8000d_job_finish(Vc8000dJob *j)
         r[1] |= DEC_BUF_EMPTY;
     }
     if (j->ring) {
-        r[R_STRM_BASE] = j->base + (j->off + (j->end & ~7u)) % j->ring;
+        r[R_STRM_BASE] = j->base + (j->off + j->end) % j->ring;
     } else {
-        r[R_STRM_BASE] = (j->base + j->off + j->end) & ~7u;
+        r[R_STRM_BASE] = j->base + j->off + j->end;
     }
 }
 
@@ -509,6 +543,8 @@ static Vc8000dJob *picture_job(Vc8000dCodec *c, bool hevc)
     j->len = len;
     j->out = r[R_OUT];
     j->out_uv = r[R_OUT_CHROMA];
+    /* libimp has them compressed, in a form nobody reads: raster will do */
+    j->ref_stride = r[R_MODE] & MODE_PLAIN_REF ? r[R_REF_STRIDE] : 0;
     j->w = w;
     j->h = h;
     j->nslices = nslices;

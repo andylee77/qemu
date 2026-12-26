@@ -555,6 +555,197 @@ static void test_empty_stream(void)
     qtest_quit(qts);
 }
 
+/* A bitstream in the making */
+typedef struct Bits {
+    uint8_t d[2048];
+    unsigned n;
+} Bits;
+
+static void put_bits(Bits *b, unsigned n, uint32_t v)
+{
+    while (n--) {
+        if (!(b->n & 7)) {
+            b->d[b->n / 8] = 0;
+        }
+        b->d[b->n / 8] |= (v >> n & 1) << (7 - (b->n & 7));
+        b->n++;
+    }
+}
+
+static void put_ue(Bits *b, uint32_t v)
+{
+    unsigned len = 32 - clz32(v + 1);
+
+    put_bits(b, len - 1, 0);
+    put_bits(b, len, v + 1);
+}
+
+static void put_nal(Bits *b, uint8_t header)
+{
+    put_bits(b, 32, 1);
+    put_bits(b, 8, header);
+}
+
+static void put_end(Bits *b)
+{
+    put_bits(b, 1, 1);
+    put_bits(b, -b->n & 7, 0);
+}
+
+/* Byte i of the picture test_tiles decodes; none is 0 to 3 */
+static uint8_t tiles_px(unsigned i)
+{
+    return 16 + i * 29 % 220;
+}
+
+/* A 32x32 IDR picture of I_PCM macroblocks, its NV12 bytes tiles_px() */
+static unsigned pcm_stream(Bits *b)
+{
+    b->n = 0;
+    put_nal(b, 0x67);
+    put_bits(b, 24, 0x42000a);          /* baseline, level 1 */
+    put_ue(b, 0);
+    put_ue(b, 0);                       /* frame_num: 4 bits */
+    put_ue(b, 2);                       /* no picture order count */
+    put_ue(b, 1);
+    put_bits(b, 1, 0);
+    put_ue(b, 1);
+    put_ue(b, 1);
+    put_bits(b, 4, 0xc);                /* frames, direct 8x8, no crop, VUI */
+    put_end(b);
+    put_nal(b, 0x68);
+    put_ue(b, 0);
+    put_ue(b, 0);
+    put_bits(b, 2, 0);                  /* CAVLC */
+    put_ue(b, 0);
+    put_ue(b, 0);
+    put_ue(b, 0);
+    put_bits(b, 3, 0);
+    put_ue(b, 0);
+    put_ue(b, 0);
+    put_ue(b, 0);
+    put_bits(b, 3, 0);
+    put_end(b);
+    put_nal(b, 0x65);
+    put_ue(b, 0);
+    put_ue(b, 7);                       /* I */
+    put_ue(b, 0);
+    put_bits(b, 4, 0);
+    put_ue(b, 0);
+    put_bits(b, 2, 0);
+    put_ue(b, 0);
+    for (unsigned mb = 0; mb < 4; mb++) {
+        unsigned x = mb % 2 * 16, y = mb / 2 * 16;
+
+        put_ue(b, 25);
+        put_bits(b, -b->n & 7, 0);
+        for (unsigned i = 0; i < 256; i++) {
+            put_bits(b, 8, tiles_px((y + i / 16) * 32 + x + i % 16));
+        }
+        for (unsigned i = 0; i < 128; i++) {
+            put_bits(b, 8, tiles_px(1024 + (y / 2 + i % 64 / 8) * 32 + x +
+                                    i % 8 * 2 + i / 64));
+        }
+    }
+    put_end(b);
+    return b->n / 8;
+}
+
+/*
+ * CPU writes instead of the sequencer: the core's enable bit starts the job,
+ * line 42 comes with bit 8 of its control register and goes with it, and
+ * register 169 has the end of the stream, to the byte. An A1N does the same.
+ */
+static void test_direct(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-a1");
+    const uint8_t strm[] = { 0, 0, 0, 1, 0x65, 0x88, 0x84, 9, 9, 9, 9, 9, 9 };
+
+    qtest_irq_intercept_in(qts, "/machine/soc/intc");
+    qtest_memwrite(qts, RAM + 0x100000, strm, sizeof(strm));
+    qtest_writel(qts, VCMD + 0x40, 2);
+    qtest_writel(qts, VCMD + 0x40, 0);
+    qtest_writel(qts, VCMD + 0x48, 0);
+    qtest_writel(qts, VCMD + 0x64, 0);
+    for (int i = 0; i < 2; i++) {
+        qtest_writel(qts, DEC + 4 * 3, 0x0fu << 27);
+        qtest_writel(qts, DEC + 4 * 4, 80 << 19 | 46 << 6 | 1);
+        qtest_writel(qts, DEC + 4 * 5, 0);
+        qtest_writel(qts, DEC + 4 * 6, sizeof(strm));
+        qtest_writel(qts, DEC + 4 * 65, RAM + 0x200000);
+        qtest_writel(qts, DEC + 4 * 99, RAM + 0x600000);
+        qtest_writel(qts, DEC + 4 * 169, RAM + 0x100000);
+        qtest_writel(qts, DEC + 4 * 258, 64);
+        qtest_writel(qts, DEC + 4 * 259, 0);
+        qtest_writel(qts, RAM + 0x200000, 0);
+        g_assert_false(qtest_get_irq(qts, 42));
+        qtest_writel(qts, DEC + 4, 1);
+        qtest_clock_step(qts, 5000000);
+        g_assert_true(qtest_get_irq(qts, 42));
+        g_assert_cmphex(qtest_readl(qts, DEC + 4), ==, 0x1100);
+        g_assert_cmphex(qtest_readl(qts, RAM + 0x200000), ==, 0x80808080);
+        g_assert_cmphex(qtest_readl(qts, DEC + 4 * 169), ==,
+                        RAM + 0x100000 + sizeof(strm));
+        qtest_writel(qts, DEC + 4, 0);
+        g_assert_false(qtest_get_irq(qts, 42));
+        /* the sequencer had no part in it */
+        g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 0);
+        g_assert_cmphex(WORK_STATE(qts), ==, 0);
+    }
+    qtest_quit(qts);
+}
+
+/*
+ * With compression off (register 3 bit 8) the picture lies in memory as NV12
+ * in tiles of 4x4 bytes, a row of them every so many bytes as register 314
+ * says. Without libavcodec it is grey, and only its place is looked at.
+ */
+static void test_tiles(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-a1");
+    static const uint32_t strides[2][2] = { { 128, 128 }, { 160, 144 } };
+    g_autofree Bits *b = g_new(Bits, 1);
+    unsigned len = pcm_stream(b);
+    uint8_t got[2][8 * 160];
+
+    qtest_memwrite(qts, RAM + 0x100000, b->d, len);
+    for (int i = 0; i < 2; i++) {
+        qtest_memset(qts, RAM + 0x200000, 0xee, sizeof(got[0]));
+        qtest_memset(qts, RAM + 0x600000, 0xee, sizeof(got[1]));
+        qtest_writel(qts, DEC + 4 * 3, 0x0fu << 27 | 1 << 8);
+        qtest_writel(qts, DEC + 4 * 4, 4 << 19 | 4 << 6 | 1);
+        qtest_writel(qts, DEC + 4 * 6, len);
+        qtest_writel(qts, DEC + 4 * 65, RAM + 0x200000);
+        qtest_writel(qts, DEC + 4 * 99, RAM + 0x600000);
+        qtest_writel(qts, DEC + 4 * 169, RAM + 0x100000);
+        qtest_writel(qts, DEC + 4 * 258, 0x1000);
+        qtest_writel(qts, DEC + 4 * 314, strides[i][0] << 16 | strides[i][1]);
+        qtest_writel(qts, DEC + 4, 1);
+        qtest_clock_step(qts, 5000000);
+        g_assert_cmphex(qtest_readl(qts, DEC + 4), ==, 0x1100);
+        qtest_memread(qts, RAM + 0x200000, got[0], sizeof(got[0]));
+        qtest_memread(qts, RAM + 0x600000, got[1], sizeof(got[1]));
+        for (int p = 0; p < 2; p++) {
+            unsigned stride = strides[i][p];
+
+            for (unsigned n = 0; n < sizeof(got[0]); n++) {
+                unsigned row = n / stride, at = n % stride;
+                unsigned x = at / 16 * 4 + at % 4;
+                unsigned y = row * 4 + at % 16 / 4;
+                uint8_t want = tiles_px(p * 1024 + y * 32 + x);
+
+                if (row >= (p ? 4 : 8) || at >= 128) {
+                    want = 0xee;
+                } else if (got[0][0] == 0x80) {
+                    want = 0x80;
+                }
+                g_assert_cmphex(got[p][n], ==, want);
+            }
+        }
+    }
+    qtest_quit(qts);
+}
+
 /*
  * A junk slice that no decoder accepts completes as a mid-grey picture;
  * the post-processor's unit 1 is programmed as libimp does for a table-less
@@ -697,7 +888,7 @@ static void test_pp_box(void)
 }
 
 /*
- * A grey picture of width/8 and height/8 in pic (bit 0: not intra), its
+ * A grey picture of width/8 and height/8 in pic (bits 4:0: references), its
  * window len bytes of a junk slice, and a stall for its end
  */
 static void job_start(QTestState *qts, uint32_t mode, uint32_t pic,
@@ -762,6 +953,8 @@ static void test_job_time(void)
         { 0x0c, PIC(640, 360, 0), 89800, 1472720 },
         { 0x0c, PIC(1920, 1080, 1), 60000, 4138905 },
         { 0x0c, PIC(1920, 1080, 0), 141800, 3545856 },
+        /* two references make no intra picture of it */
+        { 0x0c, PIC(1920, 1080, 2), 60000, 4138905 },
     };
     QTestState *qts = qtest_init("-machine ingenic-a1");
 
@@ -1190,6 +1383,8 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-a1-vc8000d/unpatched-status-gives-up",
                    test_unpatched_status_gives_up);
     qtest_add_func("ingenic-a1-vc8000d/empty-stream", test_empty_stream);
+    qtest_add_func("ingenic-a1-vc8000d/direct", test_direct);
+    qtest_add_func("ingenic-a1-vc8000d/tiles", test_tiles);
     qtest_add_func("ingenic-a1-vc8000d/pp-downscale", test_pp_downscale);
     qtest_add_func("ingenic-a1-vc8000d/pp-crop", test_pp_crop);
     qtest_add_func("ingenic-a1-vc8000d/pp-box", test_pp_box);

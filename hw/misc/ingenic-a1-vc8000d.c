@@ -3,7 +3,8 @@
  *
  * A VeriSilicon VC8000D decoder core behind a VCMD command-buffer
  * sequencer, as vdec.ko (VeriSilicon's hantro_dec/hantro_vcmd) drives it:
- * the guest programs a core only through command buffers in DRAM. The
+ * it programs a core only through command buffers in DRAM (a driver may do
+ * without the sequencer: the core's own enable bit starts it too). The
  * kernel starts the sequencer with its CMDBUF address, length and an
  * interrupt mask, libimp's DWL fills the buffers with register writes, a
  * stall on the core's interrupt and reads of its status back to DRAM.
@@ -150,7 +151,7 @@
 #define DEC_ID          0
 #define DEC_CTRL        1
 #define DEC_MODE        3       /* [31:27] */
-#define DEC_PICSIZE     4       /* width/8, height/8, bit 0: not intra */
+#define DEC_PICSIZE     4       /* width/8, height/8, references */
 #define DEC_STRM_LEN    6
 #define DEC_CFG_H264    50      /* 0xc8 */
 #define DEC_CFG_PP      54      /* 0xd8 */
@@ -235,7 +236,7 @@ static int64_t vc8000d_job_ns(IngenicA1Vc8000dState *s)
         case 0x0f:
             return MAX(px * PS_PIXEL_H264, len * PS_BYTE_H264) / 1000;
         case 0x0c:
-            return MAX(px * (pic & 1 ? PS_PIXEL_HEVC_P : PS_PIXEL_HEVC_I),
+            return MAX(px * (pic & 0x1f ? PS_PIXEL_HEVC_P : PS_PIXEL_HEVC_I),
                        len * PS_BYTE_HEVC) / 1000;
         }
     }
