@@ -951,6 +951,333 @@ static void test_stale_job(void)
     qtest_quit(qts);
 }
 
+/*
+ * The types of 24 bits, in memory low byte first: RGB888 has no alpha field,
+ * ARGB8565 one of 8 bits. order is the code of INFO bits 23:20.
+ */
+static const struct {
+    uint8_t type, order;
+} fmt24[] = {
+    { 0, 0 }, { 0, 5 }, { 0, 8 }, { 0, 13 },
+    { 5, 0 }, { 5, 5 }, { 5, 8 }, { 5, 13 },
+};
+
+static void put24(uint8_t *o, unsigned type, unsigned order, uint32_t argb)
+{
+    unsigned a = argb >> 24, r = argb >> 16 & 0xff, g = argb >> 8 & 0xff;
+    unsigned b = argb & 0xff;
+    uint32_t v;
+
+    if (order == 5 || order == 13) {
+        unsigned t = r;
+
+        r = b;
+        b = t;
+    }
+    if (type == 0) {
+        v = r << 16 | g << 8 | b;
+    } else {
+        v = (r >> 3) << 11 | (g >> 2) << 5 | b >> 3;
+        v = order < 8 ? a << 16 | v : v << 8 | a;
+    }
+    o[0] = v;
+    o[1] = v >> 8;
+    o[2] = v >> 16;
+}
+
+/* What a 24-bit pixel made of argb gives in ARGB8888 */
+static uint32_t back24(unsigned type, uint32_t argb)
+{
+    unsigned r = argb >> 16 & 0xff, g = argb >> 8 & 0xff, b = argb & 0xff;
+
+    if (type == 0) {
+        return argb;
+    }
+    return ((r & 0xf8) | r >> 5) << 16 | ((g & 0xfc) | g >> 6) << 8 |
+           (b & 0xf8) | b >> 5;
+}
+
+/* ARGB8888 to each 24-bit type and back; the colours are compared */
+static void test_fmt24(void)
+{
+    QTestState *qts = ipu_init();
+    enum { W = 11, H = 3, S4 = 64, S3 = 52 };
+    uint8_t src[S4 * H], got[S4 * H], packed[S3 * H], want[S3 * H];
+    Desc d;
+
+    for (unsigned i = 0; i < sizeof(src); i++) {
+        src[i] = i * 41 + 13;
+    }
+    for (unsigned k = 0; k < ARRAY_SIZE(fmt24); k++) {
+        unsigned type = fmt24[k].type, order = fmt24[k].order;
+
+        memset(want, 0x5a, sizeof(want));
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                put24(want + y * S3 + x * 3, type, order,
+                      ldl_le_p(src + y * S4 + x * 4));
+            }
+        }
+        memset(packed, 0x5a, sizeof(packed));
+        qtest_memwrite(qts, SRC, src, sizeof(src));
+        qtest_memwrite(qts, DST, packed, sizeof(packed));
+        job_fg_ot(&d, 8, W, H, SRC, S4, INFO(T_ARGB8888, 0), DST, S3,
+                  INFO(type, order));
+        run_job(qts, &d);
+        qtest_memread(qts, DST, packed, sizeof(packed));
+        for (unsigned i = 0; i < sizeof(want); i++) {
+            /* the alpha byte's value is not this test's */
+            if (type == 5 && i % S3 < W * 3 &&
+                i % S3 % 3 == (order < 8 ? 2 : 0)) {
+                want[i] = packed[i];
+            }
+        }
+        g_assert_cmpmem(packed, sizeof(packed), want, sizeof(want));
+        g_assert_cmphex(qtest_readl(qts, IPU + IIP_RAW), ==, 1);
+        ipu_ack(qts);
+
+        qtest_memwrite(qts, SRC_UV, want, sizeof(want));
+        job_fg_ot(&d, 8, W, H, SRC_UV, S3, INFO(type, order), DST_UV, S4,
+                  INFO(T_ARGB8888, 0));
+        run_job(qts, &d);
+        qtest_memread(qts, DST_UV, got, sizeof(got));
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                uint32_t p = ldl_le_p(src + y * S4 + x * 4);
+
+                g_assert_cmphex(ldl_le_p(got + y * S4 + x * 4) & 0xffffff, ==,
+                                back24(type, p) & 0xffffff);
+            }
+        }
+        ipu_ack(qts);
+    }
+    qtest_quit(qts);
+}
+
+/* NV12 to each 24-bit type, the job of a video player: grey stays grey */
+static void test_nv12_fmt24(void)
+{
+    QTestState *qts = ipu_init();
+    enum { W = 16, H = 4 };
+    uint8_t y[W * H], uv[W * H / 2], got[W * H * 3], want[3];
+    Desc d;
+
+    for (unsigned i = 0; i < sizeof(y); i++) {
+        y[i] = i * 4;
+    }
+    memset(uv, 128, sizeof(uv));
+    qtest_memwrite(qts, SRC, y, sizeof(y));
+    qtest_memwrite(qts, SRC_UV, uv, sizeof(uv));
+    for (unsigned k = 0; k < ARRAY_SIZE(fmt24); k++) {
+        unsigned type = fmt24[k].type, order = fmt24[k].order;
+        unsigned a = type == 5 ? (order < 8 ? 2 : 0) : 3;
+        uint32_t fg[7] = { W << 16 | H, SRC, SRC_UV, W << 16 | W,
+                           INFO(T_NV12, 0) | 1u << 30, 0, 0 };
+        uint32_t ot[5] = { W << 16 | H, DST, 0, W * 3, INFO(type, order) };
+
+        desc_begin(&d, 8);
+        desc_regs(&d, REG_FG, 7, fg);
+        desc_regs(&d, REG_OT, 5, ot);
+        desc_regs(&d, 0x10d0, 6, csc_yuv2rgb);
+        desc_kick(&d);
+        run_job(qts, &d);
+        qtest_memread(qts, DST, got, sizeof(got));
+        for (unsigned i = 0; i < W * H; i++) {
+            put24(want, type, order, y[i] * 0x010101);
+            for (unsigned c = 0; c < 3; c++) {
+                if (c != a) {
+                    g_assert_cmphex(got[i * 3 + c], ==, want[c]);
+                }
+            }
+        }
+        ipu_ack(qts);
+    }
+    qtest_quit(qts);
+}
+
+/* The chain never ends: busy, no interrupt, until +0x40; then all is well */
+static void check_endless(QTestState *qts)
+{
+    uint8_t px[64];
+    Desc d;
+
+    ipu_go(qts, DESC);
+    qtest_clock_step(qts, 100000000000ll);
+    g_assert_cmphex(qtest_readl(qts, IPU + STATUS), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, IPU + GO), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, INTC_ISR1) >> 14 & 1, ==, 0);
+    qtest_writel(qts, IPU + RESET, 1);
+    g_assert_cmphex(qtest_readl(qts, IPU + GO), ==, 0);
+    job_fg_ot(&d, 2, 8, 2, SRC, 32, INFO(T_ARGB8888, 0), DST, 32,
+              INFO(T_ARGB8888, 0));
+    desc_put(&d, qts, DESC + 0x800);
+    memset(px, 0x3c, sizeof(px));
+    qtest_memwrite(qts, SRC, px, sizeof(px));
+    ipu_go(qts, DESC + 0x800);
+    ipu_wait_done(qts);
+    g_assert_cmphex(qtest_readl(qts, DST), ==, 0x3c3c3c3c);
+    ipu_ack(qts);
+}
+
+static void test_endless(void)
+{
+    QTestState *qts = ipu_init();
+    Desc d;
+
+    /* a descriptor that is its own next */
+    job_fg_ot(&d, 2, 8, 2, SRC, 32, INFO(T_ARGB8888, 0), DST, 32,
+              INFO(T_ARGB8888, 0));
+    d.words[1] = DESC;
+    desc_put(&d, qts, DESC);
+    check_endless(qts);
+
+    /* three that lead into a loop of three */
+    for (unsigned i = 0; i < 6; i++) {
+        desc_begin(&d, 2);
+        d.words[1] = DESC + 0x20 * (i < 5 ? i + 1 : 3);
+        desc_put(&d, qts, DESC + 0x20 * i);
+    }
+    check_endless(qts);
+
+    /* one of 240 fills of 4096x4096: more work than a chain may have */
+    {
+        uint32_t fg[7] = { 0, 0, 0, 0, INFO(4, 0) | 1u << 25, 0x100, 0 };
+        uint32_t ot[5] = { 4096u << 16 | 4096, 0x1f000000, 0, 0,
+                           INFO(T_ARGB8888, 0) };
+
+        desc_begin(&d, 3);
+        desc_regs(&d, REG_FG, 7, fg);
+        desc_regs(&d, REG_OT, 5, ot);
+        for (int i = 0; i < 240; i++) {
+            desc_kick(&d);
+        }
+        desc_put(&d, qts, DESC);
+        check_endless(qts);
+    }
+    qtest_quit(qts);
+}
+
+/* A chain of 256, longer than the 64 rectangles libimp's jobs were seen with */
+static void test_long_chain(void)
+{
+    QTestState *qts = ipu_init();
+    uint32_t want[256];
+    uint32_t got[256];
+
+    for (unsigned i = 0; i < 256; i++) {
+        Desc d;
+
+        want[i] = cpu_to_le32(0x01010101 * i);
+        job_fg_ot(&d, 2, 1, 1, SRC + 4 * i, 4, INFO(T_ARGB8888, 0),
+                  DST + 4 * i, 4, INFO(T_ARGB8888, 0));
+        if (i < 255) {
+            d.words[1] = DESC + 0x80 * (i + 1);
+        }
+        desc_put(&d, qts, DESC + 0x80 * i);
+    }
+    qtest_memwrite(qts, SRC, want, sizeof(want));
+    ipu_go(qts, DESC);
+    ipu_wait_done(qts);
+    qtest_memread(qts, DST, got, sizeof(got));
+    g_assert_cmpmem(got, sizeof(got), want, sizeof(want));
+    qtest_quit(qts);
+}
+
+static uint32_t rnd(uint32_t *x)
+{
+    *x = *x * 1103515245 + 12345;
+    return *x >> 12;
+}
+
+/*
+ * What a guest may write by mistake: sizes, types, strides and addresses
+ * of all kinds, with and without the scaler, the blend, the mirror and the
+ * clip box. QEMU has to live, and the block to do a good job after it.
+ */
+static void test_hostile(void)
+{
+    QTestState *qts = ipu_init();
+    static const uint16_t dims[] = {
+        0, 1, 2, 3, 7, 8, 15, 64, 127, 4096, 4097, 0x7fff, 0xffff,
+    };
+    static const uint32_t addrs[] = {
+        SRC, SRC + 1, DST, 0, 0x0ffffff0, 0x1ffffffc, 0x7fffffff, 0xfffffff0,
+        IPU, IPU + 0x1000,
+    };
+    static const uint32_t strides[] = {
+        0, 1, 64, 0x7fff, 0x8000, 0xffff, 0xffc0ffc0, 0x00400040, 0x80008000,
+    };
+    uint32_t x = 1;
+    uint8_t px[64];
+    Desc d;
+
+#define RND(n)  (rnd(&x) % (n))
+#define PICK(a) (a)[RND(ARRAY_SIZE(a))]
+    for (int i = 0; i < 600; i++) {
+        uint32_t p[3][7], sc[6], clip[3], csc[6], osd;
+
+        for (int k = 0; k < 3; k++) {
+            /* few that are large both ways: each takes the host a while */
+            uint32_t w = PICK(dims), h = PICK(dims);
+
+            if (w * h > 1000000 && w <= 4096 && h <= 4096) {
+                h = 5;
+            }
+            p[k][0] = w << 16 | h;
+            p[k][1] = PICK(addrs);
+            p[k][2] = PICK(addrs);
+            p[k][3] = PICK(strides);
+            p[k][4] = 1u << 31 | RND(16) << 20 | RND(16) << 16 | RND(65536) |
+                      RND(2) << 28 | (RND(8) == 0) << 25;
+            p[k][5] = RND(1024);
+            p[k][6] = rnd(&x);
+        }
+        if (i & 1) {
+            /* more of these get past the checks */
+            p[2][0] = p[1][0];
+            p[0][0] = p[1][0];
+        }
+        sc[0] = RND(4) * 0x11;
+        sc[1] = PICK(strides);
+        sc[2] = RND(1u << 18);
+        sc[3] = sc[4] = sc[5] = 0;
+        clip[0] = PICK(dims) << 16 | PICK(dims);
+        clip[1] = PICK(dims) << 16 | PICK(dims);
+        clip[2] = RND(4) << 30 | RND(2);
+        for (int k = 0; k < 6; k++) {
+            csc[k] = rnd(&x) << 12 | RND(4096);
+        }
+        osd = RND(2) << 31 | RND(4096);
+        desc_begin(&d, RND(64));
+        d.words[2] = PICK(addrs);
+        d.words[3] = PICK(addrs);
+        desc_regs(&d, 0x1040, 7, p[0]);
+        desc_regs(&d, REG_FG, 7, p[1]);
+        desc_regs(&d, REG_OT, 5, p[2]);
+        desc_regs(&d, 0x10c0, 3, clip);
+        desc_regs(&d, 0x10d0, 6, csc);
+        desc_regs(&d, 0x1108, 1, &osd);
+        desc_regs(&d, 0x1110, 6, sc);
+        desc_kick(&d);
+        desc_put(&d, qts, DESC);
+        ipu_go(qts, DESC);
+        qtest_clock_step(qts, 100000000);
+        g_assert_cmphex(qtest_readl(qts, IPU + STATUS), ==, 3);
+        qtest_writel(qts, IPU + STATUS_CLR, 3);
+        qtest_writel(qts, IPU + IIP_CLR, 0xf);
+    }
+#undef PICK
+#undef RND
+    qtest_writel(qts, IPU + 0x1020, 1);
+    memset(px, 0x3c, sizeof(px));
+    qtest_memwrite(qts, SRC, px, sizeof(px));
+    job_fg_ot(&d, 2, 8, 2, SRC, 32, INFO(T_ARGB8888, 0), DST, 32,
+              INFO(T_ARGB8888, 0));
+    run_job(qts, &d);
+    g_assert_cmphex(qtest_readl(qts, DST), ==, 0x3c3c3c3c);
+    qtest_quit(qts);
+}
+
 /* The program runs at 0x80010000 with the IPU's gate open and a host clock */
 static QTestState *guest_init(const uint32_t *code, unsigned n,
                               unsigned host_delay_ms, char **path)
@@ -1183,6 +1510,11 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic/a1-ipu/done-bits", test_done_bits);
     qtest_add_func("ingenic/a1-ipu/job-time", test_job_time);
     qtest_add_func("ingenic/a1-ipu/stale-job", test_stale_job);
+    qtest_add_func("ingenic/a1-ipu/fmt24", test_fmt24);
+    qtest_add_func("ingenic/a1-ipu/nv12-fmt24", test_nv12_fmt24);
+    qtest_add_func("ingenic/a1-ipu/endless", test_endless);
+    qtest_add_func("ingenic/a1-ipu/long-chain", test_long_chain);
+    qtest_add_func("ingenic/a1-ipu/hostile", test_hostile);
     qtest_add_func("ingenic/a1-ipu/slow-host", test_slow_host);
 #ifdef CONFIG_LINUX
     qtest_add_func("ingenic/a1-ipu/busy-host", test_busy_host);

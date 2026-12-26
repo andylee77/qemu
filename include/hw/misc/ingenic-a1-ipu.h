@@ -35,6 +35,7 @@ struct IngenicA1IpuState {
     uint32_t iip_mask;          /* +0x101c */
     uint32_t chain;             /* +0x14: the descriptor to run at +0x10 */
     int64_t busy_ns;            /* how long the descriptor in flight takes */
+    uint64_t work;              /* pixels the chain went through so far */
     bool running;
     bool hold;                  /* the guest's clock waits for the host */
     QEMUBH *due_bh;

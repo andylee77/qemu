@@ -33,6 +33,8 @@
  * count << 16 | register offset and that many values. The write of 1 to
  * 0x1010 that ends the list runs the job. The chain's end raises the IRQ
  * with STATUS bit 0.
+ * A chain that comes back to a descriptor of its own never ends: the block
+ * stays busy until +0x40 resets it.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -93,6 +95,16 @@
 #define DESC_NONE       0xffffffffu
 #define DESC_HDR        4
 #define DESC_MAXWORDS   0x400
+#define CHAIN_MAX       4096
+
+/*
+ * The part takes pictures up to 3840x2160; what it does with a size field
+ * over 4096 is not known, here the job fails
+ */
+#define IPU_MAX_DIM     4096
+/* The pixels a chain may go through, some 64 pictures of 3840x2160 */
+#define CHAIN_MAX_WORK  (1ull << 31)
+#define CHAIN_NEVER     (INT64_MAX / 2)
 
 #define DMA_SIZE        0
 #define DMA_ADDR        1
@@ -194,7 +206,8 @@ static bool plane_geometry(const Surface *sf, unsigned plane, uint32_t *bytes,
         *rows = sf->h;
         return true;
     }
-    *bytes = sf->w;
+    /* chroma comes in pairs: an odd last column has none */
+    *bytes = plane ? sf->w & ~1u : sf->w;
     /* NV12 and NV21 halve the chroma rows, NV16 and NV61 do not */
     *rows = plane && sf->type < 10 ? sf->h / 2 : sf->h;
     return true;
@@ -239,6 +252,7 @@ static void job_raw(IngenicA1IpuState *s, const Surface *src,
         uint32_t bytes, rows;
         unsigned unit = plane_unit(dst, plane);
         unsigned sub = plane && dst->type < 10 ? 2 : 1;
+        unsigned hsub = plane ? 2 : 1;
         hwaddr sa = plane ? src->addr_uv : src->addr;
         hwaddr da = plane ? dst->addr_uv : dst->addr;
         int32_t ss = plane ? src->stride_uv : src->stride;
@@ -268,8 +282,8 @@ static void job_raw(IngenicA1IpuState *s, const Surface *src,
             }
             if (clip_en) {
                 bool row_in = y * sub >= cy && y * sub < cy + ch;
-                uint32_t x0 = MIN(cx / sub * unit, bytes);
-                uint32_t x1 = MIN((cx + cw + sub - 1) / sub * unit, bytes);
+                uint32_t x0 = MIN(cx / hsub * unit, bytes);
+                uint32_t x1 = MIN((cx + cw + hsub - 1) / hsub * unit, bytes);
 
                 if (inside) {
                     if (!row_in) {
@@ -338,6 +352,21 @@ static bool type_fields(unsigned type, unsigned order, Field f[4])
     return false;
 }
 
+/* A field's value, 0 for one the type does not have (extract32 aborts) */
+static uint32_t field_get(uint32_t v, Field f)
+{
+    return f.width ? extract32(v, f.shift, f.width) : 0;
+}
+
+static uint32_t field_put(uint32_t v, Field f, uint8_t c)
+{
+    if (!f.width) {
+        return v;
+    }
+    return deposit32(v, f.shift, f.width,
+                     f.width == 1 ? c >= 0x80 : c >> (8 - f.width));
+}
+
 static uint8_t expand(unsigned v, unsigned width)
 {
     switch (width) {
@@ -381,6 +410,9 @@ static bool img_load(const Surface *sf, Img *im)
     if (!alpha1 && !alpha0) {
         alpha1 = 255;
     }
+    if (sf->w > IPU_MAX_DIM || sf->h > IPU_MAX_DIM) {
+        return false;
+    }
     im->w = sf->w;
     im->h = sf->h;
     im->px = g_malloc0((size_t)sf->w * sf->h * 4);
@@ -389,13 +421,14 @@ static bool img_load(const Surface *sf, Img *im)
         bool half_rows = sf->type < 10;
 
         row = g_malloc(sf->w);
-        crow = g_malloc(sf->w + 2);
+        crow = g_malloc0(sf->w + 2);
         for (uint32_t y = 0; y < sf->h; y++) {
+            uint32_t crows = half_rows ? DIV_ROUND_UP(sf->h, 2) : sf->h;
             uint32_t cy = half_rows ? y / 2 : y;
 
             mem_read(surf_row(sf, sf->stride, sf->addr, sf->h, y), row, sf->w);
             mem_read(surf_row(sf, sf->stride_uv, sf->addr_uv,
-                              half_rows ? sf->h / 2 : sf->h, cy), crow, sf->w);
+                              crows, cy), crow, ROUND_UP(sf->w, 2));
             for (uint32_t x = 0; x < sf->w; x++) {
                 uint8_t *p = im->px + ((size_t)y * sf->w + x) * 4;
                 uint8_t u = crow[x & ~1], v = crow[(x & ~1) + 1];
@@ -423,7 +456,7 @@ static bool img_load(const Surface *sf, Img *im)
                 v |= row[x * bpp + i] << (8 * i);
             }
             for (unsigned c = 0; c < 4; c++) {
-                unsigned raw = extract32(v, f[c].shift, f[c].width);
+                unsigned raw = field_get(v, f[c]);
 
                 if (!f[c].width) {
                     p[c] = 255;
@@ -504,10 +537,7 @@ static bool img_store(IngenicA1IpuState *s, const Surface *dst, const Img *im)
                     uint32_t v = 0;
 
                     for (unsigned c = 0; c < 4; c++) {
-                        uint32_t q = f[c].width == 1 ?
-                                     p[c] >= 0x80 : p[c] >> (8 - f[c].width);
-
-                        v = deposit32(v, f[c].shift, f[c].width, q);
+                        v = field_put(v, f[c], p[c]);
                     }
                     for (unsigned i = 0; i < bpp; i++) {
                         o[i] = v >> (8 * i);
@@ -603,7 +633,7 @@ static bool img_scale(const Job *job, const uint32_t *sc, Img *im, uint32_t w,
     Img mid = { .w = w, .h = im->h };
     Img out = { .w = w, .h = h };
 
-    if (!job->tab_h || !job->tab_v) {
+    if (!job->tab_h || !job->tab_v || !im->w || !im->h) {
         return false;
     }
     mem_read(job->tab_h, th, SCALER_TABLE_BYTES);
@@ -830,13 +860,24 @@ static bool ipu_run_job(IngenicA1IpuState *s, const Job *job)
     surface_load(s, REG_FG, &src);
     surface_load(s, REG_OT, &dst);
     fill = src.info & INFO_CONST;
-    if (!(dst.info & INFO_EN) || !(fill || (src.info & INFO_EN))) {
+    if (!(dst.info & INFO_EN) || !(fill || (src.info & INFO_EN)) ||
+        dst.w > IPU_MAX_DIM || dst.h > IPU_MAX_DIM ||
+        (!fill && (src.w > IPU_MAX_DIM || src.h > IPU_MAX_DIM))) {
         return false;
+    }
+    if (!dst.w || !dst.h) {
+        /* an A1N finishes it and writes nothing (measured) */
+        return true;
     }
     if (fill) {
         src.type = dst.type;
         src.w = dst.w;
         src.h = dst.h;
+    }
+    /* source, result and what a scale has between its passes */
+    s->work += (uint64_t)(src.w + dst.w) * (src.h + dst.h);
+    if (s->work > CHAIN_MAX_WORK) {
+        return false;
     }
     if (!scaling && !blending && !(s->regs[REG_CSC / 4] & 3) &&
         src.type == dst.type && src.w == dst.w && src.h == dst.h) {
@@ -964,8 +1005,10 @@ static void ipu_vm_change(void *opaque, bool running, RunState state)
 
 static void ipu_go(IngenicA1IpuState *s)
 {
-    uint32_t addr = s->chain;
-    unsigned guard = 0;
+    uint32_t addr = s->chain, mark = addr;
+    unsigned n = 0, lap = 1;
+    bool endless = false;
+    int64_t end;
 
     /*
      * The host takes longer over a big picture than the part (60 ms for a
@@ -977,14 +1020,28 @@ static void ipu_go(IngenicA1IpuState *s)
         ingenic_hold();
     }
     s->busy_ns = 1000;
-    while (addr != DESC_NONE && addr && guard++ < 64) {
+    s->work = 0;
+    while (addr != DESC_NONE && addr) {
         addr = ipu_run_desc(s, addr);
+        /* a loop meets the mark, which moves on by powers of two (Brent) */
+        if (addr == mark || ++n == CHAIN_MAX || s->work > CHAIN_MAX_WORK) {
+            endless = true;
+            qemu_log_mask(LOG_GUEST_ERROR, "ingenic-a1-ipu: endless chain at "
+                          "0x%08x\n", s->chain);
+            break;
+        }
+        if (n == lap) {
+            mark = addr;
+            lap *= 2;
+        }
     }
     if (s->host_delay_ms) {
         g_usleep(s->host_delay_ms * 1000);
     }
     s->running = true;
-    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->busy_ns);
+    end = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->busy_ns;
+    /* a timer all the same: running without one means a job just done */
+    timer_mod(s->timer, endless ? CHAIN_NEVER : end);
     if (s->hold) {
         ingenic_hold_release();
     }
@@ -1088,6 +1145,7 @@ static void ipu_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         return;
     case REG_KICK:
         if (val & 1) {
+            s->work = 0;
             ipu_run_job(s, &(Job){ 0 });
         }
         return;
