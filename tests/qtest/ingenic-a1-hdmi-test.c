@@ -157,7 +157,7 @@ static void test_sense_lock(void)
     g_assert_cmphex(rd(qts, H_PHY_EVENT), ==, 0x3c);
     qtest_writel(qts, HDMI_PHY + PHY_POST_PLL, 0xe);
     g_assert_cmphex(rd(qts, H_PHY_EVENT), ==, 0x3e);
-    g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 1);
+    g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 0xf1);
     g_assert_cmphex(qtest_readl(qts, HDMI_PHY + PHY_SENSE), ==, 0x55);
     g_assert_false(qtest_get_irq(qts, 18));
     wr(qts, H_PHY_MUTE, 0);
@@ -173,7 +173,7 @@ static void test_sense_lock(void)
     g_assert_false(qtest_get_irq(qts, 18));
     wr(qts, H_PHY_MASK0, 0xf1);
     phy_on(qts);
-    g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 1);
+    g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 0xf1);
     g_assert_cmphex(rd(qts, H_PHY_EVENT), ==, 0);
     qtest_quit(qts);
 }
@@ -188,22 +188,28 @@ static void plug(QTestState *qts, bool on)
     qobject_unref(rsp);
 }
 
-/* PHY_STAT0 bit 0 is the PHY's lock, and takes no write */
+/*
+ * PHY_STAT0 bit 0 is the PHY's lock, bits 7:4 the senses of a monitor that is
+ * there, and it takes no write
+ */
 static void test_phy_stat(void)
 {
     QTestState *qts = a1_init("");
 
     g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 0);
     phy_on(qts);
-    g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 1);
+    g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 0xf1);
     wr(qts, H_PHY_STAT0, 0xff);
+    g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 0xf1);
+    plug(qts, false);
     g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 1);
+    plug(qts, true);
     g_assert_cmphex(qtest_readl(qts, HDMI_PHY + 0x2a4), ==, 1);
     g_assert_cmphex(qtest_readl(qts, HDMI_PHY + 0x2bc), ==, 1);
     qtest_writel(qts, HDMI_PHY + PHY_PRE_PLL, 1);
     g_assert_cmphex(qtest_readl(qts, HDMI_PHY + 0x2a4), ==, 0);
     g_assert_cmphex(qtest_readl(qts, HDMI_PHY + 0x2bc), ==, 1);
-    g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 0);
+    g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 0xf0);
     qtest_quit(qts);
 }
 
@@ -230,6 +236,10 @@ static void test_core_hpd(void)
     qtest_writel(qts, PB + 0x44, PB31);
     qtest_writel(qts, PB + 0x28, PB31);
     g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 2);
+    phy_on(qts);
+    g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 0xf3);
+    wr(qts, PHYRSTZ, 0);
+    wr(qts, H_PHY_EVENT, 0x3e);
     for (int i = 0; i < 2; i++) {
         /* plugged: the polarity is high */
         g_assert_cmphex(rd(qts, H_PHY_EVENT) & 1, ==, 1);

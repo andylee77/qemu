@@ -21,9 +21,11 @@
  *    is the pre and the post PLL's own lock.
  *  - 0xc010 (PHY_STAT0) bit 0 is the PHY's lock, bit 1 the monitor's hot
  *    plug, which an A1N's core sees only with PB31 on its function 1:
- *    vo.ko has the pin as a GPIO, and the bit stays 0. The receiver senses
- *    (bits 7:4) read 0 at any time, though they latch in 0x410. A bit that
- *    equals its polarity in 0xc01c, with 0xc018 not masking it, is an event.
+ *    vo.ko has the pin as a GPIO, and the bit stays 0. Bits 7:4 are the
+ *    receiver senses: an A1N reads 0xf3 with a sink that keeps its hot plug up
+ *    (an HDMI capture stick showed none of the four here, though they latched
+ *    in 0x410). A bit that equals its polarity in 0xc01c, with 0xc018 not
+ *    masking it, is an event.
  *  - The PHY senses the monitor with its bandgap (0x2c0 bit 2) and 0x330 on,
  *    and locks with both PLLs powered too (bit 0 of 0x280 and 0x2a8 clear).
  *
@@ -459,8 +461,7 @@ static void hdmi_update_irq(IngenicA1HdmiState *s)
                           ~s->regs[H_PHY_MUTE / 4] & 0x3f));
 }
 
-/* The PHY's events that are on, as bits of PHY_STAT0 */
-static uint32_t hdmi_phy_events(IngenicA1HdmiState *s)
+static uint32_t hdmi_phy_stat(IngenicA1HdmiState *s)
 {
     uint32_t st = 0;
 
@@ -475,6 +476,14 @@ static uint32_t hdmi_phy_events(IngenicA1HdmiState *s)
         s->phy_regs[PHY_SENSE_ON / 4]) {
         st |= PHY_RX_SENSE;
     }
+    return st;
+}
+
+/* The PHY's events that are on, as bits of PHY_STAT0 */
+static uint32_t hdmi_phy_events(IngenicA1HdmiState *s)
+{
+    uint32_t st = hdmi_phy_stat(s);
+
     return ~(st ^ s->regs[H_PHY_POL0 / 4]) & ~s->regs[H_PHY_MASK0 / 4] &
            (PHY_LOCK | PHY_HPD | PHY_RX_SENSE);
 }
@@ -534,8 +543,7 @@ static uint64_t hdmi_ctl_read4(void *opaque, hwaddr off)
                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->audio_last_ns <
                AUDSSTAT_WINDOW;
     case H_PHY_STAT0:
-        return (hdmi_phy_locked(s) ? PHY_LOCK : 0) |
-               (s->core_hpd ? PHY_HPD : 0);
+        return hdmi_phy_stat(s);
     default:
         return s->regs[off / 4];
     }
