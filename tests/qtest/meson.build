@@ -196,7 +196,7 @@ qtests_mipsel = qtests_mips + \
     'ingenic-i2d-test', 'ingenic-grade-test', 'ingenic-usbphy-test',     \
     'ingenic-dwc2cfg-test', 'ingenic-dwc2-role-test',                                                \
     'ingenic-dphy-test', 'ingenic-csi-test', 'ingenic-busregs-test', 'ingenic-riscv-block-test', \
-    'ingenic-nemc-test', 'ingenic-bootrom-test', 'ingenic-a1-vc8000d-test', 'ingenic-a1-xgmac-test',   \
+    'ingenic-nemc-test', 'ingenic-bootrom-test', 'ingenic-a1-vc8000d-test', 'ingenic-a1-vc8000d-slices-test', 'ingenic-a1-xgmac-test',   \
     'ingenic-pwm-test', 'ingenic-pwm-pad-test', 'ingenic-ipu-test', 'ingenic-ddr-test',               \
     'ingenic-vo-test', 'ingenic-a1-hdmi-test', 'ingenic-a1-vde-test', 'ingenic-tnpu-test', 'ingenic-tnpu-post-test', 'ingenic-tnna-test', 'ingenic-aie-test', 'ingenic-t32-synth-test', 'ingenic-riscv-start-test',        \
     'ingenic-nna-test', 'ingenic-aip-test', 'ingenic-a1-aip-test', 'ingenic-a1-ipu-test', 'ingenic-a1-jpeg-test', 'ingenic-bscaler-test',

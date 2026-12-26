@@ -24,6 +24,7 @@
 #include <zlib.h>
 #include "system/address-spaces.h"
 #include "ingenic-a1-vc8000d-codec.h"
+#include "ingenic-a1-vc8000d-slice.h"
 #ifdef CONFIG_INGENIC_VDEC_AVCODEC
 #include "ingenic-a1-vc8000d-avc.h"
 #endif
@@ -63,6 +64,8 @@ typedef struct StreamCtx {
     GByteArray *ps[3];  /* VPS (HEVC), SPS, PPS */
     bool hevc;
     uint64_t used;
+    bool slices;        /* fed by slices alone: sl is its view of the stream */
+    SliceState sl;
 } StreamCtx;
 
 #define MAX_STREAMS     32
@@ -84,6 +87,9 @@ struct Vc8000dJob {
     uint32_t ref_stride;    /* of the tiles; 0: raster */
     unsigned w, h, nslices;
     size_t end;
+    bool planned;       /* all is a stream of our own, plan holds its table */
+    bool nodec;         /* slices that could not be taken: grey */
+    SlicePlan plan;
     GByteArray *all;
     uint8_t *img;       /* the picture, NV12 */
     uint32_t crc_y, crc_uv;
@@ -95,6 +101,14 @@ typedef struct Nal {
     size_t data;        /* first byte after the prefix: the NAL header */
     size_t end;         /* where the next prefix starts, or the buffer's end */
 } Nal;
+
+static void slice_ctx_free(StreamCtx *x)
+{
+    if (x->slices) {
+        slice_state_clear(&x->sl);
+        x->slices = false;
+    }
+}
 
 Vc8000dCodec *vc8000d_codec_new(IngenicA1Vc8000dState *s)
 {
@@ -121,6 +135,7 @@ void vc8000d_codec_reset(Vc8000dCodec *c)
             }
         }
         x->used = 0;
+        slice_ctx_free(x);
     }
     if (c->blocker) {
         migrate_del_blocker(&c->blocker);
@@ -147,6 +162,7 @@ static StreamCtx *ctx_get(Vc8000dCodec *c, uint32_t base)
     vc8000d_avc_close(x->avc);
     x->avc = NULL;
 #endif
+    slice_ctx_free(x);
     for (i = 0; i < 3; i++) {
         if (!x->ps[i]) {
             x->ps[i] = g_byte_array_new();
@@ -352,6 +368,7 @@ static void learn_params(Vc8000dCodec *c, StreamCtx *x, const NalKind *k,
 
 void vc8000d_job_free(Vc8000dJob *j)
 {
+    slice_plan_clear(&j->plan);
     g_byte_array_free(j->all, true);
     g_free(j->img);
     vc8000d_pp_free(j->pp);
@@ -365,10 +382,14 @@ void vc8000d_job_compute(Vc8000dJob *j)
 #ifdef CONFIG_INGENIC_VDEC_AVCODEC
     StreamCtx *x = j->x;
 
-    if (j->nslices && !x->avc) {
+    if (j->planned && j->plan.reopen) {
+        vc8000d_avc_close(x->avc);
+        x->avc = NULL;
+    }
+    if (j->nslices && !j->nodec && !x->avc) {
         x->avc = vc8000d_avc_open(j->hevc);
     }
-    if (j->nslices && x->avc) {
+    if (j->nslices && !j->nodec && x->avc) {
         Vc8000dPicture pic;
 
         j->ok = vc8000d_avc_decode(x->avc, j->all->data, j->all->len, &pic);
@@ -451,6 +472,9 @@ void vc8000d_job_finish(Vc8000dJob *j)
                                          j->crc_uv);
         }
         vc8000d_pp_store(s, j->pp);
+        if (j->planned) {
+            slice_commit(&j->x->sl, &j->plan);
+        }
         r[1] |= DEC_RDY;
     } else {
         r[1] |= DEC_BUF_EMPTY;
@@ -460,6 +484,96 @@ void vc8000d_job_finish(Vc8000dJob *j)
     } else {
         r[R_STRM_BASE] = j->base + j->off + j->end;
     }
+}
+
+/* The parameter sets of the job's view: the ring before it and its window */
+static bool has_params(Vc8000dCodec *c, const NalKind *k, uint32_t base,
+                       uint32_t ring, uint32_t off, const uint8_t *win,
+                       size_t len)
+{
+    uint32_t back = ring ? MIN(LOOKBACK, ring) : MIN(LOOKBACK, off);
+    g_autofree uint8_t *lb = g_malloc(back + 4);
+    unsigned seen = 0, pass;
+    Nal n;
+
+    ring_read(c->s->as, base, ring, ring ? off + ring - back : off - back, lb,
+              back);
+    for (pass = 0; pass < 2; pass++) {
+        const uint8_t *b = pass ? win : lb;
+        size_t l = pass ? len : back, cur = 0;
+
+        while (nal_next(b, l, cur, &n)) {
+            int p = n.data + k->hdr <= n.end ? k->param(k->type(b + n.data)) :
+                                               -1;
+
+            if (p >= 0) {
+                seen |= 1u << p;
+            }
+            cur = n.end;
+        }
+    }
+    return (seen & 6) == 6;
+}
+
+static void slice_mem_read(void *opaque, uint32_t addr, void *dst, size_t len)
+{
+    memset(dst, 0, len);
+    address_space_read(opaque, addr, MEMTXATTRS_UNSPECIFIED, dst, len);
+}
+
+/* The decoder a slices-only job belongs to: the one that has its references */
+static StreamCtx *slice_ctx_pick(Vc8000dCodec *c, bool hevc,
+                                 const uint32_t *r)
+{
+    StreamCtx *best = NULL, *old = &c->ctx[0], *x;
+    int score = 0;
+    unsigned i;
+
+    for (i = 0; i < MAX_STREAMS; i++) {
+        x = &c->ctx[i];
+        if (x->slices && x->hevc == hevc) {
+            int sc = slice_score(&x->sl, r, hevc);
+
+            if (sc > score) {
+                score = sc;
+                best = x;
+            }
+        }
+        if (x->used < old->used) {
+            old = x;
+        }
+    }
+    if (!best) {
+        /* a picture without references: the decoder that made its buffer */
+        for (i = 0; i < MAX_STREAMS; i++) {
+            x = &c->ctx[i];
+            if (x->slices && x->hevc == hevc && slice_owns(&x->sl, r, hevc)) {
+                best = x;
+                break;
+            }
+        }
+    }
+    if (!best) {
+        best = old;
+#ifdef CONFIG_INGENIC_VDEC_AVCODEC
+        vc8000d_avc_close(best->avc);
+        best->avc = NULL;
+#endif
+        slice_ctx_free(best);
+        for (i = 0; i < 3; i++) {
+            if (!best->ps[i]) {
+                best->ps[i] = g_byte_array_new();
+            }
+            g_byte_array_set_size(best->ps[i], 0);
+        }
+        best->base = ~0u;
+        best->hevc = hevc;
+        best->slices = true;
+        slice_state_init(&best->sl);
+        best->sl.hevc = hevc;
+    }
+    best->used = ++c->clock;
+    return best;
 }
 
 static Vc8000dJob *picture_job(Vc8000dCodec *c, bool hevc)
@@ -474,21 +588,15 @@ static Vc8000dJob *picture_job(Vc8000dCodec *c, bool hevc)
     uint32_t len = MIN(r[R_STRM_LEN], MAX_STREAM);
     unsigned w = extract32(r[R_PICSIZE], 19, 13) * 8;
     unsigned h = extract32(r[R_PICSIZE], 6, 13) * 8;
-    StreamCtx *x = ctx_get(c, base);
+    StreamCtx *x;
     GByteArray *pkt = g_byte_array_new();
+    bool sliced = false;
     Vc8000dJob *j;
     uint8_t *b;
     size_t cur = 0, end;
     unsigned nslices = 0, i;
     Nal n;
 
-    if (x->hevc != hevc) {
-#ifdef CONFIG_INGENIC_VDEC_AVCODEC
-        vc8000d_avc_close(x->avc);
-        x->avc = NULL;
-#endif
-        x->hevc = hevc;
-    }
     len = len > skip ? len - skip : 0;
     if (w > MAX_DIM || h > MAX_DIM) {
         qemu_log_mask(LOG_GUEST_ERROR, "ingenic-a1-vc8000d: %ux%u picture\n",
@@ -499,7 +607,31 @@ static Vc8000dJob *picture_job(Vc8000dCodec *c, bool hevc)
     }
     b = g_malloc(len + 4);
     ring_read(s->as, base, ring, off, b, len);
-    learn_params(c, x, k, base, ring, off);
+    if (!has_params(c, k, base, ring, off, b, len)) {
+        /* a ring of its own that libimp filled before has them already */
+        x = NULL;
+        for (i = 0; i < MAX_STREAMS; i++) {
+            if (c->ctx[i].ps[0] && !c->ctx[i].slices &&
+                c->ctx[i].base == base && c->ctx[i].ps[1]->len &&
+                c->ctx[i].ps[2]->len) {
+                x = &c->ctx[i];
+            }
+        }
+        sliced = !x;
+    }
+    if (sliced) {
+        x = slice_ctx_pick(c, hevc, r);
+    } else {
+        x = ctx_get(c, base);
+        if (x->hevc != hevc) {
+#ifdef CONFIG_INGENIC_VDEC_AVCODEC
+            vc8000d_avc_close(x->avc);
+            x->avc = NULL;
+#endif
+            x->hevc = hevc;
+        }
+        learn_params(c, x, k, base, ring, off);
+    }
     end = len;
     while (nal_next(b, len, cur, &n)) {
         unsigned type;
@@ -545,17 +677,43 @@ static Vc8000dJob *picture_job(Vc8000dCodec *c, bool hevc)
     j->out_uv = r[R_OUT_CHROMA];
     /* libimp has them compressed, in a form nobody reads: raster will do */
     j->ref_stride = r[R_MODE] & MODE_PLAIN_REF ? r[R_REF_STRIDE] : 0;
+    j->all = g_byte_array_new();
+    if (sliced && nslices) {
+        if (slice_plan(&x->sl, r, hevc, b, len, slice_mem_read, s->as,
+                       &j->plan)) {
+            j->planned = true;
+            nslices = j->plan.slices;
+            end = j->plan.end;
+            w = j->plan.w;
+            h = j->plan.h;
+            g_byte_array_append(j->all, j->plan.pkt->data, j->plan.pkt->len);
+            if (j->plan.hazard) {
+                qemu_log_mask(LOG_GUEST_ERROR, "ingenic-a1-vc8000d: the job "
+                              "at 0x%x takes motion vectors from a picture "
+                              "the decoder lacks: the picture will differ "
+                              "from the core's\n", j->out);
+            }
+            if (j->plan.missing) {
+                qemu_log_mask(LOG_GUEST_ERROR, "ingenic-a1-vc8000d: %u "
+                              "reference(s) of the job at 0x%x are not in "
+                              "the decoder\n", j->plan.missing, j->out);
+            }
+        } else {
+            j->nodec = true;
+        }
+    }
     j->w = w;
     j->h = h;
     j->nslices = nslices;
     j->end = end;
-    j->all = g_byte_array_new();
     if (nslices) {
         j->pp = vc8000d_pp_plan(s, w, h);
-        for (i = 0; i < 3; i++) {
-            g_byte_array_append(j->all, x->ps[i]->data, x->ps[i]->len);
+        if (!sliced) {
+            for (i = 0; i < 3; i++) {
+                g_byte_array_append(j->all, x->ps[i]->data, x->ps[i]->len);
+            }
+            g_byte_array_append(j->all, pkt->data, pkt->len);
         }
-        g_byte_array_append(j->all, pkt->data, pkt->len);
     }
     g_byte_array_free(pkt, true);
     g_free(b);
