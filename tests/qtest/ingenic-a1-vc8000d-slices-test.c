@@ -4,10 +4,11 @@
  *
  * A stateless driver puts one picture's slices in a buffer, without
  * parameter sets, and names the references by address. Two short generated
- * HEVC clips (one with temporal motion vector prediction) are run that way:
- * in order, with the picture buffers changing at every picture, two streams
- * at once, after a reset that costs the decoder its pictures, and with
- * garbage for registers, tables and slice headers. Needs libavcodec.
+ * clips (an H.264 one with B pictures and temporal direct prediction, an
+ * HEVC one) are run that way: in order, with the picture buffers changing
+ * at every picture, two streams at once, after a reset that costs the
+ * decoder its pictures, and with garbage for registers, tables and slice
+ * headers. Needs libavcodec.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -39,8 +40,11 @@ typedef struct Clip {
     unsigned n;
 } Clip;
 
-static const Clip clips[2] = {
+static const Clip clips[3] = {
     {
+        false, t264_data, t264_off, &t264_regs[0][0],
+        sizeof(t264_regs[0]) / sizeof(t264_regs[0][0]), t264_poc, t264_md5, 5
+    }, {
         true, t265_data, t265_off, &t265_regs[0][0],
         sizeof(t265_regs[0]) / sizeof(t265_regs[0][0]), NULL, t265_md5, 5
     }, {
@@ -313,8 +317,10 @@ static void test_core_reset(const void *data)
 
 /*
  * A reset costs the decoder its pictures; they are still in guest memory.
- * HEVC has no way to put a picture in: the picture that refers to two such
- * pictures is made from what the decoder invents, and ends all the same.
+ * An H.264 picture that refers to two such pictures comes out as it
+ * should, the references made from their tiles. HEVC has no way to put a
+ * picture in, the picture is made from what the decoder invents: it ends
+ * all the same.
  */
 static void test_lost(const void *data)
 {
@@ -405,27 +411,37 @@ static void test_garbage(const void *data)
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
-    qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc/chain", &clips[0],
+    qtest_add_data_func("ingenic-a1-vc8000d-slices/h264/chain", &clips[0],
+                        test_chain);
+    qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc/chain", &clips[1],
                         test_chain);
     qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc-tmvp/chain",
-                        &clips[1], test_chain);
-    qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc/rotate", &clips[0],
+                        &clips[2], test_chain);
+    qtest_add_data_func("ingenic-a1-vc8000d-slices/h264/rotate", &clips[0],
+                        test_rotate);
+    qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc/rotate", &clips[1],
                         test_rotate);
     qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc-tmvp/rotate",
-                        &clips[1], test_rotate);
+                        &clips[2], test_rotate);
     qtest_add_func("ingenic-a1-vc8000d-slices/interleave", test_interleave);
     qtest_add_func("ingenic-a1-vc8000d-slices/twins", test_twins);
-    qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc/core-reset",
+    qtest_add_data_func("ingenic-a1-vc8000d-slices/h264/core-reset",
                         &clips[0], test_core_reset);
-    qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc-tmvp/core-reset",
+    qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc/core-reset",
                         &clips[1], test_core_reset);
-    qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc/lost", &clips[0],
+    qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc-tmvp/core-reset",
+                        &clips[2], test_core_reset);
+    qtest_add_data_func("ingenic-a1-vc8000d-slices/h264/lost", &clips[0],
+                        test_lost);
+    qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc/lost", &clips[1],
                         test_lost);
     qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc-tmvp/lost",
-                        &clips[1], test_lost);
-    qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc/garbage", &clips[0],
+                        &clips[2], test_lost);
+    qtest_add_data_func("ingenic-a1-vc8000d-slices/h264/garbage", &clips[0],
+                        test_garbage);
+    qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc/garbage", &clips[1],
                         test_garbage);
     qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc-tmvp/garbage",
-                        &clips[1], test_garbage);
+                        &clips[2], test_garbage);
     return g_test_run();
 }

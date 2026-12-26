@@ -22,6 +22,8 @@ typedef struct SlicePic {
     uint32_t luma;
     uint32_t chroma;
     int32_t poc;
+    uint32_t fnum;      /* H.264: frame_num of our stream */
+    uint32_t rfn;       /* H.264: the one the driver names it by */
     bool lt;
 } SlicePic;
 
@@ -33,6 +35,7 @@ typedef struct SliceState {
     SlicePic pic[SLICE_PICS];
     unsigned n;
     int32_t poc;        /* of the last picture */
+    uint32_t fnum;
 } SliceState;
 
 /* Guest memory, for the tables and the reference pictures */
@@ -41,14 +44,17 @@ typedef void (*SliceMemRead)(void *opaque, uint32_t addr, void *dst,
 
 typedef struct SlicePlan {
     GByteArray *pkt;    /* parameter sets and the slices */
+    GPtrArray *pre;     /* pictures to put in first, GByteArray each */
     bool reopen;        /* the parameter sets differ: a new decoder */
     SlicePic pic[SLICE_PICS];   /* the table once the picture is made */
     unsigned n;
     SlicePic cur;
     unsigned missing;   /* references the decoder doesn't have */
+    unsigned put_in;    /* of them made from guest memory */
     bool hazard;        /* temporal motion from a picture put in */
     unsigned slices;
     unsigned w, h;      /* of the picture */
+    uint32_t fnum;      /* H.264: the last reference's frame_num, ours */
     size_t end;         /* where the picture's slices end in the window */
     GByteArray *sps, *pps;
 } SlicePlan;

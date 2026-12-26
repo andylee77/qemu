@@ -20,6 +20,12 @@
 
 struct Vc8000dAvc {
     bool hevc;
+    bool capture;       /* the picture is the one the last packet made */
+    bool got;
+    AVBufferRef *held[3];
+    const uint8_t *hd[3];
+    int hls[3];
+    int hw, hh;
     GByteArray *tmp;
     AVCodecContext *ctx;
     AVPacket *pkt;
@@ -55,10 +61,52 @@ Vc8000dAvc *vc8000d_avc_open(bool hevc)
     return a;
 }
 
+/*
+ * libavcodec gives a picture back when its order says so, not when it was
+ * decoded: a B picture after a P picture it has output is dropped as out of
+ * order. The core gives the picture of its job, so take it from the buffer
+ * libavcodec decoded it into: the one allocated last, complete when the
+ * packet is done.
+ */
+static int cap_get_buffer2(AVCodecContext *c, AVFrame *f, int flags)
+{
+    Vc8000dAvc *a = c->opaque;
+    int i, ret = avcodec_default_get_buffer2(c, f, flags);
+
+    if (ret < 0) {
+        return ret;
+    }
+    for (i = 0; i < 3; i++) {
+        av_buffer_unref(&a->held[i]);
+        a->held[i] = f->buf[i] ? av_buffer_ref(f->buf[i]) : NULL;
+        a->hd[i] = f->data[i];
+        a->hls[i] = f->linesize[i];
+    }
+    a->hw = f->width;
+    a->hh = f->height;
+    a->got = f->format == AV_PIX_FMT_YUV420P && f->buf[0] && f->buf[1] &&
+             f->buf[2];
+    return 0;
+}
+
+void vc8000d_avc_capture(Vc8000dAvc *a)
+{
+    if (a) {
+        a->capture = true;
+        a->ctx->opaque = a;
+        a->ctx->get_buffer2 = cap_get_buffer2;
+    }
+}
+
 void vc8000d_avc_close(Vc8000dAvc *a)
 {
+    int i;
+
     if (!a) {
         return;
+    }
+    for (i = 0; i < 3; i++) {
+        av_buffer_unref(&a->held[i]);
     }
     g_byte_array_free(a->tmp, true);
     av_frame_free(&a->frame);
@@ -252,8 +300,25 @@ bool vc8000d_avc_decode(Vc8000dAvc *a, const uint8_t *data, size_t len,
     av_frame_unref(a->frame);
     a->pkt->data = (uint8_t *)data;
     a->pkt->size = len;
+    a->got = false;
     err = avcodec_send_packet(a->ctx, a->pkt);
-    if (err >= 0) {
+    if (a->capture) {
+        while (err >= 0 && avcodec_receive_frame(a->ctx, a->frame) >= 0) {
+            av_frame_unref(a->frame);
+        }
+        if (a->got) {
+            for (i = 0; i < 3; i++) {
+                pic->data[i] = a->hd[i];
+                pic->linesize[i] = a->hls[i];
+            }
+            pic->width = a->hw;
+            pic->height = a->hh;
+            return true;
+        }
+        if (err >= 0) {
+            err = AVERROR(EAGAIN);
+        }
+    } else if (err >= 0) {
         err = avcodec_receive_frame(a->ctx, a->frame);
     }
     if (err < 0) {
@@ -275,4 +340,24 @@ bool vc8000d_avc_decode(Vc8000dAvc *a, const uint8_t *data, size_t len,
         pic->linesize[i] = a->frame->linesize[i];
     }
     return true;
+}
+
+bool vc8000d_avc_feed(Vc8000dAvc *a, const uint8_t *data, size_t len)
+{
+    int err;
+
+    if (a->hevc) {
+        hevc_no_reorder(a->tmp, data, len);
+        data = a->tmp->data;
+        len = a->tmp->len;
+    }
+    a->pkt->data = (uint8_t *)data;
+    a->pkt->size = len;
+    err = avcodec_send_packet(a->ctx, a->pkt);
+    while (err >= 0) {
+        av_frame_unref(a->frame);
+        err = avcodec_receive_frame(a->ctx, a->frame);
+    }
+    av_frame_unref(a->frame);
+    return err == AVERROR(EAGAIN);
 }

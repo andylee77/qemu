@@ -388,10 +388,22 @@ void vc8000d_job_compute(Vc8000dJob *j)
     }
     if (j->nslices && !j->nodec && !x->avc) {
         x->avc = vc8000d_avc_open(j->hevc);
+        if (j->planned && !j->hevc) {
+            vc8000d_avc_capture(x->avc);
+        }
     }
     if (j->nslices && !j->nodec && x->avc) {
         Vc8000dPicture pic;
 
+        if (j->planned && j->plan.pre) {
+            unsigned i;
+
+            for (i = 0; i < j->plan.pre->len; i++) {
+                GByteArray *g = g_ptr_array_index(j->plan.pre, i);
+
+                vc8000d_avc_feed(x->avc, g->data, g->len);
+            }
+        }
         j->ok = vc8000d_avc_decode(x->avc, j->all->data, j->all->len, &pic);
         if (j->ok) {
             j->img = nv12_pack(&pic, j->w, j->h);
