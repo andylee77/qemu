@@ -28,9 +28,9 @@
  *   SCALER, +0x1140 CP_DMA; all plain registers a job reads.
  * A descriptor is four words, the first (low 4 bits the TDE operation,
  * bits 4 and 5 the scaler, bits 31:16 the length of the rest) followed by
- * the next descriptor's address (0xffffffff for none) and the horizontal
- * and vertical scaler tables, then a list of register writes: a word of
- * count << 16 | register offset and that many values. The write of 1 to
+ * the next descriptor's address (0xffffffff for none) and the scaler tables
+ * of the vertical and of the horizontal direction (in that order, measured),
+ * then a list of register writes: a word of count << 16 | register offset and that many values. The write of 1 to
  * 0x1010 that ends the list runs the job. The chain's end raises the IRQ
  * with STATUS bit 0.
  * A chain that comes back to a descriptor of its own never ends: the block
@@ -215,7 +215,7 @@ static bool plane_geometry(const Surface *sf, unsigned plane, uint32_t *bytes,
 
 typedef struct Job {
     uint32_t header;
-    uint32_t tab_h, tab_v;      /* the scaler tables, at the descriptor */
+    uint32_t tab_v, tab_h;      /* the scaler tables, at the descriptor */
 } Job;
 
 /* The unit a mirror turns round in a plane: a pixel, or the UV pair */
@@ -559,11 +559,14 @@ static int tap_weight(const uint16_t *tab, unsigned phase, unsigned k)
 }
 
 /*
- * One pass of the scaler along rows (or columns): the source position of
- * output n is step * n advanced half a step and back half a pixel, its
- * fraction picks a phase of the 513, and the eight pixels from three
- * before it to four after it, edges repeated, are weighted by that row of
- * the table, which sums to 2048.
+ * One pass of the scaler along columns or rows. Output n samples at n *
+ * step from the first pixel, the fraction rounded to 512ths picks a row of
+ * the table, and a fraction above one half the row of its complement with
+ * the taps in the opposite order. The eight pixels from three before the
+ * position to four after it, edges repeated, are weighted by that row,
+ * which sums to 2048. The vertical pass goes first, and each pass ends in 8 bits.
+ * All of it gives the CRCs of an A1N's 2:1, 1:2, 3:1 and 8:5 resizes, and no
+ * other rounding, phase or order of the passes that was tried does.
  */
 static void scale_pass(const uint16_t *tab, uint32_t step, const Img *src,
                        Img *dst, bool horiz)
@@ -575,13 +578,17 @@ static void scale_pass(const uint16_t *tab, uint32_t step, const Img *src,
     g_autofree int16_t *weight = g_new(int16_t, (size_t)n_out * 8);
 
     for (uint32_t o = 0; o < n_out; o++) {
-        int64_t pos = (int64_t)step * o + (step >> 1) - (1 << 13);
+        int64_t pos = (int64_t)step * o;
         int64_t ix = pos >> 14;
-        unsigned phase = MIN(((pos & 0x3fff) + 16) >> 5, 512);
+        unsigned phase = ((pos & 0x3fff) + 16) >> 5;
+        bool turned = phase > 256;
 
+        if (turned) {
+            phase = 512 - phase;
+        }
         for (unsigned k = 0; k < 8; k++) {
             at[o * 8 + k] = MIN(MAX(ix - 3 + k, 0), (int64_t)n_in - 1);
-            weight[o * 8 + k] = tap_weight(tab, phase, k);
+            weight[o * 8 + k] = tap_weight(tab, phase, turned ? 7 - k : k);
         }
     }
     if (horiz) {
@@ -630,7 +637,7 @@ static bool img_scale(const Job *job, const uint32_t *sc, Img *im, uint32_t w,
 {
     g_autofree uint16_t *th = g_malloc(SCALER_TABLE_BYTES);
     g_autofree uint16_t *tv = g_malloc(SCALER_TABLE_BYTES);
-    Img mid = { .w = w, .h = im->h };
+    Img mid = { .w = im->w, .h = h };
     Img out = { .w = w, .h = h };
 
     if (!job->tab_h || !job->tab_v || !im->w || !im->h) {
@@ -644,8 +651,8 @@ static bool img_scale(const Job *job, const uint32_t *sc, Img *im, uint32_t w,
     }
     mid.px = g_malloc((size_t)mid.w * mid.h * 4);
     out.px = g_malloc((size_t)out.w * out.h * 4);
-    scale_pass(th, sc[1], im, &mid, true);
-    scale_pass(tv, sc[2], &mid, &out, false);
+    scale_pass(tv, sc[2], im, &mid, false);
+    scale_pass(th, sc[1], &mid, &out, true);
     g_free(mid.px);
     g_free(im->px);
     *im = out;
@@ -912,14 +919,14 @@ static bool ipu_run_job(IngenicA1IpuState *s, const Job *job)
 /* Run one descriptor; returns the next one's address */
 static uint32_t ipu_run_desc(IngenicA1IpuState *s, uint32_t addr)
 {
-    Job job = { .header = rd32(addr), .tab_h = rd32(addr + 8),
-                .tab_v = rd32(addr + 12) };
+    Job job = { .header = rd32(addr), .tab_v = rd32(addr + 8),
+                .tab_h = rd32(addr + 12) };
     uint32_t hdr = job.header;
     uint32_t next = rd32(addr + 4);
     uint32_t nwords = hdr >> 16;
     uint32_t i = 0;
 
-    trace_ingenic_a1_ipu_desc(addr, hdr, next, nwords, job.tab_h, job.tab_v);
+    trace_ingenic_a1_ipu_desc(addr, hdr, next, nwords, job.tab_v, job.tab_h);
     if (nwords > DESC_MAXWORDS) {
         s->iip_raw |= IIP_BADJOB;
         return DESC_NONE;

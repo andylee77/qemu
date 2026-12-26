@@ -458,7 +458,7 @@ ingenic_helix_jpeg_decode(unsigned mcus, unsigned nmcu, unsigned bytes, int64_t 
 
 # ingenic-a1-ipu.c
 ingenic_a1_vdac_write(uint64_t off, uint64_t val) "register 0x%03" PRIx64 " <- 0x%08" PRIx64 " (dropped)"
-ingenic_a1_ipu_desc(uint32_t addr, uint32_t hdr, uint32_t next, unsigned words, uint32_t th, uint32_t tv) "descriptor 0x%08x: header 0x%08x, next 0x%08x, %u words, tables 0x%08x 0x%08x"
+ingenic_a1_ipu_desc(uint32_t addr, uint32_t hdr, uint32_t next, unsigned words, uint32_t tv, uint32_t th) "descriptor 0x%08x: header 0x%08x, next 0x%08x, %u words, tables v 0x%08x h 0x%08x"
 ingenic_a1_ipu_write(uint32_t reg, uint32_t val) "register 0x%04x = 0x%08x"
 
 # ingenic-ipu.c

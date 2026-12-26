@@ -13,6 +13,7 @@
  */
 
 #include "qemu/osdep.h"
+#include <math.h>
 #include <pthread.h>
 #include <sched.h>
 #include "qemu/bswap.h"
@@ -478,77 +479,102 @@ static void put_bilinear_table(QTestState *qts, uint32_t addr)
     qtest_memwrite(qts, addr, tab, sizeof(tab));
 }
 
-/* The bilinear scaler, as the model's header describes it, in plain C */
-static int ref_scale_pos(unsigned step, unsigned o, int *i0, unsigned *phase)
-{
-    int64_t pos = (int64_t)step * o + (step >> 1) - (1 << 13);
+#define TAB_V   (DESC + 0x1000)         /* descriptor word 2 */
+#define TAB_H   (DESC + 0x4000)         /* and word 3 */
 
-    *i0 = pos >> 14;
-    *phase = MIN(((pos & 0x3fff) + 16) >> 5, 512);
-    return 0;
+/*
+ * A table of eight taps with no symmetry, another one for each salt. The
+ * part reads rows 0 to 256 only: those above hold 512 on every tap.
+ */
+static void make_table(int16_t (*tab)[8], unsigned salt)
+{
+    for (int p = 0; p <= 512; p++) {
+        int sum = 0;
+
+        for (int k = 0; k < 8; k++) {
+            tab[p][k] = p > 256 ? 512 : ((p * (k + 3) + salt * k) % 97) - 40;
+            sum += tab[p][k];
+        }
+        if (p <= 256) {
+            tab[p][3 + salt % 2] += 2048 - sum;
+        }
+    }
 }
 
-static uint8_t ref_tap(const uint8_t *line, int n, int stride, int i0,
-                       unsigned phase)
+static void put_table(QTestState *qts, uint32_t addr, int16_t (*tab)[8])
 {
-    int a = MIN(MAX(i0, 0), n - 1), b = MIN(MAX(i0 + 1, 0), n - 1);
+    uint16_t t[513 * 8];
 
-    return ((2048 - 4 * phase) * line[a * stride] +
-            4 * phase * line[b * stride] + 1024) >> 11;
+    for (int i = 0; i < 513 * 8; i++) {
+        t[i] = cpu_to_le16(tab[i / 8][i % 8] & 0x3fff);
+    }
+    qtest_memwrite(qts, addr, t, sizeof(t));
 }
 
-#define TAB_H   (DESC + 0x1000)
-#define TAB_V   (DESC + 0x4000)
-
-static void resize_case(unsigned sw, unsigned sh, unsigned dw, unsigned dh)
+/* Output o of one line, n pixels stride bytes apart, as an A1N makes it */
+static uint8_t ref_scale(int16_t (*tab)[8], unsigned step, unsigned o,
+                         const uint8_t *line, int n, int stride)
 {
-    QTestState *qts = ipu_init();
-    uint8_t *src = g_malloc(sw * sh * 4), *want = g_malloc(dw * dh * 4);
-    uint8_t *mid = g_malloc(dw * sh * 4), *got = g_malloc(dw * dh * 4);
-    unsigned hs = (sw << 14) / dw, vs = (sh << 14) / dh;
-    uint32_t sc[6] = { 0x10011, hs, vs, 0, 0, 0 };
-    uint32_t fg[7] = { sw << 16 | sh, SRC, 0, sw * 4, INFO(T_ARGB8888, 0),
+    unsigned pos = step * o, row = ((pos & 0x3fff) + 16) >> 5;
+    int i0 = pos >> 14, sum = 1024;
+
+    for (int k = 0; k < 8; k++) {
+        int w = row > 256 ? tab[512 - row][7 - k] : tab[row][k];
+
+        sum += w * line[MIN(MAX(i0 - 3 + k, 0), n - 1) * stride];
+    }
+    sum >>= 11;
+    return sum < 0 ? 0 : sum > 255 ? 255 : sum;
+}
+
+static void resize_job(QTestState *qts, unsigned sw, unsigned sh,
+                       unsigned sstride, unsigned dw, unsigned dh,
+                       unsigned dstride)
+{
+    uint32_t sc[6] = { 0x10011, (sw << 14) / dw, (sh << 14) / dh, 0, 0, 0 };
+    uint32_t fg[7] = { sw << 16 | sh, SRC, 0, sstride, INFO(T_ARGB8888, 0),
                        0, 0 };
-    uint32_t ot[5] = { dw << 16 | dh, DST, 0, dw * 4, INFO(T_ARGB8888, 0) };
+    uint32_t ot[5] = { dw << 16 | dh, DST, 0, dstride, INFO(T_ARGB8888, 0) };
     Desc d;
 
-    for (unsigned i = 0; i < sw * sh * 4; i++) {
-        src[i] = i * 37 + (i >> 3) * 5;
-    }
-    for (unsigned y = 0; y < sh; y++) {
-        for (unsigned x = 0; x < dw; x++) {
-            int i0;
-            unsigned ph;
-
-            ref_scale_pos(hs, x, &i0, &ph);
-            for (int c = 0; c < 4; c++) {
-                mid[(y * dw + x) * 4 + c] =
-                    ref_tap(src + y * sw * 4 + c, sw, 4, i0, ph);
-            }
-        }
-    }
-    for (unsigned y = 0; y < dh; y++) {
-        int i0;
-        unsigned ph;
-
-        ref_scale_pos(vs, y, &i0, &ph);
-        for (unsigned x = 0; x < dw * 4; x++) {
-            want[y * dw * 4 + x] = ref_tap(mid + x, sh, dw * 4, i0, ph);
-        }
-    }
-    qtest_memwrite(qts, SRC, src, sw * sh * 4);
-    put_bilinear_table(qts, TAB_H);
-    put_bilinear_table(qts, TAB_V);
     desc_begin(&d, 4 | 0x30);
-    d.words[2] = TAB_H;
-    d.words[3] = TAB_V;
+    d.words[2] = TAB_V;
+    d.words[3] = TAB_H;
     desc_regs(&d, REG_FG, 7, fg);
     desc_regs(&d, REG_OT, 5, ot);
     desc_regs(&d, 0x1110, 6, sc);
     desc_kick(&d);
     run_job(qts, &d);
+}
+
+static void resize_case(unsigned sw, unsigned sh, unsigned dw, unsigned dh)
+{
+    QTestState *qts = ipu_init();
+    uint8_t *src = g_malloc(sw * sh * 4), *want = g_malloc(dw * dh * 4);
+    uint8_t *mid = g_malloc(sw * dh * 4), *got = g_malloc(dw * dh * 4);
+    unsigned hs = (sw << 14) / dw, vs = (sh << 14) / dh;
+    int16_t th[513][8], tv[513][8];
+
+    make_table(tv, 5);
+    make_table(th, 18);
+    for (unsigned i = 0; i < sw * sh * 4; i++) {
+        src[i] = i * 37 + (i >> 3) * 5;
+    }
+    for (unsigned y = 0; y < dh; y++) {
+        for (unsigned x = 0; x < sw * 4; x++) {
+            mid[y * sw * 4 + x] = ref_scale(tv, vs, y, src + x, sh, sw * 4);
+        }
+        for (unsigned x = 0; x < dw * 4; x++) {
+            want[y * dw * 4 + x] = ref_scale(th, hs, x / 4,
+                                             mid + y * sw * 4 + x % 4, sw, 4);
+        }
+    }
+    qtest_memwrite(qts, SRC, src, sw * sh * 4);
+    put_table(qts, TAB_V, tv);
+    put_table(qts, TAB_H, th);
+    resize_job(qts, sw, sh, sw * 4, dw, dh, dw * 4);
     qtest_memread(qts, DST, got, dw * dh * 4);
-    g_assert(!memcmp(got, want, dw * dh * 4));
+    g_assert_cmpmem(got, dw * dh * 4, want, dw * dh * 4);
     qtest_quit(qts);
     g_free(src);
     g_free(want);
@@ -571,8 +597,103 @@ static void test_resize_odd(void)
     resize_case(40, 30, 23, 11);
 }
 
-/* A half-size resize of two bilinear passes is the mean of 2x2 pixels */
-static void test_resize_mean(void)
+/* Unlike ratios: down one way and up the other */
+static void test_resize_unlike(void)
+{
+    resize_case(48, 10, 16, 37);
+    resize_case(9, 40, 35, 13);
+}
+
+/*
+ * The table libimp makes for a reduction by ratio tenths: a Lanczos curve
+ * over the distance, normalised row by row into one array, so that rows
+ * that share a distance overwrite each other's taps, as on the part
+ */
+static void make_vendor_table(int16_t (*tab)[8], unsigned ratio)
+{
+    static int raw[2049], cf[2049];
+    double scale = MAX(ratio / 10.0, 1.2);
+
+    raw[0] = 1535;
+    for (int n = 1; n <= 2048; n++) {
+        double x = n / (512.0 * scale);
+        double v = 1535.0 * 2 * sin(G_PI * x / 2) * sin(G_PI * x) /
+                   (G_PI * G_PI * x * x);
+
+        raw[n] = v < 0 ? v - 0.5 : v + 0.5;
+    }
+    for (int p = 0; p <= 512; p++) {
+        int s = 0;
+
+        for (int k = -3; k <= 4; k++) {
+            s += raw[abs(k * 512 - p)];
+        }
+        for (int k = -3; k <= 4; k++) {
+            int d = abs(k * 512 - p), v = raw[d] * 2048;
+
+            cf[d] = (v < 0 ? v - s / 2 : v + s / 2) / s;
+        }
+    }
+    for (int p = 0; p <= 512; p++) {
+        for (int k = 0; k < 8; k++) {
+            tab[p][k] = cf[abs((k - 3) * 512 - p)];
+        }
+    }
+}
+
+static uint32_t crc_of(const uint8_t *p, size_t n)
+{
+    uint32_t c = ~0u;
+
+    while (n--) {
+        c ^= *p++;
+        for (int k = 0; k < 8; k++) {
+            c = c >> 1 ^ (c & 1 ? 0xedb88320 : 0);
+        }
+    }
+    return ~c;
+}
+
+/* Four resizes with libimp's tables: the CRCs of their results on an A1N */
+static void test_resize_a1n(void)
+{
+    static const struct {
+        uint16_t sw, sh, dw, dh, dstride;
+        uint32_t bytes;
+        uint8_t ratio;
+        uint32_t crc;
+    } c[] = {
+        { 256, 128, 128, 64, 1024, 256 * 128 * 4, 13, 0x3fcfc081 },
+        { 128, 64, 256, 128, 1024, 256 * 128 * 4, 5, 0x6037c6f5 },
+        { 640, 360, 213, 120, 2560, 640 * 360 * 4, 13, 0x1a52b434 },
+        { 640, 360, 400, 225, 2560, 640 * 360 * 4, 13, 0x0192d81e },
+    };
+    QTestState *qts = ipu_init();
+    size_t n = 640 * 360 * 4;
+    g_autofree uint8_t *px = g_malloc(n);
+    int16_t tab[513][8];
+
+    for (unsigned i = 0; i < n / 4; i++) {
+        stl_le_p(px + i * 4, (uint32_t)(i * 37 & 0xff) << 24 |
+                 (i % 640 & 0xff) << 16 | (i / 640 & 0xff) << 8 | (i * 7 & 0xff));
+    }
+    qtest_memwrite(qts, SRC, px, n);
+    for (unsigned i = 0; i < ARRAY_SIZE(c); i++) {
+        make_vendor_table(tab, c[i].ratio);
+        put_table(qts, TAB_V, tab);
+        put_table(qts, TAB_H, tab);
+        qtest_memset(qts, DST, 0, c[i].bytes);
+        resize_job(qts, c[i].sw, c[i].sh, c[i].sw * 4, c[i].dw, c[i].dh,
+                   c[i].dstride);
+        qtest_memread(qts, DST, px, c[i].bytes);
+        g_assert_cmphex(crc_of(px, c[i].bytes), ==, c[i].crc);
+        ipu_ack(qts);
+    }
+    qtest_quit(qts);
+}
+
+/* Two bilinear passes at half the size read every second pixel as it is */
+static void test_resize_every_second(void)
 {
     QTestState *qts = ipu_init();
     uint8_t src[8 * 4 * 4], got[4 * 2 * 4];
@@ -599,14 +720,8 @@ static void test_resize_mean(void)
     for (int y = 0; y < 2; y++) {
         for (int x = 0; x < 4; x++) {
             for (int c = 0; c < 4; c++) {
-                int a = src[(2 * y * 8 + 2 * x) * 4 + c];
-                int b = src[(2 * y * 8 + 2 * x + 1) * 4 + c];
-                int e = src[((2 * y + 1) * 8 + 2 * x) * 4 + c];
-                int f = src[((2 * y + 1) * 8 + 2 * x + 1) * 4 + c];
-                int top = (a + b + 1) >> 1, bot = (e + f + 1) >> 1;
-
                 g_assert_cmpint(got[(y * 4 + x) * 4 + c], ==,
-                                (top + bot + 1) >> 1);
+                                src[(2 * y * 8 + 2 * x) * 4 + c]);
             }
         }
     }
@@ -1497,10 +1612,12 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic/a1-ipu/mirror", test_mirror);
     qtest_add_func("ingenic/a1-ipu/clip-inside", test_clip_inside);
     qtest_add_func("ingenic/a1-ipu/clip-outside", test_clip_outside);
-    qtest_add_func("ingenic/a1-ipu/resize-mean", test_resize_mean);
+    qtest_add_func("ingenic/a1-ipu/resize-every-second", test_resize_every_second);
     qtest_add_func("ingenic/a1-ipu/resize-half", test_resize_half);
     qtest_add_func("ingenic/a1-ipu/resize-up", test_resize_up);
     qtest_add_func("ingenic/a1-ipu/resize-odd", test_resize_odd);
+    qtest_add_func("ingenic/a1-ipu/resize-unlike", test_resize_unlike);
+    qtest_add_func("ingenic/a1-ipu/resize-a1n", test_resize_a1n);
     qtest_add_func("ingenic/a1-ipu/csc-nv12-rgb", test_csc_nv12_rgb);
     qtest_add_func("ingenic/a1-ipu/csc-rgb-nv12", test_csc_rgb_nv12);
     qtest_add_func("ingenic/a1-ipu/blend-over", test_blend_over);
