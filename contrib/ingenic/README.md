@@ -2080,7 +2080,8 @@ of the T30, T31, T32, T32 Pro, T40 and T41 (the T33 has none), so the SDK's `aud
 `libimp` record and play at the rate the driver sets: the codec's rate on
 the T series, 1/256 of the CPM's I2S0 clocks on the A1, whose AIC is the
 I2S master. The A1's AIC1 feeds HDMI (`hdmi_audio.ko` enables it with no
-codec on its pins) at 1/256 of the CPM's I2S1 clock: its frames go to the
+codec on its pins) at the CPM's I2S1 clock over 64 times I2SDIV's DV, which
+is 4 at reset: its frames go to the
 HDMI transmitter's audio sink, which counts them while the transmitter's
 audio path is enabled (HDMI mode, locked PHY, audio clock on, an I2S input
 enabled in AUD_CONF0) and plays nothing. The counts are QOM properties of
@@ -2120,8 +2121,9 @@ SDK's modes), from `xres` and `yres` (1920 by 1080) or a file:
 `qom-set /machine/soc/hdmi connected false` (or `true`): the HPD pin
 follows and the driver's hot-plug thread sees it. The transmitter itself
 sees the monitor only with PB31 on its function 1, as on an A1N (`vo.ko` has
-the pin as a GPIO): PHY_STAT0 (+0xc010) bit 1. +0x410 latches the PHY's
-events, and its lock and receiver senses as it powers up.
+the pin as a GPIO): PHY_STAT0 (+0xc010) bit 1. Its bits 7:4 are the
+receiver senses, 0xf3 in all with the PHY locked and the pin on function 1.
++0x410 latches the PHY's events, and its lock and senses as it powers up.
 
 The A1's video display engine (`ingenic-a1-vde`, 0x13300000, IRQ 20) runs
 frames at the rate of the timing the driver programs (the standard modes'
@@ -2130,9 +2132,9 @@ interrupts in an A1N's order (mixer done 150 us before the frame's end, bits
 28 to 31 134 us before it, DSC done and the latch at it, bits 24 to 27 at
 the first active line after it, none at half a frame). What its
 mixer shows is a QEMU graphic console of its own, composed when the display
-asks: the background, the V0 and V1 NV12 windows, the G layer (`fb.ko`'s
-framebuffer, any of the 24 ARGB orders, with global or pixel alpha and the
-colour key) and the M layer (the mouse cursor). `-display gtk` or `vnc`
+asks: from the bottom to the top the background, the V0 and V1 NV12 windows,
+the G layer (`fb.ko`'s framebuffer, any of the 24 ARGB orders) and the M
+layer (the mouse cursor). `-display gtk` or `vnc`
 shows it as the second console (the first is the BT output's), and the
 monitor takes it by name:
 
@@ -2140,7 +2142,24 @@ monitor takes it by name:
 (qemu) screendump /tmp/a1.ppm vde
 ```
 
-Scaling and crop, the BCSH and sharpening stages and the test pattern are
+What an A1N does and a driver has to know, all measured on one and modelled:
+
+- While frames run, a write to a layer's or the mixer's register shows after
+  the frame's end that finds its group's bit in TOP_SHADOW_SET0/1 set.
+  TOP_LAYER_EN, MIXER_ENABLE and the windows' words read back what was
+  latched: two changes by read, change and write in one frame lose the first.
+- The alpha of G and M is straight and inverted: 0 is opaque, 255 not there.
+  0x202bc gives the two values of a one-bit alpha.
+- The colour key compares R, G, B and alpha under masks. The reset values are
+  a key on black with alpha 0; off is keys of 255 and masks of 0.
+- V0 zooms a crop of its canvas (0x2000c) up to the screen with MIXER_ENABLE
+  bit 8 and the driver's four-tap tables. Beyond 8 times on an axis the engine stands still: the
+  latch never comes, the picture stays, and INTP1 bit 0 (underflow) rises at
+  each frame's end. An A1N needs its power switched then; here a reset of the
+  machine helps too.
+- M's address loses bits 2:0, and a negative position is off the screen.
+
+The output scaler, the BCSH and sharpening stages and the test pattern are
 not modelled.
 
 The VDE, DSC, mixer and CSC sit behind CPM CLKGR0 bit 28 (gate_vde), shut
@@ -2153,8 +2172,7 @@ BT.709 matrix, DSC's 2200 by 1125 timing) and keeps the bits it keeps
 0xf1ffffff, the matrix 0x3fff3fff). TOP_LAYER_EN keeps nothing until
 TOP_MODULE_EN is on. The HDMI status words (+0x400 to +0x414) and the PHY
 read 0 with no monitor, and its mask and DDC words reset to the A1N's.
-These were measured with the output not started; the colour key's enable
-bit is not known, so a key whose ranges are both 0 hides nothing.
+These were measured with the output not started.
 
 The VGA output's DAC (`ingenic-a1-vdac`, 0x10076000) reads 0 and keeps no
 write: that is what an A1N shows with the VO running (0x10076200 to
@@ -2696,12 +2714,15 @@ descriptor or 0xffffffff, two scaler tables) and register writes in
 registers from 0x1040, and a write of 1 to 0x1010 runs the job. The chain's
 end sets STATUS bit 0 and raises the interrupt; +0x24 and +0x1018 clear
 the status bits, and a job the model does not run sets bit 2 of +0x1014.
-A job takes 2 ns a pixel of virtual time. Surfaces are in bytes of stride;
-a negative FG stride reads the rows bottom up (libimp's overturn), OT bit 28
-turns each row round (mirror), a constant FG (bit 25, the colour in INFO3)
-fills, and the CLIP box keeps what it holds or all but that. libimp's copy,
-fill, overturn, mirror and clip jobs on ARGB1555 pictures come out byte for
-byte.
+A job takes the longer of 1.67 ns a pixel out and 1.11 ns a pixel in, of
+virtual time. Surfaces are in bytes of stride; a negative FG stride goes up
+from the address given, the last row's (libimp's overturn), OT bit 28 turns
+each row round (mirror), OT bit 26 copies the bytes as they are, a constant
+FG (bit 25, the colour in INFO3) fills, and the CLIP box keeps what it holds
+or all but that. +0x5c counts the descriptors a chain has done. A chain that
+loops never ends, as on the part, until +0x40; a job with a size over 4096
+fails. libimp's copy, fill, resize, mirror, overturn and NV12 to ARGB jobs
+give the CRCs measured on an A1N; its blend (source over) does not yet.
 
 Scaling and conversion work on 8-bit A, R, G, B pixels (the chroma of the
 NV12 types repeated over each block): the packed types 0 to 7 (RGB888,
@@ -2709,10 +2730,11 @@ RGB565, RGB555, RGB444, ARGB8888, ARGB8565, ARGB1555, ARGB4444) in the
 channel orders 0 (ARGB), 5 (ABGR), 8 (RGBA) and 13 (BGRA), and NV12, NV21,
 NV16 and NV61. The scaler is two passes of the 513-phase, eight-tap
 tables libimp builds with a Lanczos curve (14-bit signed taps summing to
-2048), horizontal from the descriptor's first table and vertical from its
-second, the source position of output n being step * n + step / 2 - half a
-pixel, the step (source << 14) / destination; the rounding, the origin and
-the phase's last bit are the model's, not measured. The colour conversion is
+2048), first vertical with the descriptor's first table, then horizontal with
+its second, each rounded to 8 bits. Output n lies at step * n, with no half
+pixel, the step being (source << 14) / destination; the phases above 256 are
+those below turned round. The alpha of a conversion is FG's by INFO2 bits 9:8
+(0 none, 1 the pixel's, 0 for a type that has none). The colour conversion is
 the 3 x 3 matrix at +0x10d4 (14-bit, 10 fraction bits) on the three
 channels, libimp's default BT.709 full range included.
 
