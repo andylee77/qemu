@@ -26,22 +26,61 @@
  * of DSC 0x30038, 42 at 1080p60, 622 us) after it. Nothing comes at half a
  * frame. The two early steps are taken as fixed times in every mode (their
  * 10.125 and 9.04 lines are no whole line count); the late one as lines of
- * the programmed timing.
+ * the programmed timing. A stalled engine (below) still raises bits 1 to 3,
+ * without the latch, and with them INTP1 bit 0 (underflow), and none of the
+ * two early steps.
  *
- * What the console shows, composed when the display asks: the background
- * (0x20008, YUV), the V0 layer (TOP_LAYER_EN 0x44 bit 0; 36 windows from
- * 0xf0, 0x20 apart), V1 (bit 4; 2 windows from 0x590), G (bit 8, the
- * framebuffer: format 0x624, address 0x63c, stride 0x640) and M (bit 12,
- * the cursor: 0x5e0 format, 0x5e4 address, 0x5e8 stride, 0x5ec position,
- * 0x5f0 size), in that order. A window is NV12, NV21, NV16 or NV61 (0x80 and
+ * What the engine shows is what a latch gave it. While frames run, a write
+ * to a register of the layers or the mixer waits for a frame's end that finds
+ * the bit of its group in TOP_SHADOW_SET0/1 set: SET0 bits 16 to 31 and SET1
+ * bits 0 to 19 for the windows of V0, SET0 bits 8 and 9 for those of V1, and
+ * bit 0 or bit 4 for all others: the vendor's driver sets bit 4 for G and
+ * TOP_LAYER_EN, another one bit 0, and an A1N takes either. TOP_LAYER_EN,
+ * MIXER_ENABLE (0x20004) and the windows' words read back what was latched,
+ * not what was written last (measured); all others here what was written.
+ *
+ * The console, composed when the display asks, has the background (0x20008,
+ * YUV), and over it V0 (TOP_LAYER_EN 0x44 bit 0; 36 windows from 0xf0, 0x20
+ * apart), V1 (bit 4; 2 windows from 0x590), G (bit 8, the framebuffer: format
+ * 0x624, address 0x63c, stride 0x640) and M (bit 12, the cursor: 0x5e0
+ * format, 0x5e4 address, 0x5e8 stride, 0x5ec position, 0x5f0 size), each over
+ * the one before (measured). A window is NV12, NV21, NV16 or NV61 (0x80 and
  * 0x580 bits 2:0, 0, 4, 1, 5; V0 keeps no more of the low byte, so SDK's
  * 0x20 and 0x24 read back as 0 and 4) at the screen position and size
  * its registers give; YUV goes to RGB by the mixer's matrix (0x202a0 on)
- * and offsets (0x202b4). G and M are one of 24 ARGB orders, over what is
- * below by the global alpha (0x202c0 bits 15:8 for G, 0x202c8 7:0 for M; 0
- * is opaque), the pixel's alpha (one alpha bit picks alpha0 or alpha1,
- * 0x202bc) or both, as bits 17:16 of 0x202d4 (0x202e0) say (0, 1, 2), and
- * hidden where the colour key (0x202c0 to 0x202d8) matches.
+ * and offsets (0x202b4).
+ *
+ * V0 is a canvas: its windows lie on it, cut at the area 0x84 (end << 16 |
+ * start of the columns) and 0x88 (of the rows). With MIXER_ENABLE bit 8 a
+ * crop of it (0x2000c its size, 0x20010 its start) is zoomed to the size of
+ * the screen (0x20014 has to be that size). Without it the canvas is the
+ * screen, whatever crop and zoom size say, unless v0-size-check is on (see
+ * vde_v0_sizes_fit()).
+ * The zoom goes up only, by up to 8 on each axis, by the ratios in 0x20018
+ * (crop / screen in 14 bits, columns above rows), through a table of 257
+ * positions up to half a pixel and four 13-bit taps that sum to 2048, which
+ * 0x20030 (rows) and 0x20034 (columns) take two words a position, bit 31
+ * going back to the first; positions beyond the half are those before it
+ * turned round. Position and rounding are the IPU's, whose scaler this is
+ * like: an A1N's zoom was seen by its edges only.
+ *
+ * A zoom by more than 8 stalls the engine: no latch comes, the picture stays
+ * and nothing but the power brings an A1N back, TOP_RST does not. Here the
+ * machine's reset does, for want of a power switch in the guest's reach.
+ *
+ * G and M are one of 24 ARGB orders. Their alpha is straight and inverted:
+ * a pixel gives (255 - a) / 255 of itself and leaves a / 255 of what is
+ * below, 0 is opaque (measured). Bits 17:16 of 0x202d4 (G) and 0x202e0 (M)
+ * choose it: 0 the global one (0x202c0 bits 15:8 for G, 0x202c8 7:0 for
+ * M), 1 the pixel's, 2 the pixel's times the global one, 3 none, opaque. A
+ * one-bit alpha picks one of two values (0x202bc, alpha0 below alpha1, G's
+ * half below M's). The colour key (0x202c0, c4, d0, d4, d8 for G and c8, cc,
+ * dc, e0, e4 for M) compares R, G, B and alpha, each under its mask, with a
+ * range: a pixel in all four is not there. It is off with keys of 255 and
+ * masks of 0; the reset values, which a boot loader leaves, are a key on
+ * black with alpha 0 (all measured, but that the two copies of a key are a
+ * range's ends). M's address has no bits 2:0, and M is cut at the right and
+ * lower edge; a position is unsigned, so a negative one is off the screen.
  *
  * With CPM CLKGR0 bit 28 (gate_vde) set the whole window, DSC and the mixer
  * included, reads 0 and takes no write, as an A1N's does. Open, it reads
@@ -55,9 +94,9 @@
  * nothing until TOP_MODULE_EN's bit 0 is set. +0x800 to +0x84c mirror the
  * active configuration and are read-only.
  *
- * Not modelled: scaling and crop (0x20000 zoom-in and scaler), the BCSH
- * (brightness, contrast, saturation, hue) and sharpening stages,
- * the colour key's other modes, DMA descriptors, the VGA and TFT pins.
+ * Not modelled: the output scaler (0x20300), the BCSH (brightness, contrast,
+ * saturation, hue) and sharpening stages, underflows by load or by a slow
+ * work clock, DMA descriptors, the VGA and TFT pins.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -87,7 +126,12 @@
 #define V_LAYER_EN      0x044
 #define V_GATE_REG      0x30    /* CPM CLKGR0 */
 #define V_GATE_VDE      (1u << 28)
+#define V_V0_SIZE       0x050
 #define V_V0_FMT        0x080
+#define V_V0_AREA_X     0x084
+#define V_V0_AREA_Y     0x088
+#define V_V0_WIN        0x0f0
+#define V_V1_WIN        0x590
 #define V_MIRROR        0x800
 #define V_MIRROR_END    0x850
 #define V_V1_FMT        0x580
@@ -97,7 +141,19 @@
 #define V_M_FMT         0x5e0
 #define V_STOP_ON       0x10000
 #define V_STOP_STATE    0x1000c
+#define V_MIXER         0x20000
+#define V_MIXER_EN      0x20004
+#define MIXER_ZOOM      (1 << 8)
 #define V_BG0           0x20008
+#define V_CROP_SIZE     0x2000c
+#define V_CROP_START    0x20010
+#define V_ZOOM_SIZE     0x20014
+#define V_ZOOM_RATIO    0x20018
+#define V_ZOOM_RAM_V    0x20030
+#define V_ZOOM_RAM_H    0x20034
+#define ZOOM_RAM_FIRST  (1u << 31)
+#define ZOOM_MAX        8
+#define VDE_MAX_DIM     4096
 #define V_CSC           0x202a0
 #define V_CSC_OFFSET    0x202b4
 #define V_G_PARA0       0x202c0
@@ -118,6 +174,11 @@
 #define INT0_FRAME_END  0xe             /* DSC done, bit 2, HDMI start */
 #define INT0_EARLY      0xf0000000
 #define INT0_LATE       0x0f000000
+#define INT1_UNDERFLOW  (1 << 0)
+
+#define SHADOW_OTHER    (1 << 0 | 1 << 4)
+#define SHADOW_V1(k)    (1 << (8 + (k)))
+#define SHADOW_V0_LOW   16              /* SET0's bit of V0's window 0 */
 
 /* Measured at 1080p60 */
 #define MIXER_LEAD_NS   150000
@@ -148,6 +209,7 @@ static const struct {
 } vde_regs[] = {
     { 0x00000, 0x20210731, 0x0 }, { 0x00004, 0x11111111, 0x0 },
     { 0x00040, 0x0, 0x1 }, { 0x00044, 0x0, 0x00011111 },
+    { 0x00048, 0x0, 0x0 },
     { 0x00050, 0x04380780, ~0u }, { 0x00054, 0x04380780, ~0u },
     { 0x00058, 0x04380780, ~0u }, { 0x0005c, 0x00200020, ~0u },
     { 0x00080, 0x00200001, 0xffff0007 }, { 0x00084, 0x07800000, ~0u },
@@ -329,6 +391,48 @@ static uint32_t vde_reg(IngenicA1VdeState *s, uint32_t off)
     return s->regs[off / 4];
 }
 
+/* A layer's or the mixer's register as the last latch left it */
+static uint32_t *vde_live(IngenicA1VdeState *s, uint32_t off)
+{
+    return off < V_MIXER ? &s->live_top[off / 4] :
+                           &s->live_mixer[(off - V_MIXER) / 4];
+}
+
+static bool vde_latched(uint32_t off)
+{
+    return (off >= V_MODULE_EN && off < sizeof_field(IngenicA1VdeState,
+                                                     live_top)) ||
+           (off >= V_MIXER && off < V_MIXER +
+            sizeof_field(IngenicA1VdeState, live_mixer));
+}
+
+/* The bits of SET1:SET0 any of which latches a register */
+static uint64_t vde_group(uint32_t off)
+{
+    if (off >= V_V0_WIN && off < V_V0_WIN + 36 * 0x20) {
+        return 1ull << (SHADOW_V0_LOW + (off - V_V0_WIN) / 0x20);
+    } else if (off >= V_V1_WIN && off < V_V1_WIN + 2 * 0x20) {
+        return SHADOW_V1((off - V_V1_WIN) / 0x20);
+    }
+    return SHADOW_OTHER;
+}
+
+/* Take over the registers of the groups */
+static void vde_latch(IngenicA1VdeState *s, uint64_t groups)
+{
+    if (!groups) {
+        return;
+    }
+    for (uint32_t off = V_MODULE_EN; off < sizeof(s->live_top); off += 4) {
+        if (groups & vde_group(off)) {
+            *vde_live(s, off) = vde_reg(s, off);
+        }
+    }
+    if (groups & SHADOW_OTHER) {
+        memcpy(s->live_mixer, &s->regs[V_MIXER / 4], sizeof(s->live_mixer));
+    }
+}
+
 static void vde_update_irq(IngenicA1VdeState *s)
 {
     bool on = false;
@@ -401,10 +505,21 @@ static int64_t vde_late_ns(IngenicA1VdeState *s)
 }
 
 /* A status bit sets only where its enable is set when the event comes */
-static void vde_raise(IngenicA1VdeState *s, uint32_t bits)
+static void vde_raise(IngenicA1VdeState *s, int n, uint32_t bits)
 {
-    s->intp[0] |= bits & vde_reg(s, V_INTP_EN(0));
+    s->intp[n] |= bits & vde_reg(s, V_INTP_EN(n));
     vde_update_irq(s);
+}
+
+/* The zoom is on and its crop is smaller than an eighth of the screen */
+static bool vde_zoom_stalls(IngenicA1VdeState *s)
+{
+    uint32_t screen = vde_reg(s, V_DSC_SIZE);
+    uint32_t crop = *vde_live(s, V_CROP_SIZE);
+
+    return (*vde_live(s, V_MIXER_EN) & MIXER_ZOOM) &&
+           ((crop & 0xffff) * ZOOM_MAX < (screen & 0xffff) ||
+            (crop >> 16) * ZOOM_MAX < screen >> 16);
 }
 
 static void vde_frame_end(void *opaque)
@@ -412,9 +527,20 @@ static void vde_frame_end(void *opaque)
     IngenicA1VdeState *s = opaque;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-    s->regs[V_SHADOW0 / 4] = 0;
-    s->regs[V_SHADOW1 / 4] = 0;
-    vde_raise(s, INT0_FRAME_END);
+    if (!s->stalled) {
+        vde_latch(s, vde_reg(s, V_SHADOW0) |
+                     (uint64_t)vde_reg(s, V_SHADOW1) << 32);
+        s->regs[V_SHADOW0 / 4] = 0;
+        s->regs[V_SHADOW1 / 4] = 0;
+        s->stalled = vde_zoom_stalls(s);
+        if (s->stalled) {
+            qemu_log_mask(LOG_GUEST_ERROR, "ingenic-a1-vde: a zoom of V0 by "
+                          "more than %d: the engine stands still\n", ZOOM_MAX);
+        }
+    } else {
+        vde_raise(s, 1, INT1_UNDERFLOW);
+    }
+    vde_raise(s, 0, INT0_FRAME_END);
     timer_mod(s->late, MAX(s->frame_due + vde_late_ns(s), now));
     if (vde_running(s)) {
         vde_arm(s, now, s->frame_due);
@@ -423,12 +549,20 @@ static void vde_frame_end(void *opaque)
 
 static void vde_mixer(void *opaque)
 {
-    vde_raise(opaque, INT0_MIXER_DONE);
+    IngenicA1VdeState *s = opaque;
+
+    if (!s->stalled) {
+        vde_raise(s, 0, INT0_MIXER_DONE);
+    }
 }
 
 static void vde_early(void *opaque)
 {
-    vde_raise(opaque, INT0_EARLY);
+    IngenicA1VdeState *s = opaque;
+
+    if (!s->stalled) {
+        vde_raise(s, 0, INT0_EARLY);
+    }
 }
 
 /* The half-frame timer of the first stream version: never armed now */
@@ -438,7 +572,7 @@ static void vde_half_unused(void *opaque)
 
 static void vde_late(void *opaque)
 {
-    vde_raise(opaque, INT0_LATE);
+    vde_raise(opaque, 0, INT0_LATE);
 }
 
 /* Start or stop the frames after a register changed */
@@ -451,10 +585,29 @@ static void vde_sched(IngenicA1VdeState *s)
             vde_arm(s, now, now);
         }
     } else {
+        vde_latch(s, ~0ull);
         timer_del(s->frame);
         timer_del(s->mixer);
         timer_del(s->early);
         timer_del(s->late);
+    }
+}
+
+/*
+ * A word of a zoom table: two taps, the lower first. The part takes none
+ * with the module off (a driver that wrote them so saw the engine stall).
+ */
+static void vde_zoom_ram(IngenicA1VdeState *s, int axis, uint32_t v)
+{
+    if (!(vde_reg(s, V_MODULE_EN) & 1)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "ingenic-a1-vde: zoom table written "
+                      "with the module off\n");
+        return;
+    }
+    if (v & ZOOM_RAM_FIRST) {
+        s->zoom_at[axis] = 0;
+    } else if (s->zoom_at[axis] < INGENIC_A1_VDE_ZOOM_WORDS) {
+        s->zoom_ram[axis][s->zoom_at[axis]++] = v;
     }
 }
 
@@ -470,6 +623,10 @@ static uint64_t vde_read4(void *opaque, hwaddr off)
     }
     if (off >= 0x60028 && off <= 0x60068 && (off & 0xf) == 8) {
         return s->intp[(off - 0x60028) / 0x10];
+    }
+    if (off == V_LAYER_EN || off == V_MIXER_EN ||
+        (vde_latched(off) && vde_group(off) != SHADOW_OTHER)) {
+        return *vde_live(s, off);
     }
     return s->regs[off / 4];
 }
@@ -503,6 +660,10 @@ static void vde_write4(void *opaque, hwaddr off, uint64_t v)
     if (off == V_LAYER_EN && !(vde_reg(s, V_MODULE_EN) & 1)) {
         return;
     }
+    if (off == V_ZOOM_RAM_V || off == V_ZOOM_RAM_H) {
+        vde_zoom_ram(s, off == V_ZOOM_RAM_H, v);
+        return;
+    }
     v &= vde_keep(off);
     if (!vde_keep(off)) {
         return;
@@ -517,6 +678,10 @@ static void vde_write4(void *opaque, hwaddr off, uint64_t v)
         s->regs[V_SHADOW1 / 4] = 0;
     }
     s->regs[off / 4] = v;
+    if (vde_latched(off) && !vde_running(s)) {
+        /* no frame's end to wait for */
+        *vde_live(s, off) = v;
+    }
     if (off == V_MODULE_EN || off == V_DSC_ENABLE || off == V_DSC_SIZE ||
         off == V_DSC_TOTAL) {
         vde_sched(s);
@@ -557,12 +722,12 @@ typedef struct VdeCsc {
 static void vde_load_csc(IngenicA1VdeState *s, VdeCsc *c)
 {
     for (int i = 0; i < 9; i++) {
-        uint32_t r = vde_reg(s, V_CSC + (i / 2) * 4);
+        uint32_t r = *vde_live(s, V_CSC + (i / 2) * 4);
 
         c->m[i] = sextract32(i & 1 ? r >> 16 : r, 0, 14);
     }
-    c->yoff = vde_reg(s, V_CSC_OFFSET) & 0xff;
-    c->coff = vde_reg(s, V_CSC_OFFSET) >> 8 & 0xff;
+    c->yoff = *vde_live(s, V_CSC_OFFSET) & 0xff;
+    c->coff = *vde_live(s, V_CSC_OFFSET) >> 8 & 0xff;
 }
 
 static uint32_t vde_yuv(const VdeCsc *c, int y, int u, int v)
@@ -578,167 +743,352 @@ static uint32_t vde_yuv(const VdeCsc *c, int y, int u, int v)
     return rgb[0] << 16 | rgb[1] << 8 | rgb[2];
 }
 
-static void vde_video_window(IngenicA1VdeState *s, const VdeCsc *c,
-                             uint32_t fmt, uint32_t start, uint32_t size,
-                             uint32_t ya, uint32_t ys, uint32_t uva,
-                             uint32_t uvs, uint32_t *dst, int w, int h,
-                             int stride)
+/* The pixels [from, to) of an NV12 row as RGB: a pair shares its chroma */
+static void vde_yuv_row(const VdeCsc *c, const uint8_t *yl, const uint8_t *uvl,
+                        bool swap, int from, int to, uint32_t *d)
 {
-    int x0 = start & 0xffff, y0 = start >> 16;
-    int ww = size & 0xffff, wh = size >> 16;
+    int32_t part[3] = { 0 };
+
+    for (int i = from; i < to; i++) {
+        int32_t yy = yl[i] - c->yoff;
+        uint32_t rgb = 0;
+
+        if (i == from || !(i & 1)) {
+            int32_t uu = uvl[(i & ~1) + swap] - c->coff;
+            int32_t vv = uvl[(i & ~1) + !swap] - c->coff;
+
+            for (int k = 0; k < 3; k++) {
+                part[k] = c->m[k * 3 + 1] * uu + c->m[k * 3 + 2] * vv;
+            }
+        }
+        for (int k = 0; k < 3; k++) {
+            int32_t v = (c->m[k * 3] * yy + part[k]) >> 10;
+
+            rgb = rgb << 8 | MIN(MAX(v, 0), 255);
+        }
+        d[i] = rgb;
+    }
+}
+
+/* A window of a video layer: its place, its size and where its picture is */
+typedef struct VdeWindow {
+    int x, y, w, h;
+    uint32_t ya, ys, uva, uvs;
+} VdeWindow;
+
+/*
+ * A window's rows onto dst, w x h pixels, in the columns x0 to x1 and the
+ * rows y0 to y1: as RGB by the matrix c, or with none as V, U and Y in bits
+ * 23:16, 15:8 and 7:0
+ */
+static void vde_video_window(const VdeCsc *c, uint32_t fmt,
+                             const VdeWindow *win, uint32_t *dst, int stride,
+                             int x0, int y0, int x1, int y1)
+{
     /* NV12 0, NV16 1, NV21 4, NV61 5: bit 2 swaps U and V, bit 0 is 4:2:2 */
     bool swap = fmt & 4;
     int vshift = fmt & 1 ? 0 : 1;
+    int left = MAX(x0, win->x), right = MIN(x1, win->x + win->w);
+    int first = MAX(y0, win->y), last = MIN(y1, win->y + win->h);
+    int len = ROUND_UP(right - win->x, 2);
     g_autofree uint8_t *yl = NULL, *uvl = NULL;
 
-    if (!ww || !wh || !ya || !uva || x0 >= w || y0 >= h) {
+    if (!win->ya || !win->uva || left >= right || first >= last) {
         return;
     }
-    ww = MIN(ww, w - x0);
-    wh = MIN(wh, h - y0);
-    yl = g_malloc(ww + 2);
-    uvl = g_malloc(ww + 2);
-    for (int j = 0; j < wh; j++) {
-        uint32_t *d = dst + (y0 + j) * stride + x0;
+    yl = g_malloc(len);
+    uvl = g_malloc(len);
+    for (int y = first; y < last; y++) {
+        uint32_t *d = dst + (size_t)y * stride;
+        int j = y - win->y;
 
-        dma_memory_read(&address_space_memory, (ya & 0x1fffffff) +
-                        (hwaddr)j * ys, yl, ww, MEMTXATTRS_UNSPECIFIED);
-        dma_memory_read(&address_space_memory, (uva & 0x1fffffff) +
-                        (hwaddr)(j >> vshift) * uvs, uvl, ww,
+        dma_memory_read(&address_space_memory, (win->ya & 0x1fffffff) +
+                        (hwaddr)j * win->ys, yl, len, MEMTXATTRS_UNSPECIFIED);
+        dma_memory_read(&address_space_memory, (win->uva & 0x1fffffff) +
+                        (hwaddr)(j >> vshift) * win->uvs, uvl, len,
                         MEMTXATTRS_UNSPECIFIED);
-        for (int i = 0; i < ww; i++) {
-            int u = uvl[i & ~1], v = uvl[i | 1];
+        if (c) {
+            vde_yuv_row(c, yl, uvl, swap, left - win->x, right - win->x,
+                        d + win->x);
+            continue;
+        }
+        for (int x = left; x < right; x++) {
+            int i = x - win->x;
 
-            d[i] = vde_yuv(c, yl[i], swap ? v : u, swap ? u : v);
+            d[x] = uvl[(i & ~1) + !swap] << 16 | uvl[(i & ~1) + swap] << 8 |
+                   yl[i];
         }
     }
 }
 
-/* One pixel of a G or M format: RGB, and its alpha (255 with none) */
-static uint32_t vde_pixel(uint32_t fmt, const uint8_t *p, unsigned *alpha)
+/*
+ * Under one driver an A1N showed nothing of V0, the zoom off, until 0x20014
+ * was the screen's size and 0x2000c that in 0x50. The vendor's driver never
+ * writes 0x2000c and 0x20014: they read 640x480 on an A1N with V0 on at
+ * 1920x1080, and its video shows. What else decides is not known, so this
+ * is only for v0-size-check.
+ */
+static bool vde_v0_sizes_fit(IngenicA1VdeState *s)
+{
+    return *vde_live(s, V_ZOOM_SIZE) == vde_reg(s, V_DSC_SIZE) &&
+           *vde_live(s, V_V0_SIZE) == *vde_live(s, V_CROP_SIZE);
+}
+
+static void vde_v0_windows(IngenicA1VdeState *s, const VdeCsc *c,
+                           uint32_t *dst, int stride, int w, int h)
+{
+    uint32_t ax = *vde_live(s, V_V0_AREA_X), ay = *vde_live(s, V_V0_AREA_Y);
+
+    for (int k = 0; k < 36; k++) {
+        const uint32_t *r = vde_live(s, V_V0_WIN + k * 0x20);
+        VdeWindow win = {
+            .x = r[0] & 0xffff, .y = r[0] >> 16,
+            .w = r[1] & 0xffff, .h = r[1] >> 16,
+            .ya = r[2], .ys = r[3], .uva = r[4], .uvs = r[5],
+        };
+
+        vde_video_window(c, *vde_live(s, V_V0_FMT), &win, dst, stride,
+                         ax & 0xffff, ay & 0xffff, MIN(ax >> 16, w),
+                         MIN(ay >> 16, h));
+    }
+}
+
+/* A tap of the zoom's table for a position up to half a pixel */
+static int vde_tap(const uint32_t *ram, unsigned pos, unsigned k)
+{
+    return sextract32(ram[pos * 2 + k / 2], 16 * (k & 1), 13);
+}
+
+/* For each of n outputs the four pixels it takes, of n_in, and their taps */
+static void vde_zoom_taps(const uint32_t *ram, uint32_t step, int n, int n_in,
+                          int32_t (*at)[4], int32_t (*tap)[4])
+{
+    for (int o = 0; o < n; o++) {
+        uint32_t pos = step * o, i = pos >> 14;
+        unsigned row = ((pos & 0x3fff) + 16) >> 5;
+        bool turned = row > 256;
+
+        for (int k = 0; k < 4; k++) {
+            at[o][k] = MIN(MAX((int)i - 1 + k, 0), n_in - 1);
+            tap[o][k] = turned ? vde_tap(ram, 512 - row, 3 - k) :
+                                 vde_tap(ram, row, k);
+        }
+    }
+}
+
+static inline uint32_t vde_zoom_sum(const uint32_t p[4], const int32_t tap[4])
+{
+    uint32_t r = 0;
+
+    for (int sh = 0; sh < 24; sh += 8) {
+        int v = 1024;
+
+        for (int k = 0; k < 4; k++) {
+            v += tap[k] * (int)(p[k] >> sh & 0xff);
+        }
+        r |= MIN(MAX(v >> 11, 0), 255) << sh;
+    }
+    return r;
+}
+
+/* V0's canvas, its crop and the zoom of that to the w x h of the screen */
+static void vde_v0_zoom(IngenicA1VdeState *s, const VdeCsc *c, uint32_t bg,
+                        uint32_t *out, int stride, int w, int h)
+{
+    uint32_t crop = *vde_live(s, V_CROP_SIZE);
+    uint32_t start = *vde_live(s, V_CROP_START);
+    uint32_t ratio = *vde_live(s, V_ZOOM_RATIO);
+    int cw = crop & 0xffff, ch = crop >> 16;
+    int cx = start & 0xffff, cy = start >> 16;
+    g_autofree uint32_t *canvas = NULL, *row = NULL;
+    g_autofree int32_t (*ax)[4] = NULL, (*tx)[4] = NULL;
+    g_autofree int32_t (*ay)[4] = NULL, (*ty)[4] = NULL;
+
+    /* larger than the screen it does not go down; not the layer's: nothing */
+    if (!cw || !ch || cw > w || ch > h || *vde_live(s, V_V0_SIZE) != crop ||
+        *vde_live(s, V_ZOOM_SIZE) != vde_reg(s, V_DSC_SIZE) ||
+        cx + cw > w || cy + ch > h) {
+        qemu_log_mask(LOG_GUEST_ERROR, "ingenic-a1-vde: zoom of V0 from "
+                      "0x%08x at 0x%08x, layer 0x%08x\n", crop, start,
+                      *vde_live(s, V_V0_SIZE));
+        return;
+    }
+    canvas = g_new(uint32_t, (size_t)w * h);
+    for (int i = 0; i < w * h; i++) {
+        canvas[i] = bg;
+    }
+    vde_v0_windows(s, NULL, canvas, w, w, h);
+    row = g_new(uint32_t, cw);
+    ax = g_malloc_n(w, sizeof(*ax));
+    tx = g_malloc_n(w, sizeof(*tx));
+    ay = g_malloc_n(h, sizeof(*ay));
+    ty = g_malloc_n(h, sizeof(*ty));
+    vde_zoom_taps(s->zoom_ram[0], ratio & 0xffff, h, ch, ay, ty);
+    vde_zoom_taps(s->zoom_ram[1], ratio >> 16, w, cw, ax, tx);
+    for (int y = 0; y < h; y++) {
+        const uint32_t *l[4];
+        uint32_t *d = out + (size_t)y * stride;
+
+        for (int k = 0; k < 4; k++) {
+            l[k] = canvas + (size_t)(cy + ay[y][k]) * w + cx;
+        }
+        for (int x = 0; x < cw; x++) {
+            const uint32_t p[4] = { l[0][x], l[1][x], l[2][x], l[3][x] };
+
+            row[x] = vde_zoom_sum(p, ty[y]);
+        }
+        for (int x = 0; x < w; x++) {
+            const uint32_t p[4] = { row[ax[x][0]], row[ax[x][1]],
+                                    row[ax[x][2]], row[ax[x][3]] };
+            uint32_t v = vde_zoom_sum(p, tx[x]);
+
+            d[x] = vde_yuv(c, v & 0xff, v >> 8 & 0xff, v >> 16);
+        }
+    }
+}
+
+/* How a G or M format holds a pixel: A, R, G and B */
+typedef struct VdeFormat {
+    unsigned bytes;
+    uint8_t shift[4], bits[4];
+} VdeFormat;
+
+static void vde_format(uint32_t fmt, VdeFormat *f)
 {
     static const uint8_t shifts[3][4] = {
         { 24, 16, 8, 0 }, { 15, 10, 5, 0 }, { 11, 6, 1, 0 },
     };
     const char *names = vde_argb8888[fmt % 12];
     unsigned kind = fmt < 12 ? 0 : fmt < 18 ? 1 : 2;
-    unsigned bits = kind ? 5 : 8, abits = kind ? 1 : 8;
-    uint32_t val = kind ? lduw_le_p(p) : ldl_le_p(p), rgb = 0;
 
-    *alpha = 255;
+    f->bytes = kind ? 2 : 4;
     for (int k = 0; k < 4; k++) {
-        unsigned nb = names[k] == 'A' ? abits : bits;
-        uint32_t f = extract32(val, shifts[kind][k], nb);
+        int c = strchr("ARGB", names[k]) - "ARGB";
 
-        if (nb == 5) {
-            f = f << 3 | f >> 2;
-        } else if (nb == 1) {
-            f = f ? 255 : 0;
-        }
-        switch (names[k]) {
-        case 'A':
-            *alpha = f;
-            break;
-        case 'R':
-            rgb |= f << 16;
-            break;
-        case 'G':
-            rgb |= f << 8;
-            break;
-        default:
-            rgb |= f;
-        }
+        f->shift[c] = shifts[kind][k];
+        f->bits[c] = !kind ? 8 : c ? 5 : 1;
     }
-    return rgb;
 }
 
 /* The alpha and colour key registers of G (0) and M (1) */
 typedef struct VdeKey {
-    uint32_t key_rb, key_g, mask_rg, mask_b, mode;
+    /* A, R, G and B: a pixel's value under the mask is from lo to hi */
+    uint8_t lo[4], hi[4], mask[4];
+    bool on;                    /* some pixel can match */
+    unsigned mode;
     uint8_t galpha, a0, a1;
 } VdeKey;
 
 static void vde_load_key(IngenicA1VdeState *s, int layer, VdeKey *k)
 {
-    uint32_t base = layer ? 0x202c8 : V_G_PARA0;
-    uint32_t alpha = vde_reg(s, 0x202bc);
+    static const uint32_t para[2][5] = {
+        { 0x202c0, 0x202c4, 0x202d0, 0x202d4, 0x202d8 },
+        { 0x202c8, 0x202cc, 0x202dc, 0x202e0, 0x202e4 },
+    };
+    uint32_t alpha = *vde_live(s, 0x202bc), p[5];
 
-    k->key_rb = vde_reg(s, base);
-    k->key_g = vde_reg(s, base + 4);
-    k->mask_rg = vde_reg(s, layer ? 0x202dc : 0x202d0);
-    k->mask_b = vde_reg(s, layer ? 0x202e0 : V_G_PARA3);
-    k->mode = k->mask_b >> 16 & 3;
-    k->galpha = layer ? k->key_rb & 0xff : k->key_rb >> 8 & 0xff;
+    for (int i = 0; i < 5; i++) {
+        p[i] = *vde_live(s, para[layer][i]);
+    }
+    k->lo[0] = p[4] >> 8;
+    k->hi[0] = p[4] >> 16;
+    k->mask[0] = p[4];
+    k->lo[1] = p[0] >> 16;
+    k->hi[1] = p[0] >> 24;
+    k->mask[1] = p[2] >> 16;
+    k->lo[2] = p[1];
+    k->hi[2] = p[1] >> 8;
+    k->mask[2] = p[2];
+    k->lo[3] = p[1] >> 16;
+    k->hi[3] = p[1] >> 24;
+    k->mask[3] = p[3];
+    k->on = true;
+    for (int c = 0; c < 4; c++) {
+        /* no value under the mask is as large as the least key */
+        k->on &= k->lo[c] <= k->hi[c] && k->lo[c] <= k->mask[c];
+    }
+    k->mode = p[3] >> 16 & 3;
+    k->galpha = layer ? p[0] : p[0] >> 8;
     k->a0 = alpha >> (layer ? 16 : 0);
     k->a1 = alpha >> (layer ? 24 : 8);
 }
 
-/*
- * A pixel the colour key hides: each channel, masked, inside its range. An
- * A1N resets the key's ranges to 0, which this takes for a key not set:
- * where its enable is, if not in the masks' spare bits, is not known
- */
-static bool vde_keyed(const VdeKey *k, uint32_t rgb)
+static bool vde_keyed(const VdeKey *k, const uint8_t px[4])
 {
-    uint32_t r = rgb >> 16 & 0xff, g = rgb >> 8 & 0xff, b = rgb & 0xff;
-    uint32_t mr = k->mask_rg >> 16 & 0xff, mg = k->mask_rg & 0xff;
-    uint32_t mb = k->mask_b & 0xff;
-    uint32_t rlo = k->key_rb >> 16 & 0xff, rhi = k->key_rb >> 24;
-    uint32_t glo = k->key_g & 0xff, ghi = k->key_g >> 8 & 0xff;
-    uint32_t blo = k->key_g >> 16 & 0xff, bhi = k->key_g >> 24;
+    for (int c = 0; c < 4; c++) {
+        uint8_t v = px[c] & k->mask[c];
 
-    /* Both ranges 0, as they reset: no key was set, black stays */
-    if (!k->key_rb && !k->key_g) {
-        return false;
+        if (v < k->lo[c] || v > k->hi[c]) {
+            return false;
+        }
     }
-    return (r & mr) >= MIN(rlo, rhi) && (r & mr) <= MAX(rlo, rhi) &&
-           (g & mg) >= MIN(glo, ghi) && (g & mg) <= MAX(glo, ghi) &&
-           (b & mb) >= MIN(blo, bhi) && (b & mb) <= MAX(blo, bhi);
+    return true;
 }
 
-static void vde_blend(IngenicA1VdeState *s, int layer, uint32_t fmt,
-                      uint32_t addr, uint32_t stride, int x0, int y0,
-                      int ww, int wh, uint32_t *dst, int w, int h,
-                      int dstride)
+/* Every pixel shows as it is, and nothing below it */
+static bool vde_opaque(const VdeKey *k)
 {
-    unsigned pix = fmt < 12 ? 4 : 2;
+    return !k->on && (k->mode == 3 || (k->mode != 1 && !k->galpha));
+}
+
+static void vde_blend(const VdeKey *k, uint32_t fmt, uint32_t addr,
+                      uint32_t stride, int x0, int y0, int ww, int wh,
+                      uint32_t *dst, int w, int h, int dstride)
+{
     g_autofree uint8_t *line = NULL;
-    VdeKey k;
+    bool opaque = vde_opaque(k);
+    VdeFormat f;
 
     if (!addr || fmt >= 24 || x0 >= w || y0 >= h) {
         return;
     }
-    vde_load_key(s, layer, &k);
+    vde_format(fmt, &f);
     ww = MIN(ww, w - x0);
     wh = MIN(wh, h - y0);
-    line = g_malloc((size_t)ww * pix);
+    line = g_malloc((size_t)ww * f.bytes);
     for (int j = 0; j < wh; j++) {
-        uint32_t *d = dst + (y0 + j) * dstride + x0;
+        uint32_t *d = dst + (size_t)(y0 + j) * dstride + x0;
 
         dma_memory_read(&address_space_memory, (addr & 0x1fffffff) +
-                        (hwaddr)j * stride, line, (size_t)ww * pix,
+                        (hwaddr)j * stride, line, (size_t)ww * f.bytes,
                         MEMTXATTRS_UNSPECIFIED);
+        if (opaque && fmt == 0) {
+            for (int i = 0; i < ww; i++) {
+                d[i] = ldl_le_p(line + i * 4) & 0xffffff;
+            }
+            continue;
+        }
         for (int i = 0; i < ww; i++) {
-            unsigned a, pa;
-            uint32_t p = vde_pixel(fmt, line + i * pix, &pa);
-            unsigned g = k.galpha ? k.galpha : 255;
+            uint32_t v = f.bytes == 4 ? ldl_le_p(line + i * 4) :
+                                        lduw_le_p(line + i * 2);
+            uint8_t px[4];
+            uint32_t rgb = 0;
+            unsigned a;
 
-            if (vde_keyed(&k, p)) {
+            for (int c = 0; c < 4; c++) {
+                unsigned n = v >> f.shift[c] & ((1u << f.bits[c]) - 1);
+
+                px[c] = f.bits[c] == 8 ? n : f.bits[c] == 5 ? n << 3 | n >> 2 :
+                        n ? k->a1 : k->a0;
+            }
+            rgb = px[1] << 16 | px[2] << 8 | px[3];
+            if (opaque) {
+                d[i] = rgb;
                 continue;
             }
-            /* One alpha bit picks alpha0 or alpha1 */
-            if (fmt >= 12) {
-                pa = pa ? k.a1 : k.a0;
+            if (k->on && vde_keyed(k, px)) {
+                continue;
             }
-            a = k.mode == 0 ? g : k.mode == 1 ? pa : pa * g / 255;
-            if (a == 255) {
-                d[i] = p;
-            } else if (a) {
-                uint32_t o = d[i], r = 0;
+            a = k->mode == 0 ? k->galpha : k->mode == 1 ? px[0] :
+                k->mode == 2 ? (px[0] * k->galpha + 127) / 255 : 0;
+            if (!a) {
+                d[i] = rgb;
+            } else if (a < 255) {
+                uint32_t below = d[i], r = 0;
 
                 for (int sh = 0; sh < 24; sh += 8) {
-                    r |= (((p >> sh & 255) * a +
-                           (o >> sh & 255) * (255 - a)) / 255) << sh;
+                    r |= (((rgb >> sh & 255) * (255 - a) +
+                           (below >> sh & 255) * a + 127) / 255) << sh;
                 }
                 d[i] = r;
             }
@@ -751,13 +1101,17 @@ static bool vde_gfx_update(void *opaque)
     IngenicA1VdeState *s = opaque;
     uint32_t size = vde_reg(s, V_DSC_SIZE);
     int w = size & 0xffff, h = size >> 16;
-    uint32_t layers = vde_reg(s, V_LAYER_EN);
+    uint32_t layers = *vde_live(s, V_LAYER_EN);
+    uint32_t bg = *vde_live(s, V_BG0);
     DisplaySurface *ds;
     uint32_t *out;
+    int stride;
     VdeCsc csc;
-    uint32_t bg;
+    VdeKey g;
 
-    if (!w || !h || !(vde_reg(s, V_MODULE_EN) & 1) ||
+    /* a stalled engine makes no new picture; an A1N goes up to 3840x2160 */
+    if (!w || !h || w > VDE_MAX_DIM || h > VDE_MAX_DIM || s->stalled ||
+        !(vde_reg(s, V_MODULE_EN) & 1) ||
         !(vde_reg(s, V_DSC_ENABLE) & 0x111)) {
         return true;
     }
@@ -770,47 +1124,52 @@ static bool vde_gfx_update(void *opaque)
         return true;
     }
     out = surface_data(ds);
-    vde_load_csc(s, &csc);
-    bg = vde_reg(s, V_BG0);
-    bg = vde_yuv(&csc, bg & 0xff, bg >> 8 & 0xff, bg >> 16 & 0xff);
-    for (int i = 0; i < w * h; i++) {
-        out[i] = bg;
+    stride = surface_stride(ds) / 4;
+    vde_load_key(s, 0, &g);
+    if ((layers & LAYER_G) && vde_opaque(&g) && *vde_live(s, V_G_ADDR)) {
+        /* G covers all below it */
+        layers &= ~(LAYER_V0 | LAYER_V1);
+    } else {
+        uint32_t rgb;
+
+        vde_load_csc(s, &csc);
+        rgb = vde_yuv(&csc, bg & 0xff, bg >> 8 & 0xff, bg >> 16 & 0xff);
+        for (int i = 0; i < w * h; i++) {
+            out[i] = rgb;
+        }
     }
-
     if (layers & LAYER_V0) {
-        for (int k = 0; k < 36; k++) {
-            uint32_t b = 0xf0 + k * 0x20;
-
-            vde_video_window(s, &csc, vde_reg(s, V_V0_FMT), vde_reg(s, b),
-                             vde_reg(s, b + 4), vde_reg(s, b + 8),
-                             vde_reg(s, b + 0xc), vde_reg(s, b + 0x10),
-                             vde_reg(s, b + 0x14), out, w, h,
-                             surface_stride(ds) / 4);
+        if (*vde_live(s, V_MIXER_EN) & MIXER_ZOOM) {
+            vde_v0_zoom(s, &csc, bg & 0xffffff, out, stride, w, h);
+        } else if (!s->v0_size_check || vde_v0_sizes_fit(s)) {
+            vde_v0_windows(s, &csc, out, stride, w, h);
         }
     }
     if (layers & LAYER_V1) {
         for (int k = 0; k < 2; k++) {
-            uint32_t b = 0x590 + k * 0x20;
+            const uint32_t *r = vde_live(s, V_V1_WIN + k * 0x20);
+            VdeWindow win = {
+                .x = r[1] & 0xffff, .y = r[1] >> 16,
+                .w = r[0] & 0xffff, .h = r[0] >> 16,
+                .ya = r[2], .ys = r[3], .uva = r[4], .uvs = r[5],
+            };
 
-            vde_video_window(s, &csc, vde_reg(s, V_V1_FMT), vde_reg(s, b + 4),
-                             vde_reg(s, b), vde_reg(s, b + 8),
-                             vde_reg(s, b + 0xc), vde_reg(s, b + 0x10),
-                             vde_reg(s, b + 0x14), out, w, h,
-                             surface_stride(ds) / 4);
+            vde_video_window(&csc, *vde_live(s, V_V1_FMT), &win, out, stride,
+                             0, 0, w, h);
         }
     }
     if (layers & LAYER_G) {
-        vde_blend(s, 0, vde_reg(s, V_G_FMT), vde_reg(s, V_G_ADDR),
-                  vde_reg(s, V_G_STRIDE), 0, 0, w, h, out, w, h,
-                  surface_stride(ds) / 4);
+        vde_blend(&g, *vde_live(s, V_G_FMT), *vde_live(s, V_G_ADDR),
+                  *vde_live(s, V_G_STRIDE), 0, 0, w, h, out, w, h, stride);
     }
     if (layers & LAYER_M) {
-        uint32_t pos = vde_reg(s, 0x5ec), msize = vde_reg(s, 0x5f0);
+        uint32_t pos = *vde_live(s, 0x5ec), msize = *vde_live(s, 0x5f0);
+        VdeKey m;
 
-        vde_blend(s, 1, vde_reg(s, V_M_FMT), vde_reg(s, 0x5e4),
-                  vde_reg(s, 0x5e8), pos & 0xffff, pos >> 16,
-                  msize & 0xffff, msize >> 16, out, w, h,
-                  surface_stride(ds) / 4);
+        vde_load_key(s, 1, &m);
+        vde_blend(&m, *vde_live(s, V_M_FMT), *vde_live(s, 0x5e4) & ~7,
+                  *vde_live(s, 0x5e8), pos & 0xffff, pos >> 16,
+                  msize & 0xffff, msize >> 16, out, w, h, stride);
     }
     qemu_console_update(s->con, 0, 0, w, h);
     return true;
@@ -831,9 +1190,13 @@ static void vde_reset_hold(Object *obj, ResetType type)
     timer_del(s->half);
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->intp, 0, sizeof(s->intp));
+    memset(s->zoom_ram, 0, sizeof(s->zoom_ram));
+    memset(s->zoom_at, 0, sizeof(s->zoom_at));
+    s->stalled = false;
     for (int i = 0; i < ARRAY_SIZE(vde_regs); i++) {
         s->regs[vde_regs[i].off / 4] = vde_regs[i].val;
     }
+    vde_latch(s, ~0ull);
     vde_update_irq(s);
 }
 
@@ -863,7 +1226,8 @@ static void vde_init(Object *obj)
 /*
  * Version 1 had a half-frame timer where `half` is and no frame_due, mixer,
  * early or late: the frame timer's expiry is the frame's end, so the
- * phases' timers are armed from it
+ * phases' timers are armed from it. Before version 3 every write applied at
+ * once.
  */
 static int vde_post_load(void *opaque, int version_id)
 {
@@ -873,13 +1237,19 @@ static int vde_post_load(void *opaque, int version_id)
         s->frame_due = timer_expire_time_ns(s->frame);
         vde_arm_early(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     }
+    if (version_id < 3) {
+        vde_latch(s, ~0ull);
+    }
+    for (int i = 0; i < 2; i++) {
+        s->zoom_at[i] = MIN(s->zoom_at[i], INGENIC_A1_VDE_ZOOM_WORDS);
+    }
     timer_del(s->half);
     return 0;
 }
 
 static const VMStateDescription vmstate_ingenic_a1_vde = {
     .name = "ingenic-a1-vde",
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
     .post_load = vde_post_load,
     .fields = (const VMStateField[]) {
@@ -893,12 +1263,19 @@ static const VMStateDescription vmstate_ingenic_a1_vde = {
         VMSTATE_TIMER_PTR_V(early, IngenicA1VdeState, 2),
         VMSTATE_TIMER_PTR_V(late, IngenicA1VdeState, 2),
         VMSTATE_INT64_V(frame_due, IngenicA1VdeState, 2),
+        VMSTATE_UINT32_ARRAY_V(live_top, IngenicA1VdeState, 0x700 / 4, 3),
+        VMSTATE_UINT32_ARRAY_V(live_mixer, IngenicA1VdeState, 0x400 / 4, 3),
+        VMSTATE_UINT32_2DARRAY_V(zoom_ram, IngenicA1VdeState, 2,
+                                 INGENIC_A1_VDE_ZOOM_WORDS, 3),
+        VMSTATE_UINT32_ARRAY_V(zoom_at, IngenicA1VdeState, 2, 3),
+        VMSTATE_BOOL_V(stalled, IngenicA1VdeState, 3),
         VMSTATE_END_OF_LIST()
     }
 };
 
 static const Property vde_props[] = {
     DEFINE_PROP_UINT32("refresh-hz", IngenicA1VdeState, refresh_hz, 0),
+    DEFINE_PROP_BOOL("v0-size-check", IngenicA1VdeState, v0_size_check, false),
     DEFINE_PROP_LINK("cpm", IngenicA1VdeState, cpm, TYPE_INGENIC_A1_CPM,
                      IngenicA1CpmState *),
 };
