@@ -2722,7 +2722,7 @@ FG (bit 25, the colour in INFO3) fills, and the CLIP box keeps what it holds
 or all but that. +0x5c counts the descriptors a chain has done. A chain that
 loops never ends, as on the part, until +0x40; a job with a size over 4096
 fails. libimp's copy, fill, resize, mirror, overturn and NV12 to ARGB jobs
-give the CRCs measured on an A1N; its blend (source over) does not yet.
+give the CRCs measured on an A1N, and so does its blend (source over).
 
 Scaling and conversion work on 8-bit A, R, G, B pixels (the chroma of the
 NV12 types repeated over each block): the packed types 0 to 7 (RGB888,
@@ -2740,7 +2740,8 @@ channels, libimp's default BT.709 full range included.
 
 The blend (OSD at +0x1108: the command and the two factor modes of the
 TDE's blend options) takes FG over BK per channel with the factors of
-the command (Porter-Duff on straight alpha) or the two modes, the
+the command (Porter-Duff on premultiplied colours: source over is FG + BK *
+(1 - FG's alpha), in 256ths with 255 for all, measured) or the two modes, the
 alpha a surface's pixel alpha or, with INFO2 bits 9:8 of 2, the global alpha
 in INFO2 bits 7:0. Writing 1 to +0x1020, which every descriptor does first,
 puts the job registers back to their reset values: a clip box or a

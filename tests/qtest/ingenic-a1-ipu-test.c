@@ -960,6 +960,12 @@ static void test_csc_rgb_nv12(void)
 #define REG_BK          0x1040
 #define REG_OSD         0x1108
 
+/* The blend counts in 256ths, and 255 as all of them */
+static int part(int v)
+{
+    return v + (v == 255);
+}
+
 /* FG over BK: SRCOVER with the global alpha of FG, and the explicit modes */
 static void blend_case(uint32_t cmd, uint32_t m1, uint32_t m2, int alpha)
 {
@@ -995,8 +1001,9 @@ static void blend_case(uint32_t cmd, uint32_t m1, uint32_t m2, int alpha)
             int a2 = alpha;
             int p1 = bgp[i + c], p2 = c == 3 ? a2 : fgp[i + c];
             int f1 = cmd == 3 ? 255 - a2 : m1 == 1 ? 255 : 0;
-            int f2 = cmd == 3 ? a2 : m2 == 1 ? 255 : 0;
-            int want = MIN((p1 * f1 + p2 * f2 + 127) / 255, 255);
+            int f2 = cmd == 3 || m2 == 1 ? 255 : 0;
+            int want = MIN((part(p1) * part(f1) + part(p2) * part(f2) + 128)
+                           >> 8, 255);
 
             g_assert_cmpint(got[i + c], ==, want);
         }
@@ -1007,6 +1014,85 @@ static void blend_case(uint32_t cmd, uint32_t m1, uint32_t m2, int alpha)
 static void test_blend_over(void)
 {
     blend_case(3, 0, 0, 0x80);
+}
+
+/*
+ * libimp's source over with the pixels' alpha, as an A1N ran it: pictures of
+ * a benchmark, then all pairs of the two alphas and of the two colours. The
+ * CRCs are of what the part wrote.
+ */
+static void test_blend_silicon(void)
+{
+    static const struct {
+        const char *name;
+        unsigned h;
+        uint32_t bk_crc, fg_crc, crc;
+    } c[] = {
+        { "benchmark", 128, 0x05012850, 0x172f45c8, 0x6b22edff },
+        { "alphas", 256, 0xb8fbd2de, 0x870310d1, 0x80a43e84 },
+        { "colours", 256, 0xdef836f2, 0xdfb7fd27, 0x1b5abfd6 },
+    };
+    enum { W = 256 };
+    const uint32_t bkat = 0x00a00000;
+    QTestState *qts = ipu_init();
+    g_autofree uint8_t *bk = g_malloc(W * 256 * 4);
+    g_autofree uint8_t *fg = g_malloc(W * 256 * 4);
+
+    for (unsigned n = 0; n < ARRAY_SIZE(c); n++) {
+        unsigned size = W * c[n].h * 4;
+        uint32_t rbk[7] = { W << 16 | c[n].h, bkat, 0, W * 4, 0x80040000,
+                            0x1ff, 0 };
+        uint32_t rfg[7] = { W << 16 | c[n].h, SRC, 0, W * 4, 0x800400ff,
+                            0x1ff, 0 };
+        uint32_t ot[5] = { W << 16 | c[n].h, DST, 0, W * 4, 0x800480ff };
+        uint32_t one = 1, zero = 0, osd = 0x80000003;
+        Desc d;
+
+        for (uint32_t i = 0; i < size / 4; i++) {
+            uint32_t x = i % W, y = i / W, b, f;
+
+            if (n == 0) {
+                b = (i * 37 & 0xff) << 24 | (i % 640 & 0xff) << 16 |
+                    (i / 640 & 0xff) << 8 | (i * 7 & 0xff);
+                f = 0xff000000 | i * 2654435761u >> 8;
+            } else if (n == 1) {
+                b = y << 24 | 0x0040c0;
+                f = x << 24 | 0xff8010;
+            } else {
+                b = 0xff000000 | y * 0x010101;
+                f = 0x5a000000 | x * 0x010101;
+            }
+            stl_le_p(bk + i * 4, b);
+            stl_le_p(fg + i * 4, f);
+        }
+        if (n == 0) {
+            /* what the benchmark's case before it leaves in the buffer */
+            for (unsigned i = 0; i < 8192; i++) {
+                fg[i] = 16 + i * 3 % 220;
+            }
+            for (unsigned i = 0; i < 4096; i++) {
+                fg[8192 + i] = 64 + i * 5 % 128;
+            }
+        }
+        g_test_message("%s", c[n].name);
+        g_assert_cmphex(crc_of(bk, size), ==, c[n].bk_crc);
+        g_assert_cmphex(crc_of(fg, size), ==, c[n].fg_crc);
+        qtest_memwrite(qts, bkat, bk, size);
+        qtest_memwrite(qts, SRC, fg, size);
+        desc_begin(&d, 0xa);
+        desc_regs(&d, 0x1020, 1, &one);
+        desc_regs(&d, REG_BK, 7, rbk);
+        desc_regs(&d, REG_FG, 7, rfg);
+        desc_regs(&d, REG_OT, 5, ot);
+        desc_regs(&d, 0x10cc, 1, &zero);
+        desc_regs(&d, REG_OSD, 1, &osd);
+        desc_kick(&d);
+        run_job(qts, &d);
+        qtest_memread(qts, DST, bk, size);
+        g_assert_cmphex(crc_of(bk, size), ==, c[n].crc);
+        ipu_ack(qts);
+    }
+    qtest_quit(qts);
 }
 
 static void test_blend_add(void)
@@ -1908,6 +1994,7 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic/a1-ipu/csc-rgb-nv12", test_csc_rgb_nv12);
     qtest_add_func("ingenic/a1-ipu/blend-over", test_blend_over);
     qtest_add_func("ingenic/a1-ipu/blend-add", test_blend_add);
+    qtest_add_func("ingenic/a1-ipu/blend-silicon", test_blend_silicon);
     qtest_add_func("ingenic/a1-ipu/regs-cleared", test_regs_cleared);
     qtest_add_func("ingenic/a1-ipu/chain", test_chain);
     qtest_add_func("ingenic/a1-ipu/done-bits", test_done_bits);

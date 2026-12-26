@@ -724,7 +724,10 @@ static void img_csc(const uint32_t *r, Img *im)
  * and 11:8). A surface's alpha is by INFO2 bits 9:8 the pixel's (1), the
  * global one in INFO2 bits 7:0 (2) or the two multiplied (3).
  * Commands other than 0 (use the modes) and 14 (the same) set the factors
- * the Porter-Duff way, on straight alpha.
+ * the Porter-Duff way, on colours that have their alpha in them already.
+ * Source over (3) is measured on an A1N, every value of both alphas and of
+ * both colours; that the other commands are of that kind too, and that the
+ * two products are rounded together, is assumed.
  */
 enum { F_ZERO, F_ONE, F_S2C, F_IS2C, F_S2A, F_IS2A, F_S1C, F_IS1C, F_S1A,
        F_IS1A, F_S2ASAT };
@@ -734,7 +737,7 @@ static void blend_modes(unsigned cmd, unsigned m1, unsigned m2,
 {
     static const uint8_t pd[][2] = {
         [1] = { F_ZERO, F_ZERO }, [2] = { F_ZERO, F_ONE },
-        [3] = { F_IS2A, F_S2A }, [4] = { F_S1A, F_IS1A },
+        [3] = { F_IS2A, F_ONE }, [4] = { F_ONE, F_IS1A },
         [5] = { F_ZERO, F_S1A }, [6] = { F_S2A, F_ZERO },
         [7] = { F_ZERO, F_IS1A }, [8] = { F_IS2A, F_ZERO },
         [9] = { F_IS2A, F_S1A }, [10] = { F_S2A, F_IS1A },
@@ -781,6 +784,12 @@ static unsigned blend_factor(unsigned mode, const unsigned *p1,
     }
 }
 
+/* 0 to 255 as a part of 256: the products are in 256ths, and 255 is all */
+static unsigned blend_part(unsigned v)
+{
+    return v + (v == 255);
+}
+
 static bool img_blend(IngenicA1IpuState *s, Img *fg)
 {
     const uint32_t *osd = &s->regs[REG_OSD / 4];
@@ -807,8 +816,10 @@ static bool img_blend(IngenicA1IpuState *s, Img *fg)
             p2[c] = q[c];
         }
         for (unsigned c = 0; c < 4; c++) {
-            unsigned v = (p1[c] * blend_factor(f1, p1, p2, c) +
-                          p2[c] * blend_factor(f2, p1, p2, c) + 127) / 255;
+            unsigned v = (blend_part(p1[c]) *
+                          blend_part(blend_factor(f1, p1, p2, c)) +
+                          blend_part(p2[c]) *
+                          blend_part(blend_factor(f2, p1, p2, c)) + 128) >> 8;
 
             q[c] = MIN(v, 255);
         }
