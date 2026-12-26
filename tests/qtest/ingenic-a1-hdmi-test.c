@@ -559,6 +559,42 @@ static void test_audio_rate(void)
     g_assert_cmpfloat((double)frames[1] / frames[0], <, 2.1);
 }
 
+/*
+ * The divider of AIC1's bit clock is I2SDIV's DV as it is: 8 plays at half
+ * the rate of 4, 2 at twice, and 0 at four times, as on an A1N
+ */
+static void test_audio_div(void)
+{
+    static const struct {
+        uint32_t dv;
+        double speed;
+    } c[] = {
+        { 4, 1 }, { 8, 0.5 }, { 2, 2 }, { 0, 4 },
+    };
+    uint64_t first = 0;
+
+    for (unsigned i = 0; i < ARRAY_SIZE(c); i++) {
+        QTestState *qts = a1_init("-audio none");
+        uint64_t frames;
+
+        qtest_writel(qts, CPM_CPCCR, CPCCR_EXTCLK);
+        qtest_writel(qts, CPM_I2S1TCDR, 1u << 29 | 1 << 20 | 2);
+        hdmi_audio_up(qts);
+        g_assert_cmphex(qtest_readl(qts, AIC1 + 0x30), ==, 0x00040004);
+        qtest_writel(qts, AIC1 + 0x30, c[i].dv << 16 | c[i].dv);
+        aic1_tone(qts);
+        qtest_clock_step(qts, 100 * 1000 * 1000);
+        frames = hdmi_prop(qts, "audio-frames");
+        qtest_quit(qts);
+        if (!i) {
+            first = frames;
+        }
+        g_test_message("DV %u: %" PRIu64 " frames", c[i].dv, frames);
+        g_assert_cmpfloat((double)frames / first, >, c[i].speed * 0.95);
+        g_assert_cmpfloat((double)frames / first, <, c[i].speed * 1.05);
+    }
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -575,5 +611,6 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-a1-hdmi/audio-regs", test_audio_regs);
     qtest_add_func("ingenic-a1-hdmi/audio-sink", test_audio_sink);
     qtest_add_func("ingenic-a1-hdmi/audio-rate", test_audio_rate);
+    qtest_add_func("ingenic-a1-hdmi/audio-div", test_audio_div);
     return g_test_run();
 }

@@ -485,11 +485,14 @@ static void aic_rx_frame(IngenicAicState *s)
 /*
  * A direction's rate: its CPM clock at 256 fs where one is wired and
  * running (the A1's driver leaves the codec's rate code alone), else the
- * codec's rate code
+ * codec's rate code. The A1's AIC1 makes the bit clock itself, 64 to a frame,
+ * by I2SDIV's DV, which is the divider: 4 gives 256 fs, 0 plays four times as
+ * fast (both measured on an A1N; the others' codec has its own clocks).
  */
 static uint32_t aic_clk_rate(IngenicAicState *s, Clock *clk)
 {
-    uint32_t rate = clock_has_source(clk) ? clock_get_hz(clk) / 256 : 0;
+    unsigned fs = s->ext_sink ? 64 * MAX(s->i2sdiv & 0x1ff, 1) : 256;
+    uint32_t rate = clock_has_source(clk) ? clock_get_hz(clk) / fs : 0;
 
     return rate ? rate : codec_rates[s->codec[s->cdc->rate_reg] & 7];
 }
@@ -831,6 +834,9 @@ static void aic_write(void *opaque, hwaddr addr, uint64_t value,
         break;
     case I2SDIV:
         s->i2sdiv = value & 0x01ff01ff;
+        if (s->ext_sink) {
+            aic_clock_update(s);
+        }
         break;
     case AICDR:
         if (s->tx_n == INGENIC_AIC_TX_DEPTH && s->running) {
