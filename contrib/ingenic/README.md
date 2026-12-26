@@ -1160,6 +1160,41 @@ order is display order: a stream with reordered pictures would come out
 in decode order, as the hardware writes it). One decoder is kept per
 stream ring, and QEMU refuses to migrate while one is open.
 
+A job whose buffer holds no parameter sets, as a V4L2 stateless driver
+(mainline's hantro driver with the VC8000D variant) gives it, with the
+slices alone and the references named by address, takes another way.
+The model writes a stream of its own for libavcodec: the parameter sets
+from the job's registers (sizes, tools, QP, chroma offsets, scaling
+lists, and for H.264 the table behind register 175), every slice header
+read with the lengths and flags the registers give and written again for
+them, and the slice data behind it as they are. The reference lists are
+written out in full for each slice, the registers' initial list with the
+slice's own list modification applied. A table per decoder, from the
+address of each picture it made to its picture order count and frame
+number, finds the decoder of a job by the references it names, so
+interleaved streams and buffers that change from picture to picture work,
+and a core reset or the clock gate does not empty it. A reference the
+decoder does not have (after a system reset, a snapshot load, a picture
+that was never decoded) is put in for H.264 as an I_PCM picture made from
+the 4x4 tiles in guest memory (uncompressed references, register 3 bit 8;
+grey when they are compressed); for HEVC it is left to libavcodec, which
+makes a grey one, and the pictures after it differ from the core's until
+the next IRAP. Temporal direct prediction (H.264) and temporal motion
+vector prediction (HEVC) that take their vectors from such a picture give
+a different picture and the log says so. Interlaced, monochrome and
+high-bit-depth jobs, long-term references (taken as short-term ones) and
+tiles with columns of different widths (taken as uniform) are not
+modelled. A snapshot of a machine whose decoders were fed slices alone can
+be taken: the decoders are not in it, and the next jobs find their
+references in guest memory as above. Measured: the 288 pictures of 12
+generated streams (7 H.264 with B pictures, weighted prediction and
+scaling lists, 5 HEVC with temporal motion vectors, slices and scaling
+lists) decoded one picture a job with the slices alone are byte for byte
+the A1N's, also with a new buffer for each picture and two streams at
+once. Not measured, assumed from mainline's driver: the bit order of the
+long-term flags and the PCM and tile fields; the scaling lists' order in
+the table is checked on symmetric lists only.
+
 A job takes the time it does on an A1N, in guest time: 498 us for a
 640x368 H.264 P picture, 4.1 ms for a 1080p H.265 one, more for a large
 intra. The host mostly takes longer. It decodes on a thread of its own, and
