@@ -731,7 +731,11 @@ static Vc8000dJob *picture_job(Vc8000dCodec *c, bool hevc)
     g_free(b);
 
 #ifdef CONFIG_INGENIC_VDEC_AVCODEC
-    if (nslices && !c->blocker) {
+    /*
+     * A decoder fed slices alone is not missed in a snapshot: its pictures
+     * are in guest memory and its table is rebuilt from the registers.
+     */
+    if (nslices && !sliced && !c->blocker) {
         error_setg(&c->blocker, "ingenic-a1-vc8000d: a decoder holds the "
                    "reference pictures");
         if (migrate_add_blocker(&c->blocker, NULL) < 0) {

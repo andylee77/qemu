@@ -18,6 +18,7 @@
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
 #include "libqtest.h"
+#include "qobject/qdict.h"
 #include "ingenic-a1-vc8000d-slices-data.h"
 
 #define VDEC            0x13100000
@@ -350,6 +351,61 @@ static void test_lost(const void *data)
 }
 
 /*
+ * A snapshot between two pictures: the machine it loads in has no decoder.
+ * H.264 goes on as after a reset, the pictures read from guest memory;
+ * HEVC ends the job with what the decoder invents.
+ */
+static void test_snapshot(const void *data)
+{
+    const Clip *c = data;
+    g_autofree char *path = NULL, *uri = NULL, *args = NULL;
+    QTestState *qts;
+    Strm s;
+    uint8_t pic[NV12];
+    unsigned last = c->hevc ? 2 : 4;
+    int fd;
+
+    if (!have_avcodec()) {
+        return;
+    }
+    fd = g_file_open_tmp("ingenic-a1-vdec-XXXXXX", &path, NULL);
+    close(fd);
+    qts = qtest_init("-machine ingenic-a1");
+    dec_setup(qts);
+    strm_init(&s, c, 0, false);
+    run_job(qts, &s, 0, 0, true);
+    run_job(qts, &s, 1, 1, true);
+    uri = g_strdup_printf("file:%s", path);
+    qtest_qmp_assert_success(qts, "{'execute': 'migrate',"
+                             " 'arguments': {'uri': %s}}", uri);
+    qtest_qmp_eventwait(qts, "STOP");
+    for (int i = 0; i < 1000; i++) {
+        QDict *r = qtest_qmp_assert_success_ref(qts,
+                                                "{'execute': 'query-migrate'}");
+        bool ok = !g_strcmp0(qdict_get_try_str(r, "status"), "completed");
+
+        qobject_unref(r);
+        if (ok) {
+            break;
+        }
+        g_usleep(10 * 1000);
+    }
+    qtest_quit(qts);
+
+    args = g_strdup_printf("-machine ingenic-a1 -incoming %s", uri);
+    qts = qtest_init(args);
+    qtest_qmp_eventwait(qts, "RESUME");
+    job_regs(qts, &s, last, 2);
+    g_assert_true(job_run(qts));
+    job_pic(qts, &s, pic);
+    if (!c->hevc) {
+        check_md5(pic, c->md5[last]);
+    }
+    qtest_quit(qts);
+    unlink(path);
+}
+
+/*
  * Register, table and slice values of no sense end every job and leave the
  * machine as it was
  */
@@ -439,9 +495,15 @@ int main(int argc, char **argv)
                         &clips[2], test_lost);
     qtest_add_data_func("ingenic-a1-vc8000d-slices/h264/garbage", &clips[0],
                         test_garbage);
+    qtest_add_data_func("ingenic-a1-vc8000d-slices/h264/snapshot",
+                        &clips[0], test_snapshot);
     qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc/garbage", &clips[1],
                         test_garbage);
+    qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc/snapshot",
+                        &clips[1], test_snapshot);
     qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc-tmvp/garbage",
                         &clips[2], test_garbage);
+    qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc-tmvp/snapshot",
+                        &clips[2], test_snapshot);
     return g_test_run();
 }
