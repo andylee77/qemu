@@ -699,6 +699,126 @@ static void test_resize_a1n(void)
     qtest_quit(qts);
 }
 
+/* 65536 times a cubic kernel (a = -1/2) at u / 65536 pixels */
+static int64_t cubic(uint32_t u)
+{
+    int64_t u2 = (uint64_t)u * u >> 16, u3 = u2 * u >> 16;
+
+    if (u >= 2 << 16) {
+        return 0;
+    }
+    return u < 1 << 16 ? (3 * u3 - 5 * u2) / 2 + (1 << 16) :
+                         (5 * u2 - u3 - 8 * (int64_t)u + (4 << 16)) / 2;
+}
+
+/* The table a mainline driver makes for src pixels to dst: that kernel */
+static void make_cubic_table(int16_t (*tab)[8], unsigned src, unsigned dst)
+{
+    for (int p = 0; p <= 512; p++) {
+        int64_t w[8], sum = 0;
+        int big = 0, rest = 2048;
+
+        for (int k = 0; k < 8; k++) {
+            uint64_t d = abs((k - 3) * 512 - p) * 128;
+
+            w[k] = cubic(src > dst ? d * dst / src : d);
+            sum += w[k];
+            big = w[k] > w[big] ? k : big;
+        }
+        for (int k = 0; k < 8; k++) {
+            tab[p][k] = (w[k] * 4096 + sum) / (sum * 2);
+            rest -= tab[p][k];
+        }
+        if (p == 256 && big == 3) {
+            tab[p][3] += rest / 2;
+            tab[p][4] += rest - rest / 2;
+        } else {
+            tab[p][big] += rest;
+        }
+    }
+}
+
+/*
+ * Seven jobs run on an A1N one by one, and the CRCs of what it wrote, row
+ * padding (0xcd before the job) included: 24-bit pixels out and in, a scale
+ * with unlike ratios and tables, and the alpha of sources that have none
+ */
+static void test_silicon(void)
+{
+    static const struct {
+        const char *name;
+        uint8_t stype, sorder, sbpp, dtype, dorder, dbpp;
+        uint16_t sw, sh, dw, dh;
+        uint32_t src_crc, crc;
+    } c[] = {
+        { "rgb24-dst", 4, 0, 4, 0, 5, 3, 64, 48, 64, 48,
+          0xd99fedf4, 0x4de43143 },
+        { "bgr24-dst", 4, 0, 4, 0, 0, 3, 64, 48, 64, 48,
+          0xd99fedf4, 0x23141877 },
+        { "rgb24-src", 0, 5, 3, 4, 0, 4, 64, 48, 64, 48,
+          0x23141877, 0xfa929598 },
+        { "bgr24-src", 0, 0, 3, 4, 0, 4, 64, 48, 64, 48,
+          0x23141877, 0x9ae8a765 },
+        { "scale-unlike", 4, 0, 4, 4, 0, 4, 100, 60, 37, 90,
+          0x17171733, 0x4dbf52fc },
+        { "rgb888-alpha", 0, 0, 3, 4, 0, 4, 64, 48, 64, 48,
+          0x23141877, 0x9ae8a765 },
+        { "rgb565-alpha", 1, 0, 2, 4, 0, 4, 64, 48, 64, 48,
+          0x45288b57, 0x4bf968c2 },
+    };
+    QTestState *qts = ipu_init();
+    g_autofree uint8_t *px = g_malloc(32768);
+    int16_t tab[513][8];
+
+    for (unsigned i = 0; i < ARRAY_SIZE(c); i++) {
+        bool scale = c[i].sw != c[i].dw;
+        unsigned ss = ROUND_UP(c[i].sw * c[i].sbpp, 4);
+        unsigned ds = ROUND_UP(c[i].dw * c[i].dbpp, 4);
+        uint32_t one = 1;
+        uint32_t fg[7] = { c[i].sw << 16 | c[i].sh, SRC, 0, ss,
+                           INFO(c[i].stype, c[i].sorder), PIXEL_ALPHA, 0 };
+        uint32_t ot[5] = { c[i].dw << 16 | c[i].dh, DST, 0, ds,
+                           INFO(c[i].dtype, c[i].dorder) | ALPHA_LIMIT };
+        uint32_t sc[6] = { 0x11, (c[i].sw << 14) / c[i].dw,
+                           (c[i].sh << 14) / c[i].dh, 0, 0x8080, 0 };
+        Desc d;
+
+        for (unsigned y = 0; y < c[i].sh; y++) {
+            for (unsigned x = 0; x < ss; x++) {
+                unsigned k = x % c[i].sbpp;
+
+                px[y * ss + x] = x / c[i].sbpp * (7 + k) + y * (3 + 2 * k) +
+                                 k * 31;
+            }
+        }
+        g_assert_cmphex(crc_of(px, ss * c[i].sh), ==, c[i].src_crc);
+        qtest_memwrite(qts, SRC, px, ss * c[i].sh);
+        qtest_memset(qts, DST, 0xcd, ds * c[i].dh);
+        desc_begin(&d, scale ? 0x3e : 0xd);
+        if (scale) {
+            make_cubic_table(tab, c[i].sh, c[i].dh);
+            put_table(qts, TAB_V, tab);
+            make_cubic_table(tab, c[i].sw, c[i].dw);
+            put_table(qts, TAB_H, tab);
+            d.words[2] = TAB_V;
+            d.words[3] = TAB_H;
+        }
+        desc_regs(&d, 0x1020, 1, &one);
+        desc_regs(&d, REG_FG, 7, fg);
+        desc_regs(&d, REG_OT, 5, ot);
+        if (scale) {
+            desc_regs(&d, 0x1110, 6, sc);
+        }
+        desc_kick(&d);
+        run_job(qts, &d);
+        qtest_memread(qts, DST, px, ds * c[i].dh);
+        g_test_message("%s", c[i].name);
+        g_assert_cmphex(crc_of(px, ds * c[i].dh), ==, c[i].crc);
+        ipu_ack(qts);
+    }
+    qtest_quit(qts);
+}
+
 /* Two bilinear passes at half the size read every second pixel as it is */
 static void test_resize_every_second(void)
 {
@@ -1783,6 +1903,7 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic/a1-ipu/resize-odd", test_resize_odd);
     qtest_add_func("ingenic/a1-ipu/resize-unlike", test_resize_unlike);
     qtest_add_func("ingenic/a1-ipu/resize-a1n", test_resize_a1n);
+    qtest_add_func("ingenic/a1-ipu/silicon", test_silicon);
     qtest_add_func("ingenic/a1-ipu/csc-nv12-rgb", test_csc_nv12_rgb);
     qtest_add_func("ingenic/a1-ipu/csc-rgb-nv12", test_csc_rgb_nv12);
     qtest_add_func("ingenic/a1-ipu/blend-over", test_blend_over);

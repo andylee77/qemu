@@ -423,7 +423,7 @@ static bool img_load(const Surface *sf, Img *im)
     Field f[4];
     unsigned bpp = type_bpp(sf->type);
     uint8_t alpha1 = sf->info & 0xff, alpha0 = sf->info >> 8 & 0xff;
-    /* NV12 comes out with alpha 0 on an A1N; taken for all without alpha */
+    /* NV12, RGB888 and RGB565 come out with alpha 0 on an A1N */
     uint8_t alpha_none = alpha_of(sf->info2, 0);
     g_autofree uint8_t *row = NULL;
     g_autofree uint8_t *crow = NULL;
