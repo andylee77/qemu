@@ -10,7 +10,9 @@
  *   +0x20 STATUS (a finished chain reads 3), cleared by writing the bits
  *   to +0x24; +0x2c masks it
  *   +0x00 and +0x1000 read the version 0x20210708; +0x80 reads 0x00140120
- *   +0x5c reads 0 while a job runs and 1 when idle (measured)
+ *   +0x5c counts the descriptors a chain has done in its low half, with
+ *   0x000d above it from the first chain after a reset on (measured; here
+ *   the count comes with the chain's end)
  *   +0x40 resets the register file to its reset values (write 1; reads 0
  *   at once); +0x1024 reads 0 and clears nothing
  *   +0x1010 starts the job the registers describe
@@ -86,6 +88,7 @@
 #define REG_SCALER      0x1110
 
 #define STATUS_DONE     0x3
+#define NODES_HIGH      0x000d0000
 #define VERSION         0x20210708
 #define ID2_VALUE       0x00140120
 #define STATUS_MASK_RESET 0x3
@@ -111,11 +114,14 @@
 #define DMA_ADDR_UV     2
 #define DMA_STRIDE      3
 #define DMA_INFO        4
+#define DMA_INFO2       5               /* not for OT */
 
 #define INFO_TYPE(i)    extract32(i, 16, 4)
+#define INFO_ORDER(i)   extract32(i, 20, 4)
 #define INFO_CHROMA     (1u << 30)
 #define INFO_EN         (1u << 31)
 #define INFO_CONST      (1u << 25)      /* FG: a constant colour in INFO3 */
+#define INFO_COPY       (1u << 26)      /* OT: bytes as they are */
 #define INFO_MIRROR     (1u << 28)      /* OT: each row turned round */
 
 /*
@@ -134,7 +140,7 @@ typedef struct Surface {
     uint32_t w, h;
     uint32_t addr, addr_uv;
     int32_t stride, stride_uv;
-    uint32_t info;
+    uint32_t info, info2;
     unsigned type;
 } Surface;
 
@@ -191,6 +197,7 @@ static void surface_load(IngenicA1IpuState *s, unsigned base, Surface *sf)
     sf->stride = (int16_t)r[DMA_STRIDE];
     sf->stride_uv = (int16_t)(r[DMA_STRIDE] >> 16);
     sf->info = r[DMA_INFO];
+    sf->info2 = r[DMA_INFO2];
     sf->type = INFO_TYPE(sf->info);
 }
 
@@ -229,10 +236,11 @@ static unsigned plane_unit(const Surface *sf, unsigned plane)
 
 /*
  * Rows from FG to OT without changing the pixels: the surfaces share a
- * type and a size. A negative FG stride reads the rows bottom up (the
- * start address stays the first row's), OT bit 28 turns each row round, the
- * clip box keeps what it holds or all but that, and a constant FG (bit 25)
- * fills with INFO3 in OT's format.
+ * type and a size, or OT bit 26 says so. Each row lies one stride, which is
+ * signed, after the one before. OT bit 28 turns each row round, the clip
+ * box keeps what it holds or all but that, and a constant FG (bit 25) fills
+ * with INFO3 in OT's format. Surfaces that overlap copy as memmove() would
+ * (measured, one row or pixel apart in each direction).
  */
 static void job_raw(IngenicA1IpuState *s, const Surface *src,
                     const Surface *dst, bool fill, uint32_t color)
@@ -258,21 +266,22 @@ static void job_raw(IngenicA1IpuState *s, const Surface *src,
         int32_t ss = plane ? src->stride_uv : src->stride;
         int32_t ds = plane ? dst->stride_uv : dst->stride;
 
+        bool upward = !fill && ss == ds && (ss > 0 ? da > sa : da < sa);
+
         if (!plane_geometry(dst, plane, &bytes, &rows)) {
             continue;
         }
         row = g_realloc(row, bytes);
         tmp = g_realloc(tmp, bytes);
-        for (uint32_t y = 0; y < rows; y++) {
-            uint32_t sy = ss < 0 ? rows - 1 - y : y;
-            hwaddr base = sa + (int64_t)sy * abs(ss);
+        for (uint32_t n = 0; n < rows; n++) {
+            uint32_t y = upward ? rows - 1 - n : n;
 
             if (fill) {
                 for (uint32_t i = 0; i < bytes; i++) {
                     row[i] = color >> (8 * (i % unit));
                 }
             } else {
-                mem_read(base, row, bytes);
+                mem_read(sa + (int64_t)y * ss, row, bytes);
             }
             if (mirror) {
                 for (uint32_t i = 0; i < bytes; i += unit) {
@@ -358,13 +367,14 @@ static uint32_t field_get(uint32_t v, Field f)
     return f.width ? extract32(v, f.shift, f.width) : 0;
 }
 
-static uint32_t field_put(uint32_t v, Field f, uint8_t c)
+/* one: the value from which a field of one bit, an alpha, is set */
+static uint32_t field_put(uint32_t v, Field f, uint8_t c, uint8_t one)
 {
     if (!f.width) {
         return v;
     }
     return deposit32(v, f.shift, f.width,
-                     f.width == 1 ? c >= 0x80 : c >> (8 - f.width));
+                     f.width == 1 ? c >= one : c >> (8 - f.width));
 }
 
 static uint8_t expand(unsigned v, unsigned width)
@@ -392,11 +402,20 @@ static void img_free(Img *im)
     im->px = NULL;
 }
 
-/* Row y of a surface: a negative stride reads the rows bottom up */
-static hwaddr surf_row(const Surface *sf, int32_t stride, hwaddr base,
-                       uint32_t rows, uint32_t y)
+/* A plane's alpha: its pixels' or, by INFO2 bits 9:8, something else */
+static unsigned alpha_of(uint32_t info2, unsigned pixel)
 {
-    return base + (int64_t)(stride < 0 ? rows - 1 - y : y) * abs(stride);
+    switch (info2 >> 8 & 3) {
+    case 0:
+        /* seen in ARGB8888 to ARGB8888 without OT bit 26 on an A1N */
+        return 0;
+    case 1:
+        return pixel;
+    case 2:
+        return info2 & 0xff;
+    default:
+        return (pixel * (info2 & 0xff) + 127) / 255;
+    }
 }
 
 static bool img_load(const Surface *sf, Img *im)
@@ -404,12 +423,11 @@ static bool img_load(const Surface *sf, Img *im)
     Field f[4];
     unsigned bpp = type_bpp(sf->type);
     uint8_t alpha1 = sf->info & 0xff, alpha0 = sf->info >> 8 & 0xff;
+    /* NV12 comes out with alpha 0 on an A1N; taken for all without alpha */
+    uint8_t alpha_none = alpha_of(sf->info2, 0);
     g_autofree uint8_t *row = NULL;
     g_autofree uint8_t *crow = NULL;
 
-    if (!alpha1 && !alpha0) {
-        alpha1 = 255;
-    }
     if (sf->w > IPU_MAX_DIM || sf->h > IPU_MAX_DIM) {
         return false;
     }
@@ -423,17 +441,16 @@ static bool img_load(const Surface *sf, Img *im)
         row = g_malloc(sf->w);
         crow = g_malloc0(sf->w + 2);
         for (uint32_t y = 0; y < sf->h; y++) {
-            uint32_t crows = half_rows ? DIV_ROUND_UP(sf->h, 2) : sf->h;
             uint32_t cy = half_rows ? y / 2 : y;
 
-            mem_read(surf_row(sf, sf->stride, sf->addr, sf->h, y), row, sf->w);
-            mem_read(surf_row(sf, sf->stride_uv, sf->addr_uv,
-                              crows, cy), crow, ROUND_UP(sf->w, 2));
+            mem_read(sf->addr + (int64_t)y * sf->stride, row, sf->w);
+            mem_read(sf->addr_uv + (int64_t)cy * sf->stride_uv, crow,
+                     ROUND_UP(sf->w, 2));
             for (uint32_t x = 0; x < sf->w; x++) {
                 uint8_t *p = im->px + ((size_t)y * sf->w + x) * 4;
                 uint8_t u = crow[x & ~1], v = crow[(x & ~1) + 1];
 
-                p[0] = 255;
+                p[0] = alpha_none;
                 p[1] = row[x];
                 p[2] = uv_first ? v : u;
                 p[3] = uv_first ? u : v;
@@ -441,13 +458,12 @@ static bool img_load(const Surface *sf, Img *im)
         }
         return true;
     }
-    if (!bpp || !type_fields(sf->type, sf->info >> 20 & 0xf, f)) {
+    if (!bpp || !type_fields(sf->type, INFO_ORDER(sf->info), f)) {
         return false;
     }
     row = g_malloc((size_t)sf->w * bpp);
     for (uint32_t y = 0; y < sf->h; y++) {
-        mem_read(surf_row(sf, sf->stride, sf->addr, sf->h, y), row,
-                 sf->w * bpp);
+        mem_read(sf->addr + (int64_t)y * sf->stride, row, sf->w * bpp);
         for (uint32_t x = 0; x < sf->w; x++) {
             uint32_t v = 0;
             uint8_t *p = im->px + ((size_t)y * sf->w + x) * 4;
@@ -458,14 +474,10 @@ static bool img_load(const Surface *sf, Img *im)
             for (unsigned c = 0; c < 4; c++) {
                 unsigned raw = field_get(v, f[c]);
 
-                if (!f[c].width) {
-                    p[c] = 255;
-                } else if (c == 0 && f[c].width == 1) {
-                    p[c] = raw ? alpha1 : alpha0;
-                } else {
-                    p[c] = expand(raw, f[c].width);
-                }
+                p[c] = c == 0 && f[c].width == 1 ? raw ? alpha1 : alpha0 :
+                       expand(raw, f[c].width);
             }
+            p[0] = alpha_of(sf->info2, p[0]);
         }
     }
     return true;
@@ -485,12 +497,14 @@ static bool img_store(IngenicA1IpuState *s, const Surface *dst, const Img *im)
     uint32_t cw = s->regs[REG_CLIP / 4 + 1] >> 16;
     uint32_t ch = s->regs[REG_CLIP / 4 + 1] & 0xffff;
     unsigned bpp = type_bpp(dst->type);
+    /* 0 set the bit for every alpha on an A1N; libimp has 0x80 */
+    uint8_t alpha_one = dst->info >> 8 & 0xff;
     Field f[4];
     g_autofree uint8_t *row = NULL;
     uint32_t w = im->w;
 
     if (!type_planar(dst->type) &&
-        (!bpp || !type_fields(dst->type, dst->info >> 20 & 0xf, f))) {
+        (!bpp || !type_fields(dst->type, INFO_ORDER(dst->info), f))) {
         return false;
     }
     row = g_malloc((size_t)w * 4);
@@ -537,7 +551,7 @@ static bool img_store(IngenicA1IpuState *s, const Surface *dst, const Img *im)
                     uint32_t v = 0;
 
                     for (unsigned c = 0; c < 4; c++) {
-                        v = field_put(v, f[c], p[c]);
+                        v = field_put(v, f[c], p[c], alpha_one);
                     }
                     for (unsigned i = 0; i < bpp; i++) {
                         o[i] = v >> (8 * i);
@@ -707,25 +721,13 @@ static void img_csc(const uint32_t *r, Img *im)
 /*
  * The blend of FG over BK (OSD at +0x1108: bit 31 on, the command in bits
  * 3:0, the factor modes of BK and FG, the TDE's source 1 and 2, in bits 7:4
- * and 11:8). A surface's alpha is its pixel alpha; INFO2 bits 9:8 of 2 make
- * it the global alpha in INFO2 bits 7:0 and of 3 the two multiplied.
+ * and 11:8). A surface's alpha is by INFO2 bits 9:8 the pixel's (1), the
+ * global one in INFO2 bits 7:0 (2) or the two multiplied (3).
  * Commands other than 0 (use the modes) and 14 (the same) set the factors
  * the Porter-Duff way, on straight alpha.
  */
 enum { F_ZERO, F_ONE, F_S2C, F_IS2C, F_S2A, F_IS2A, F_S1C, F_IS1C, F_S1A,
        F_IS1A, F_S2ASAT };
-
-static unsigned alpha_of(uint32_t info2, unsigned pixel)
-{
-    switch (info2 >> 8 & 3) {
-    case 2:
-        return info2 & 0xff;
-    case 3:
-        return (pixel * (info2 & 0xff) + 127) / 255;
-    default:
-        return pixel;
-    }
-}
 
 static void blend_modes(unsigned cmd, unsigned m1, unsigned m2,
                         unsigned *f1, unsigned *f2)
@@ -800,9 +802,7 @@ static bool img_blend(IngenicA1IpuState *s, Img *fg)
         const uint8_t *b = bg.px + i * 4;
         unsigned p1[4], p2[4];
 
-        p1[0] = alpha_of(s->regs[REG_BK / 4 + 5], b[0]);
-        p2[0] = alpha_of(s->regs[REG_FG / 4 + 5], q[0]);
-        for (unsigned c = 1; c < 4; c++) {
+        for (unsigned c = 0; c < 4; c++) {
             p1[c] = b[c];
             p2[c] = q[c];
         }
@@ -825,7 +825,8 @@ static const struct {
     { 0x1040, 0x028001e0 }, { 0x1050, 0xff }, { 0x1054, 0xff },
     { 0x1060, 0x028001e0 }, { 0x1070, 0xff }, { 0x1074, 0xff },
     { 0x1080, 0x028001e0 }, { 0x10a0, 0x028001e0 }, { 0x10b0, 0xff },
-    { 0x10d0, 0x80100000 },
+    { 0x10d0, 0x80100000 }, { 0x1114, 0x4000 }, { 0x1118, 0x4000 },
+    { 0x1120, 0x8080 }, { 0x1140, 0x028001e0 }, { 0x1144, 0xff },
 };
 
 /* The bits a register keeps; the others read 0, 0xffffffff if not listed */
@@ -854,6 +855,22 @@ static void ipu_clear_job_regs(IngenicA1IpuState *s)
     for (unsigned i = 0; i < ARRAY_SIZE(job_reset); i++) {
         s->regs[job_reset[i].reg / 4] = job_reset[i].val;
     }
+}
+
+/* No scale, blend or conversion: would the pixels come out as they are? */
+static bool job_plain(const Surface *src, const Surface *dst)
+{
+    if (src->type != dst->type || src->w != dst->w || src->h != dst->h ||
+        INFO_ORDER(src->info) != INFO_ORDER(dst->info)) {
+        return false;
+    }
+    if (src->type < 4 || type_planar(src->type)) {
+        return true;
+    }
+    return (src->info2 >> 8 & 3) == 1 &&
+           (src->type != 6 ||
+            ((src->info & 0xff) >= (dst->info >> 8 & 0xff) &&
+             (src->info >> 8 & 0xff) < (dst->info >> 8 & 0xff)));
 }
 
 static bool ipu_run_job(IngenicA1IpuState *s, const Job *job)
@@ -887,7 +904,7 @@ static bool ipu_run_job(IngenicA1IpuState *s, const Job *job)
         return false;
     }
     if (!scaling && !blending && !(s->regs[REG_CSC / 4] & 3) &&
-        src.type == dst.type && src.w == dst.w && src.h == dst.h) {
+        (fill || dst.info & INFO_COPY || job_plain(&src, &dst))) {
         job_raw(s, &src, &dst, fill, s->regs[REG_FG / 4 + 6]);
     } else {
         Img im = { 0 };
@@ -964,6 +981,7 @@ static void ipu_done(void *opaque)
     IngenicA1IpuState *s = opaque;
 
     s->running = false;
+    s->nodes = NODES_HIGH | (s->nodes_due & 0xffff);
     s->status |= STATUS_DONE;
     s->iip_raw |= IIP_DONE;
     ipu_update_irq(s);
@@ -1046,6 +1064,8 @@ static void ipu_go(IngenicA1IpuState *s)
         g_usleep(s->host_delay_ms * 1000);
     }
     s->running = true;
+    s->nodes = NODES_HIGH;
+    s->nodes_due = n;
     end = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->busy_ns;
     /* a timer all the same: running without one means a job just done */
     timer_mod(s->timer, endless ? CHAIN_NEVER : end);
@@ -1061,6 +1081,7 @@ static void ipu_reset_regs(IngenicA1IpuState *s)
     s->iip_raw = 0;
     s->iip_mask = 0;
     s->running = false;
+    s->nodes = 0;
     timer_del(s->timer);
     ipu_update_irq(s);
 }
@@ -1084,9 +1105,9 @@ static uint64_t ipu_read(void *opaque, hwaddr addr, unsigned size)
     case REG_ID2:
         return ID2_VALUE;
     case REG_GO:
-        return s->running;
+        return 0;
     case REG_IDLE:
-        return !s->running;
+        return s->nodes;
     case REG_CHAIN:
         return s->chain;
     case REG_STATUS:
@@ -1217,10 +1238,22 @@ static void ipu_init(Object *obj)
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
 }
 
+static int ipu_post_load(void *opaque, int version_id)
+{
+    IngenicA1IpuState *s = opaque;
+
+    if (version_id < 2) {
+        s->nodes_due = 1;
+        s->nodes = NODES_HIGH | !s->running;
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_ipu = {
     .name = "ingenic-a1-ipu",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
+    .post_load = ipu_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, IngenicA1IpuState, INGENIC_A1_IPU_NREGS),
         VMSTATE_UINT32(status, IngenicA1IpuState),
@@ -1230,6 +1263,8 @@ static const VMStateDescription vmstate_ipu = {
         VMSTATE_UINT32(chain, IngenicA1IpuState),
         VMSTATE_BOOL(running, IngenicA1IpuState),
         VMSTATE_TIMER_PTR(timer, IngenicA1IpuState),
+        VMSTATE_UINT32_V(nodes, IngenicA1IpuState, 2),
+        VMSTATE_UINT32_V(nodes_due, IngenicA1IpuState, 2),
         VMSTATE_END_OF_LIST()
     }
 };

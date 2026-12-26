@@ -34,6 +34,8 @@ struct IngenicA1IpuState {
     uint32_t iip_raw;           /* +0x1014, cleared through +0x1018 */
     uint32_t iip_mask;          /* +0x101c */
     uint32_t chain;             /* +0x14: the descriptor to run at +0x10 */
+    uint32_t nodes;             /* +0x5c */
+    uint32_t nodes_due;         /* its low half when the chain is done */
     int64_t busy_ns;            /* how long the descriptor in flight takes */
     uint64_t work;              /* pixels the chain went through so far */
     bool running;

@@ -46,6 +46,8 @@
 #define T_ARGB8888      4
 #define T_ARGB1555      6
 #define T_NV12          8
+#define PIXEL_ALPHA     0x100           /* INFO2 */
+#define ALPHA_LIMIT     0x8000          /* OT's INFO, as libimp has it */
 #define INFO(type, order) (1u << 31 | (order) << 20 | (type) << 16 | 0xff)
 
 typedef struct Desc {
@@ -128,8 +130,8 @@ static void job_fg_ot(Desc *d, uint32_t op, uint32_t w, uint32_t h,
                       uint32_t src, uint32_t sstride, uint32_t sinfo,
                       uint32_t dst, uint32_t dstride, uint32_t dinfo)
 {
-    uint32_t fg[7] = { w << 16 | h, src, 0, sstride, sinfo, 0, 0 };
-    uint32_t ot[5] = { w << 16 | h, dst, 0, dstride, dinfo };
+    uint32_t fg[7] = { w << 16 | h, src, 0, sstride, sinfo, PIXEL_ALPHA, 0 };
+    uint32_t ot[5] = { w << 16 | h, dst, 0, dstride, dinfo | ALPHA_LIMIT };
 
     desc_begin(d, op);
     desc_regs(d, REG_FG, 7, fg);
@@ -166,7 +168,9 @@ static void test_reset(void)
         { 0x1054, 0xff }, { 0x1060, 0x028001e0 }, { 0x1070, 0xff },
         { 0x1074, 0xff }, { 0x1080, 0x028001e0 }, { 0x10a0, 0x028001e0 },
         { 0x10b0, 0xff }, { 0x10d0, 0x80100000 }, { 0x10d4, 0 },
-        { 0x10fc, 0 },
+        { 0x10fc, 0 }, { 0x1110, 0 }, { 0x1114, 0x4000 }, { 0x1118, 0x4000 },
+        { 0x1120, 0x8080 }, { 0x1140, 0x028001e0 }, { 0x1144, 0xff },
+        { 0x5c, 0 },
     };
 
     for (unsigned i = 0; i < ARRAY_SIZE(rv); i++) {
@@ -285,7 +289,10 @@ static void test_copy_argb(void)
     qtest_quit(qts);
 }
 
-/* A negative FG stride reads the rows bottom up: a vertical flip */
+/*
+ * A negative stride goes up from the address given, the last row's: a flip,
+ * as libimp's overturn does it (its CRC on an A1N is this result's)
+ */
 static void test_copy_flip(void)
 {
     QTestState *qts = ipu_init();
@@ -303,7 +310,7 @@ static void test_copy_flip(void)
     qtest_memwrite(qts, SRC, src, sizeof(src));
     memset(got, 0, sizeof(got));
     qtest_memwrite(qts, DST, got, sizeof(got));
-    job_fg_ot(&d, 5, W, H, SRC, (uint16_t)-S,
+    job_fg_ot(&d, 5, W, H, SRC + (H - 1) * S, (uint16_t)-S,
               INFO(T_ARGB1555, 0), DST, S, INFO(T_ARGB1555, 0));
     desc_put(&d, qts, DESC);
     ipu_go(qts, DESC);
@@ -320,7 +327,7 @@ static void test_copy_nv12(void)
     uint8_t y[S * H], uv[S * H / 2], gy[S * H], guv[S * H / 2];
     Desc d;
     uint32_t fg[7] = { W << 16 | H, SRC, SRC_UV, (S << 16) | S,
-                       INFO(T_NV12, 0) | 1u << 30, 0, 0 };
+                       INFO(T_NV12, 0) | 1u << 30, PIXEL_ALPHA, 0 };
     uint32_t ot[5] = { W << 16 | H, DST, DST_UV, (S << 16) | S,
                        INFO(T_NV12, 0) | 1u << 30 };
 
@@ -533,7 +540,7 @@ static void resize_job(QTestState *qts, unsigned sw, unsigned sh,
 {
     uint32_t sc[6] = { 0x10011, (sw << 14) / dw, (sh << 14) / dh, 0, 0, 0 };
     uint32_t fg[7] = { sw << 16 | sh, SRC, 0, sstride, INFO(T_ARGB8888, 0),
-                       0, 0 };
+                       PIXEL_ALPHA, 0 };
     uint32_t ot[5] = { dw << 16 | dh, DST, 0, dstride, INFO(T_ARGB8888, 0) };
     Desc d;
 
@@ -698,7 +705,8 @@ static void test_resize_every_second(void)
     QTestState *qts = ipu_init();
     uint8_t src[8 * 4 * 4], got[4 * 2 * 4];
     uint32_t sc[6] = { 0x10011, 0x8000, 0x8000, 0, 0, 0 };
-    uint32_t fg[7] = { 8 << 16 | 4, SRC, 0, 32, INFO(T_ARGB8888, 0), 0, 0 };
+    uint32_t fg[7] = { 8 << 16 | 4, SRC, 0, 32, INFO(T_ARGB8888, 0),
+                       PIXEL_ALPHA, 0 };
     uint32_t ot[5] = { 4 << 16 | 2, DST, 0, 16, INFO(T_ARGB8888, 0) };
     Desc d;
 
@@ -749,7 +757,7 @@ static void test_csc_nv12_rgb(void)
     uint8_t y[W * H], uv[W * H / 2];
     uint16_t got[W * H];
     uint32_t fg[7] = { W << 16 | H, SRC, SRC_UV, W << 16 | W,
-                       INFO(T_NV12, 0) | 1u << 30, 0, 0 };
+                       INFO(T_NV12, 0) | 1u << 30, PIXEL_ALPHA, 0 };
     uint32_t ot[5] = { W << 16 | H, DST, 0, W * 2, INFO(T_ARGB1555, 0) };
     Desc d;
 
@@ -790,7 +798,8 @@ static void test_csc_rgb_nv12(void)
     QTestState *qts = ipu_init();
     enum { W = 8, H = 4 };
     uint8_t src[W * H * 4], y[W * H], uv[W * H / 2];
-    uint32_t fg[7] = { W << 16 | H, SRC, 0, W * 4, INFO(T_ARGB8888, 0), 0, 0 };
+    uint32_t fg[7] = { W << 16 | H, SRC, 0, W * 4, INFO(T_ARGB8888, 0),
+                       PIXEL_ALPHA, 0 };
     uint32_t ot[5] = { W << 16 | H, DST, DST_UV, W << 16 | W,
                        INFO(T_NV12, 0) | 1u << 30 };
     Desc d;
@@ -838,7 +847,8 @@ static void blend_case(uint32_t cmd, uint32_t m1, uint32_t m2, int alpha)
     enum { W = 8, H = 4 };
     uint8_t fgp[W * H * 4], bgp[W * H * 4], got[W * H * 4];
     uint32_t bk[7] = { W << 16 | H, SRC + 0x1000, 0, W * 4,
-                       INFO(T_ARGB8888, 0), 0, 0 };
+                       INFO(T_ARGB8888, 0),
+                       PIXEL_ALPHA, 0 };
     uint32_t fg[7] = { W << 16 | H, SRC, 0, W * 4, INFO(T_ARGB8888, 0),
                        2 << 8 | alpha, 0 };
     uint32_t ot[5] = { W << 16 | H, DST, 0, W * 4, INFO(T_ARGB8888, 0) };
@@ -910,9 +920,10 @@ static void test_regs_cleared(void)
     desc_begin(&d, 2);
     desc_regs(&d, 0x1020, 1, &one);
     {
-        uint32_t fg[7] = { W << 16 | H, SRC, 0, S, INFO(T_ARGB1555, 0), 0, 0 };
+        uint32_t fg[7] = { W << 16 | H, SRC, 0, S, INFO(T_ARGB1555, 0),
+                           PIXEL_ALPHA, 0 };
         uint32_t ot[5] = { W << 16 | H, DST + 0x1000, 0, S,
-                           INFO(T_ARGB1555, 0) };
+                           INFO(T_ARGB1555, 0) | ALPHA_LIMIT };
 
         desc_regs(&d, REG_FG, 7, fg);
         desc_regs(&d, REG_OT, 5, ot);
@@ -954,10 +965,11 @@ static void test_chain(void)
 }
 
 /*
- * A finished job reads STATUS 3 and IIP raw bit 0, +0x5c is 0 while it runs
- * and 1 idle, and the IRQ drops once both are cleared (all measured on an
- * A1N, which sets IIP raw bit 0 about 1 us before STATUS; here they come
- * together so that the driver's handler never finds STATUS clear)
+ * A finished job reads STATUS 3 and IIP raw bit 0, the low half of +0x5c is
+ * 0 while it runs and the number of descriptors after it, and the IRQ drops
+ * once both are cleared (all measured on an A1N, which sets IIP raw bit 0
+ * about 1 us before STATUS; here they come together so that the driver's
+ * handler never finds STATUS clear)
  */
 static void test_done_bits(void)
 {
@@ -970,12 +982,13 @@ static void test_done_bits(void)
     job_fg_ot(&d, 2, 8, 2, SRC, 32, INFO(T_ARGB8888, 0), DST, 32,
               INFO(T_ARGB8888, 0));
     desc_put(&d, qts, DESC);
-    g_assert_cmphex(qtest_readl(qts, IPU + IDLE), ==, 1);
-    ipu_go(qts, DESC);
     g_assert_cmphex(qtest_readl(qts, IPU + IDLE), ==, 0);
+    ipu_go(qts, DESC);
+    g_assert_cmphex(qtest_readl(qts, IPU + IDLE), ==, 0x000d0000);
+    g_assert_cmphex(qtest_readl(qts, IPU + GO), ==, 0);
     g_assert_cmphex(qtest_readl(qts, IPU + IIP_RAW), ==, 0);
     ipu_wait_done(qts);
-    g_assert_cmphex(qtest_readl(qts, IPU + IDLE), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, IPU + IDLE), ==, 0x000d0001);
     g_assert_cmphex(qtest_readl(qts, IPU + IIP_RAW), ==, 1);
     qtest_writel(qts, IPU + STATUS_CLR, 3);
     g_assert_cmphex(qtest_readl(qts, INTC_ISR1) >> 14 & 1, ==, 0);
@@ -994,7 +1007,7 @@ static void job_time_case(unsigned sw, unsigned sh, unsigned dw, unsigned dh,
     unsigned hs = (sw << 14) / dw, vs = (sh << 14) / dh;
     uint32_t sc[6] = { 0x10011, hs, vs, 0, 0, 0 };
     uint32_t fg[7] = { sw << 16 | sh, SRC, 0, sw * 4, INFO(T_ARGB8888, 0),
-                       0, 0 };
+                       PIXEL_ALPHA, 0 };
     uint32_t ot[5] = { dw << 16 | dh, DST, 0, dw * 4, INFO(T_ARGB8888, 0) };
     Desc d;
 
@@ -1033,7 +1046,7 @@ static void test_stale_job(void)
     QTestState *qts = ipu_init();
     uint32_t sc[6] = { 0x10011, (128 << 14) / 256, (64 << 14) / 128, 0, 0, 0 };
     uint32_t fg[7] = { 128 << 16 | 64, SRC, 0, 128 * 4, INFO(T_ARGB8888, 0),
-                       0, 0 };
+                       PIXEL_ALPHA, 0 };
     uint32_t ot[5] = { 256 << 16 | 128, DST, 0, 256 * 4, INFO(T_ARGB8888, 0) };
     Desc d;
 
@@ -1050,7 +1063,7 @@ static void test_stale_job(void)
     ipu_go(qts, DESC);
     /* the new user finds it busy, and a GO of its own changes nothing */
     qtest_clock_step(qts, 20000);
-    g_assert_cmphex(qtest_readl(qts, IPU + IDLE), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, IPU + IDLE), ==, 0x000d0000);
     g_assert_cmphex(qtest_readl(qts, IPU + STATUS), ==, 0);
     ipu_go(qts, DESC);
     qtest_clock_step(qts, 20000);
@@ -1169,6 +1182,45 @@ static void test_fmt24(void)
     qtest_quit(qts);
 }
 
+/*
+ * ARGB8888 of each channel order to each: a V4L2 driver's conversions, which
+ * an A1N does right. The bytes in memory of order 0 are B G R A, of 5
+ * R G B A, of 8 A B G R and of 13 A R G B.
+ */
+static void test_order(void)
+{
+    static const uint8_t order[4] = { 0, 5, 8, 13 };
+    /* where R, G, B and A lie */
+    static const uint8_t at[4][4] = {
+        { 2, 1, 0, 3 }, { 0, 1, 2, 3 }, { 3, 2, 1, 0 }, { 1, 2, 3, 0 },
+    };
+    QTestState *qts = ipu_init();
+    uint8_t src[32], got[32];
+
+    for (unsigned i = 0; i < sizeof(src); i++) {
+        src[i] = i * 53 + 7;
+    }
+    qtest_memwrite(qts, SRC, src, sizeof(src));
+    for (int from = 0; from < 4; from++) {
+        for (int to = 0; to < 4; to++) {
+            Desc d;
+
+            job_fg_ot(&d, 8, 4, 2, SRC, 16, INFO(T_ARGB8888, order[from]),
+                      DST, 16, INFO(T_ARGB8888, order[to]));
+            run_job(qts, &d);
+            qtest_memread(qts, DST, got, sizeof(got));
+            for (unsigned i = 0; i < sizeof(src); i += 4) {
+                for (int c = 0; c < 4; c++) {
+                    g_assert_cmphex(got[i + at[to][c]], ==,
+                                    src[i + at[from][c]]);
+                }
+            }
+            ipu_ack(qts);
+        }
+    }
+    qtest_quit(qts);
+}
+
 /* NV12 to each 24-bit type, the job of a video player: grey stays grey */
 static void test_nv12_fmt24(void)
 {
@@ -1187,7 +1239,7 @@ static void test_nv12_fmt24(void)
         unsigned type = fmt24[k].type, order = fmt24[k].order;
         unsigned a = type == 5 ? (order < 8 ? 2 : 0) : 3;
         uint32_t fg[7] = { W << 16 | H, SRC, SRC_UV, W << 16 | W,
-                           INFO(T_NV12, 0) | 1u << 30, 0, 0 };
+                           INFO(T_NV12, 0) | 1u << 30, PIXEL_ALPHA, 0 };
         uint32_t ot[5] = { W << 16 | H, DST, 0, W * 3, INFO(type, order) };
 
         desc_begin(&d, 8);
@@ -1219,10 +1271,10 @@ static void check_endless(QTestState *qts)
     ipu_go(qts, DESC);
     qtest_clock_step(qts, 100000000000ll);
     g_assert_cmphex(qtest_readl(qts, IPU + STATUS), ==, 0);
-    g_assert_cmphex(qtest_readl(qts, IPU + GO), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, IPU + IDLE), ==, 0x000d0000);
     g_assert_cmphex(qtest_readl(qts, INTC_ISR1) >> 14 & 1, ==, 0);
     qtest_writel(qts, IPU + RESET, 1);
-    g_assert_cmphex(qtest_readl(qts, IPU + GO), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, IPU + IDLE), ==, 0);
     job_fg_ot(&d, 2, 8, 2, SRC, 32, INFO(T_ARGB8888, 0), DST, 32,
               INFO(T_ARGB8888, 0));
     desc_put(&d, qts, DESC + 0x800);
@@ -1295,6 +1347,117 @@ static void test_long_chain(void)
     ipu_wait_done(qts);
     qtest_memread(qts, DST, got, sizeof(got));
     g_assert_cmpmem(got, sizeof(got), want, sizeof(want));
+    g_assert_cmphex(qtest_readl(qts, IPU + IDLE), ==, 0x000d0100);
+    qtest_quit(qts);
+}
+
+/*
+ * The alpha of a conversion: with INFO2 bits 9:8 = 1 the pixel's, 0 for
+ * NV12, which has none, and 0 for all if they are 0. A one-bit alpha is set
+ * from the value in OT's INFO bits 15:8 on. All seen on an A1N, but the
+ * last with a limit of 0 only.
+ */
+static void test_alpha(void)
+{
+    static const uint32_t px[4] = { 0x00112233, 0x7f445566, 0x80778899,
+                                    0xffaabbcc };
+    QTestState *qts = ipu_init();
+    uint32_t src[4], got[4];
+    uint16_t got16[4];
+
+    for (int i = 0; i < 4; i++) {
+        src[i] = cpu_to_le32(px[i]);
+    }
+    qtest_memwrite(qts, SRC, src, sizeof(src));
+    for (int mode = 0; mode < 2; mode++) {
+        uint32_t fg[7] = { 4 << 16 | 1, SRC, 0, 16, INFO(T_ARGB8888, 0),
+                           mode << 8, 0 };
+        uint32_t ot[5] = { 4 << 16 | 1, DST, 0, 16, INFO(T_ARGB8888, 0) };
+        Desc d;
+
+        desc_begin(&d, 8);
+        desc_regs(&d, REG_FG, 7, fg);
+        desc_regs(&d, REG_OT, 5, ot);
+        desc_kick(&d);
+        run_job(qts, &d);
+        qtest_memread(qts, DST, got, sizeof(got));
+        for (int i = 0; i < 4; i++) {
+            g_assert_cmphex(le32_to_cpu(got[i]), ==,
+                            mode ? px[i] : px[i] & 0xffffff);
+        }
+        ipu_ack(qts);
+    }
+    for (int limit = 0; limit <= 0x80; limit += 0x80) {
+        uint32_t fg[7] = { 4 << 16 | 1, SRC, 0, 16, INFO(T_ARGB8888, 0),
+                           PIXEL_ALPHA, 0 };
+        uint32_t ot[5] = { 4 << 16 | 1, DST, 0, 8,
+                           INFO(T_ARGB1555, 0) | limit << 8 };
+        Desc d;
+
+        desc_begin(&d, 8);
+        desc_regs(&d, REG_FG, 7, fg);
+        desc_regs(&d, REG_OT, 5, ot);
+        desc_kick(&d);
+        run_job(qts, &d);
+        qtest_memread(qts, DST, got16, sizeof(got16));
+        for (int i = 0; i < 4; i++) {
+            g_assert_cmpint(le16_to_cpu(got16[i]) >> 15, ==,
+                            px[i] >> 24 >= limit);
+        }
+        ipu_ack(qts);
+    }
+    {
+        uint32_t fg[7] = { 4 << 16 | 1, SRC, SRC, 16 << 16 | 16,
+                           INFO(T_NV12, 0) | 1u << 30, PIXEL_ALPHA, 0 };
+        uint32_t ot[5] = { 4 << 16 | 1, DST, 0, 16, INFO(T_ARGB8888, 0) };
+        Desc d;
+
+        desc_begin(&d, 8);
+        desc_regs(&d, REG_FG, 7, fg);
+        desc_regs(&d, REG_OT, 5, ot);
+        desc_regs(&d, 0x10d0, 6, csc_yuv2rgb);
+        desc_kick(&d);
+        run_job(qts, &d);
+        qtest_memread(qts, DST, got, sizeof(got));
+        for (int i = 0; i < 4; i++) {
+            g_assert_cmphex(le32_to_cpu(got[i]) >> 24, ==, 0);
+        }
+    }
+    qtest_quit(qts);
+}
+
+/* A copy within one surface is memmove()'s, whichever way it goes */
+static void test_overlap(void)
+{
+    static const int moves[5][2] = {
+        { 0, 1 }, { 0, -1 }, { 1, 0 }, { -1, 0 }, { 1, 1 },
+    };
+    enum { W = 32, H = 16 };
+    QTestState *qts = ipu_init();
+    uint32_t src[W * H], want[W * H], got[W * H];
+
+    for (unsigned i = 0; i < W * H; i++) {
+        src[i] = i * 2654435761u;
+    }
+    for (unsigned m = 0; m < ARRAY_SIZE(moves); m++) {
+        int dx = moves[m][0], dy = moves[m][1];
+        int sx = dx < 0, sy = dy < 0;
+        int from = sy * W + sx, to = (sy + dy) * W + sx + dx;
+        Desc d;
+
+        memcpy(want, src, sizeof(want));
+        for (int y = 0; y < H - 1; y++) {
+            memcpy(want + to + y * W, src + from + y * W, (W - 1) * 4);
+        }
+        qtest_memwrite(qts, SRC, src, sizeof(src));
+        job_fg_ot(&d, 2, W - 1, H - 1, SRC + from * 4, W * 4,
+                  INFO(T_ARGB8888, 0), SRC + to * 4, W * 4,
+                  INFO(T_ARGB8888, 0) | 1u << 26);
+        run_job(qts, &d);
+        qtest_memread(qts, SRC, got, sizeof(got));
+        g_assert_cmpmem(got, sizeof(got), want, sizeof(want));
+        ipu_ack(qts);
+    }
     qtest_quit(qts);
 }
 
@@ -1580,7 +1743,8 @@ static void test_bad_job(void)
 {
     QTestState *qts = ipu_init();
     Desc d;
-    uint32_t fg[7] = { 8 << 16 | 8, SRC, 0, 64, INFO(T_ARGB8888, 0), 0, 0 };
+    uint32_t fg[7] = { 8 << 16 | 8, SRC, 0, 64, INFO(T_ARGB8888, 0),
+                       PIXEL_ALPHA, 0 };
     uint32_t ot[5] = { 4 << 16 | 4, DST, 0, 64, INFO(T_ARGB1555, 0) };
 
     desc_begin(&d, 2);
@@ -1612,7 +1776,8 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic/a1-ipu/mirror", test_mirror);
     qtest_add_func("ingenic/a1-ipu/clip-inside", test_clip_inside);
     qtest_add_func("ingenic/a1-ipu/clip-outside", test_clip_outside);
-    qtest_add_func("ingenic/a1-ipu/resize-every-second", test_resize_every_second);
+    qtest_add_func("ingenic/a1-ipu/resize-every-second",
+                   test_resize_every_second);
     qtest_add_func("ingenic/a1-ipu/resize-half", test_resize_half);
     qtest_add_func("ingenic/a1-ipu/resize-up", test_resize_up);
     qtest_add_func("ingenic/a1-ipu/resize-odd", test_resize_odd);
@@ -1628,9 +1793,12 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic/a1-ipu/job-time", test_job_time);
     qtest_add_func("ingenic/a1-ipu/stale-job", test_stale_job);
     qtest_add_func("ingenic/a1-ipu/fmt24", test_fmt24);
+    qtest_add_func("ingenic/a1-ipu/order", test_order);
     qtest_add_func("ingenic/a1-ipu/nv12-fmt24", test_nv12_fmt24);
     qtest_add_func("ingenic/a1-ipu/endless", test_endless);
     qtest_add_func("ingenic/a1-ipu/long-chain", test_long_chain);
+    qtest_add_func("ingenic/a1-ipu/alpha", test_alpha);
+    qtest_add_func("ingenic/a1-ipu/overlap", test_overlap);
     qtest_add_func("ingenic/a1-ipu/hostile", test_hostile);
     qtest_add_func("ingenic/a1-ipu/slow-host", test_slow_host);
 #ifdef CONFIG_LINUX
