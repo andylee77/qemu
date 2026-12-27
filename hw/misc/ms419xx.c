@@ -56,6 +56,11 @@
  * the next with the high byte, for a master that shifts its bits one byte
  * behind the exchange (ingenic-gpio-spi).
  *
+ * "cs-pin" takes the chip select from a pad of the SoC's controller, for a
+ * driver that sets it as a GPIO and leaves the SSI's own CE pins alone (the
+ * EZVIZ CS-MY3-3WHY's ez_ms419x9: PB30): give the device a "cs" of 2, which
+ * no SSI controller wires, so that the pad alone selects it.
+ *
  * "vd-pin" is the VD_FZ input, a GPIO of the SoC's controller (the sample's
  * VDFZ, PB31); "reset-pin" holds the registers at their initial values while
  * at "reset-level". The datasheet's RSTB is active low, but the sample's
@@ -105,7 +110,7 @@ struct Ms419xxState {
     SSIPeripheral parent_obj;
 
     DeviceState *gpio;
-    int32_t vd_pin, reset_pin;
+    int32_t vd_pin, reset_pin, cs_pin;
     int32_t range;
     int32_t range_m[2];
     uint32_t reset_level;
@@ -459,6 +464,10 @@ static void ms_realize(SSIPeripheral *dev, Error **errp)
             return;
         }
     }
+    if (s->cs_pin >= (int32_t)pins) {
+        error_setg(errp, "cs-pin is a GPIO under %u", pins);
+        return;
+    }
     if (s->vd_pin >= (int32_t)pins || s->reset_pin >= (int32_t)pins ||
         s->range < 0 || s->reset_level > 1 || !s->oscin) {
         error_setg(errp, "vd-pin and reset-pin are GPIOs under %u, range "
@@ -471,6 +480,10 @@ static void ms_realize(SSIPeripheral *dev, Error **errp)
     if (s->vd_pin >= 0) {
         qdev_connect_gpio_out_named(s->gpio, "pad", s->vd_pin,
                                     qdev_get_gpio_in_named(d, "vd", 0));
+    }
+    if (s->cs_pin >= 0) {
+        qdev_connect_gpio_out_named(s->gpio, "pad", s->cs_pin,
+                                    qdev_get_gpio_in_named(d, SSI_GPIO_CS, 0));
     }
     if (s->reset_pin >= 0) {
         qdev_connect_gpio_out_named(s->gpio, "pad", s->reset_pin,
@@ -519,6 +532,7 @@ static const Property ms_props[] = {
     DEFINE_PROP_LINK("gpio", Ms419xxState, gpio, TYPE_DEVICE, DeviceState *),
     DEFINE_PROP_INT32("vd-pin", Ms419xxState, vd_pin, -1),
     DEFINE_PROP_INT32("reset-pin", Ms419xxState, reset_pin, -1),
+    DEFINE_PROP_INT32("cs-pin", Ms419xxState, cs_pin, -1),
     DEFINE_PROP_UINT32("reset-level", Ms419xxState, reset_level, 1),
     DEFINE_PROP_UINT32("oscin", Ms419xxState, oscin, 27000000),
     DEFINE_PROP_INT32("range", Ms419xxState, range, 0),

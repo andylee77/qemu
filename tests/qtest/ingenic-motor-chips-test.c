@@ -353,6 +353,43 @@ static void test_ms419xx(void)
     qtest_quit(qts);
 }
 
+/*
+ * A chip select on a pad: the EZVIZ driver sets PB30 as a GPIO and uses
+ * no SSI CE pin, so the device sits on cs 2 and only the pad selects it
+ */
+static void test_ms419xx_cs_pin(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-t31 "
+                                 "-global ingenic-t31.soc-variant=t31x "
+                                 "-device ms419xx,id=ms,bus=ssi0,cs=2,"
+                                 "cs-pin=62,variant=ms41939");
+    uint16_t v;
+
+    /* the pad low: the chip hears nothing, whatever the SSI does */
+    gpio_out(qts, 62, 0);
+    ms_write(qts, 0x27, 0x0005);
+    gpio_out(qts, 62, 1);
+    v = ms_read(qts, 0x27);
+    gpio_out(qts, 62, 0);
+    g_assert_cmphex(v, ==, 0x0003);
+
+    /* high around each frame, as the driver does */
+    gpio_out(qts, 62, 1);
+    ms_write(qts, 0x27, 0x0005);
+    gpio_out(qts, 62, 0);
+    gpio_out(qts, 62, 1);
+    v = ms_read(qts, 0x27);
+    gpio_out(qts, 62, 0);
+    g_assert_cmphex(v, ==, 0x0005);
+    gpio_out(qts, 62, 1);
+    ms_write(qts, 0x24, 0x0c08);
+    gpio_out(qts, 62, 0);
+    gpio_out(qts, 62, 1);
+    v = ms_read(qts, 0x24);
+    g_assert_cmphex(v, ==, 0);
+    qtest_quit(qts);
+}
+
 /* TMI815x: 8-bit registers, the write is address bit 7 */
 static void tmi_write(QTestState *qts, uint8_t reg, uint8_t v)
 {
@@ -868,6 +905,7 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
 
     qtest_add_func("motor-chips/ms419xx", test_ms419xx);
+    qtest_add_func("motor-chips/ms419xx-cs-pin", test_ms419xx_cs_pin);
     qtest_add_func("motor-chips/tmi8152", test_tmi8152);
     qtest_add_func("motor-chips/tmi8152-driver", test_tmi8152_driver);
     qtest_add_func("motor-chips/tmi8160-regs", test_tmi8160_regs);
