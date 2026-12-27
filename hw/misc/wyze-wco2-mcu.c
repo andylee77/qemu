@@ -192,6 +192,7 @@ struct Wco2McuState {
     int32_t wake_pin;
     int32_t int_pin;
     int32_t wifi_pin;
+    bool crc;                   /* the replies end in a CRC-8, as 02.x's do */
     char *version;
     bool quit_on_power_off;
     uint32_t pir_adc;
@@ -1088,7 +1089,7 @@ static void xfer_finish(Wco2McuState *s)
         break;
     case S_STATUS:
     case S_DATA:
-        ok = s->xfer_read ? s->tx_pos >= 9 : true;
+        ok = s->xfer_read ? s->tx_pos >= (s->crc ? 9 : 8) : true;
         break;
     default:
         return;
@@ -1169,7 +1170,7 @@ static uint8_t wco2_mcu_recv(I2CSlave *i2c)
 {
     Wco2McuState *s = WYZE_WCO2_MCU(i2c);
 
-    if (!s->xfer || s->bad_dir || s->tx_pos >= 9) {
+    if (!s->xfer || s->bad_dir || s->tx_pos >= (s->crc ? 9 : 8)) {
         return 0xff;
     }
     return s->tx[s->tx_pos++];
@@ -1657,6 +1658,7 @@ static const Property wco2_mcu_props[] = {
     DEFINE_PROP_INT32("wake-pin", Wco2McuState, wake_pin, 53),
     DEFINE_PROP_INT32("int-pin", Wco2McuState, int_pin, 10),
     DEFINE_PROP_INT32("wifi-pin", Wco2McuState, wifi_pin, -1),
+    DEFINE_PROP_BOOL("crc", Wco2McuState, crc, true),
     DEFINE_PROP_STRING("version", Wco2McuState, version),
     DEFINE_PROP_UINT32("wdt-scale", Wco2McuState, wdt_scale, 1),
     DEFINE_PROP_BOOL("quit-on-power-off", Wco2McuState, quit_on_power_off,

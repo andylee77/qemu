@@ -579,6 +579,34 @@ static void test_version(void)
     qtest_quit(qts);
 }
 
+/*
+ * The 01.x firmware's replies are 8 bytes with no CRC, and its host tools
+ * read 8: the status, then the data, and the session goes on
+ */
+static void test_no_crc(void)
+{
+    QTestState *qts = mcu_init(",version=01.01.45,crc=off");
+    uint8_t f[8], b[8];
+
+    frame(f, 0xc001);
+    wake(qts);
+    i2c_write(qts, f, 8);
+    i2c_read(qts, b, 8);
+    g_assert_cmphex(b[0] | b[1] << 8 | b[2] << 16 | (uint32_t)b[3] << 24, ==,
+                    0x5aa5a55a);
+    i2c_read(qts, b, 8);
+    g_assert_cmpmem(b, 8, "01.01.45", 8);
+    g_assert_false(nacked(qts));
+
+    /* a short read still ends the session */
+    wake(qts);
+    i2c_write(qts, f, 8);
+    i2c_read(qts, b, 4);
+    i2c_write(qts, f, 8);
+    g_assert_true(nacked(qts));
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -598,5 +626,6 @@ int main(int argc, char **argv)
     qtest_add_func("wyze-wco2-mcu/watchdog-scale", test_watchdog_scale);
     qtest_add_func("wyze-wco2-mcu/power", test_power_commands);
     qtest_add_func("wyze-wco2-mcu/version", test_version);
+    qtest_add_func("wyze-wco2-mcu/no-crc", test_no_crc);
     return g_test_run();
 }
