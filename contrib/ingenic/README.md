@@ -2736,7 +2736,9 @@ contrib/ingenic/wco2-sleep-e2e.py wco2.bin --wdt-scale 10
 
 ### Wyze Cam Outdoor v1 (WVOD1, a T20Z)
 
-The stock flash boots through the T20 bootrom. Its board is the Outdoor
+The stock flash boots as it is (the SPL runs from the flash image; a T20
+bootrom with `-bios` and `-global ingenic-gpio.in-pc=0xfffffffd` gives the
+same boot). Its board is the Outdoor
 v2's with an older MCU: the same STM32L0 and the same frames on a
 bit-banged bus at address 0x11 (pads 54 and 51), woken by a rising edge
 on PC18 (GPIO 82; the v2's is 53), but firmware 01.01.45, whose replies are
@@ -2752,7 +2754,6 @@ environment carries them):
 
 ```bash
 qemu-system-mipsel -M ingenic-t20 -m 128M -display none \
-    -bios t20x_bootrom.bin -global ingenic-gpio.in-pc=0xfffffffd \
     -global ingenic-t31.soc-variant=t20z \
     -drive file=wvod1-flash.bin,format=raw,if=none \
     -drive file=card.img,format=raw,if=sd \
@@ -2795,15 +2796,12 @@ kernel (the `[DUAL]` section of the tag partition), so a run with a flash
 of someone's camera needs those two, which the flash itself holds: read
 them from it for your own, never publish them.
 
-Then the camera looks for its base station at 192.168.200.1 (a user-mode
-network with `net=192.168.200.0/24,host=192.168.200.1` reaches the host's
-loopback there, or a `tap` backend puts it on the station's segment). It talks
-to the station's own software: a bind exchange on TCP 11111, 9109 and 9090,
-then a ZLink session on UDP 9998. Without that software it sleeps ("zlink
-connect timeout"), cuts its power through the MCU and the MCU's alarm wakes it
-in under a minute: a run is a series of short boots, as a battery camera
-without its base station does. The station's software is needed to keep it
-awake, and is not part of this tree.
+Then the camera looks for its base station at 192.168.200.1 and, without
+its software, sleeps ("zlink connect timeout") and is woken by the MCU's
+alarm in under a minute: a run is a series of short boots.
+[wvod1-station/](wvod1-station/README.md) runs the station's own programs
+beside it, in a namespace with no route out, from the two flash dumps to a
+motion clip.
 
 ## Timing
 
