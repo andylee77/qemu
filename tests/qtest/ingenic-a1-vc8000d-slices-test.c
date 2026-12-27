@@ -464,6 +464,41 @@ static void test_garbage(const void *data)
     qtest_quit(qts);
 }
 
+/*
+ * A slice header whose extension length is the 32-bit ue(v) it can be ends
+ * the job at once: the length drove a loop that wrote a byte a time
+ */
+static void test_ext_len(void)
+{
+    /*
+     * IDR_W_RADL, first slice, pps 0, I, qp delta 0, the loop filter flag,
+     * then the extension length 0x1fffffff (29 zeros, 1, 29 bits), the
+     * alignment and a byte of data
+     */
+    static const uint8_t slice[] = {
+        0x00, 0x00, 0x01, 0x26, 0x01, 0xaf, 0x00, 0x00, 0x00, 0x04, 0x00,
+        0x00, 0x00, 0x10, 0x80, 0x00, 0x00, 0x80,
+    };
+    QTestState *qts;
+    Strm s;
+    uint8_t px[16];
+
+    qts = qtest_init("-machine ingenic-a1");
+    dec_setup(qts);
+    strm_init(&s, &clips[1], 0, false);
+    job_regs(qts, &s, 0, 0);
+    wreg(qts, 7, 0x2000000 | 0x40);
+    qtest_memwrite(qts, s.buf, slice, sizeof(slice));
+    wreg(qts, 6, sizeof(slice));
+    g_assert_true(job_run(qts));
+    /* the job is refused: a grey picture */
+    qtest_memread(qts, luma_at(&s, 0), px, sizeof(px));
+    for (unsigned i = 0; i < sizeof(px); i++) {
+        g_assert_cmphex(px[i], ==, 0x80);
+    }
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -505,5 +540,6 @@ int main(int argc, char **argv)
                         &clips[2], test_garbage);
     qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc-tmvp/snapshot",
                         &clips[2], test_snapshot);
+    qtest_add_func("ingenic-a1-vc8000d-slices/hevc/ext-len", test_ext_len);
     return g_test_run();
 }

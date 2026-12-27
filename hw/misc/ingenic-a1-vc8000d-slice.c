@@ -872,6 +872,10 @@ static bool hv_header(const uint32_t *r, HvPic *pc, const uint8_t *nal,
     if (p->ext_hdr) {
         unsigned n = br_ue(&b);
 
+        /* the standard's limit; the field is 32 bits and drives the loop */
+        if (n > 256) {
+            goto bad;
+        }
         bw_ue(w, n);
         for (i = 0; i < n; i++) {
             bw_u(w, 8, br_u(&b, 8));
