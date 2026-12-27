@@ -54,8 +54,7 @@
  * start of the columns) and 0x88 (of the rows). With MIXER_ENABLE bit 8 a
  * crop of it (0x2000c its size, 0x20010 its start) is zoomed to the size of
  * the screen (0x20014 has to be that size). Without it the canvas is the
- * screen, whatever crop and zoom size say, unless v0-size-check is on (see
- * vde_v0_sizes_fit()).
+ * screen, whatever crop and zoom size say.
  * The zoom goes up only, by up to 8 on each axis, by the ratios in 0x20018
  * (crop / screen in 14 bits, columns above rows), through a table of 257
  * positions up to half a pixel and four 13-bit taps that sum to 2048, which
@@ -821,19 +820,6 @@ static void vde_video_window(const VdeCsc *c, uint32_t fmt,
     }
 }
 
-/*
- * Under one driver an A1N showed nothing of V0, the zoom off, until 0x20014
- * was the screen's size and 0x2000c that in 0x50. The vendor's driver never
- * writes 0x2000c and 0x20014: they read 640x480 on an A1N with V0 on at
- * 1920x1080, and its video shows. What else decides is not known, so this
- * is only for v0-size-check.
- */
-static bool vde_v0_sizes_fit(IngenicA1VdeState *s)
-{
-    return *vde_live(s, V_ZOOM_SIZE) == vde_reg(s, V_DSC_SIZE) &&
-           *vde_live(s, V_V0_SIZE) == *vde_live(s, V_CROP_SIZE);
-}
-
 static void vde_v0_windows(IngenicA1VdeState *s, const VdeCsc *c,
                            uint32_t *dst, int stride, int w, int h)
 {
@@ -1141,7 +1127,7 @@ static bool vde_gfx_update(void *opaque)
     if (layers & LAYER_V0) {
         if (*vde_live(s, V_MIXER_EN) & MIXER_ZOOM) {
             vde_v0_zoom(s, &csc, bg & 0xffffff, out, stride, w, h);
-        } else if (!s->v0_size_check || vde_v0_sizes_fit(s)) {
+        } else {
             vde_v0_windows(s, &csc, out, stride, w, h);
         }
     }
@@ -1275,7 +1261,6 @@ static const VMStateDescription vmstate_ingenic_a1_vde = {
 
 static const Property vde_props[] = {
     DEFINE_PROP_UINT32("refresh-hz", IngenicA1VdeState, refresh_hz, 0),
-    DEFINE_PROP_BOOL("v0-size-check", IngenicA1VdeState, v0_size_check, false),
     DEFINE_PROP_LINK("cpm", IngenicA1VdeState, cpm, TYPE_INGENIC_A1_CPM,
                      IngenicA1CpmState *),
 };

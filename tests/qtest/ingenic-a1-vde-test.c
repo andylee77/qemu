@@ -785,8 +785,8 @@ static void test_latch(void)
 }
 
 /*
- * Without the zoom V0 shows whatever its crop and zoom size are, but with
- * v0-size-check; with it they have to fit. The area cuts it.
+ * Without the zoom V0 shows whatever its crop and zoom size are. The area
+ * cuts it.
  */
 static void test_crop(void)
 {
@@ -816,38 +816,6 @@ static void test_crop(void)
     g_assert_cmphex(pixel(qts, 40, 19), ==, 0);
     g_assert_cmphex(pixel(qts, 39, 20), ==, 0);
     qtest_quit(qts);
-}
-
-/* v0-size-check: the zoom size the screen's, the crop V0's own size */
-static void test_size_check(void)
-{
-    static const struct {
-        uint32_t layer, crop, zoom;
-        bool shows;
-    } c[] = {
-        { H << 16 | W, H << 16 | W, H << 16 | W, true },
-        { H << 16 | W, 480 << 16 | 640, 480 << 16 | 640, false },
-        { H << 16 | W, 480 << 16 | 640, H << 16 | W, false },
-        { 48 << 16 | 64, 48 << 16 | 64, 48 << 16 | 64, false },
-        { 48 << 16 | 64, 48 << 16 | 64, H << 16 | W, true },
-    };
-
-    for (int on = 0; on < 2; on++) {
-        QTestState *qts = screen_init_args(on ?
-            "-global ingenic-a1-vde.v0-size-check=on" : "");
-
-        grey_window(qts, V0, NV12, 100, 0, 0, 64, 48);
-        wr(qts, V_LAYER_EN, V0);
-        for (unsigned i = 0; i < ARRAY_SIZE(c); i++) {
-            wr(qts, V_V0_SIZE, c[i].layer);
-            wr(qts, V_CROP_SIZE, c[i].crop);
-            wr(qts, V_ZOOM_SIZE, c[i].zoom);
-            latch(qts);
-            g_assert_cmphex(pixel(qts, 0, 0), ==,
-                            c[i].shows || !on ? 0x646464 : 0);
-        }
-        qtest_quit(qts);
-    }
 }
 
 /* Four taps for a position in 512ths of a pixel, up to half of one */
@@ -1059,7 +1027,6 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-a1-vde/cursor", test_cursor);
     qtest_add_func("ingenic-a1-vde/latch", test_latch);
     qtest_add_func("ingenic-a1-vde/crop", test_crop);
-    qtest_add_func("ingenic-a1-vde/size-check", test_size_check);
     qtest_add_func("ingenic-a1-vde/zoom", test_zoom);
     qtest_add_func("ingenic-a1-vde/stall", test_stall);
     qtest_add_func("ingenic-a1-vde/hostile", test_hostile);

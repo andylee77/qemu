@@ -43,7 +43,6 @@ struct IngenicA1VdeState {
     bool stalled;               /* by a zoom that is not possible */
 
     uint32_t refresh_hz;        /* 0: from the timing */
-    bool v0_size_check;         /* V0 without the zoom needs fitting sizes */
     IngenicA1CpmState *cpm;     /* CLKGR0 bit 28 gates the window */
 };
 
