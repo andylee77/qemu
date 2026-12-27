@@ -346,8 +346,8 @@ With `-bios` it runs a chip's real 32 KiB boot ROM instead (mapped at
 0x1fc00000, the CPU starting at 0xbfc00000, its clock 24 MHz until the
 SPL sets the PLLs), which boots as the chip does: from the source its
 boot-select pads pick, then through its secure boot when the eFuse turns
-it on. The pads are PC's (the T20's too: its ports are 0x100 apart, the select at 0x10010200), set with `-global
-ingenic-gpio.in-pc=<mask>` (see [Test inputs](#test-inputs)): `0xfffffffd`
+it on. The pads are PC's (the T20's too: its ports are 0x100 apart and the
+select is at 0x10010200), set with `-global ingenic-gpio.in-pc=<mask>` (see [Test inputs](#test-inputs)): `0xfffffffd`
 (PC1 low) boots from SPI NOR, falling back to the SD card when the flash
 holds nothing to boot, and `0xfffffffc` (PC1 and PC0 low) boots straight
 from the SD card.
@@ -2485,14 +2485,10 @@ its word 13 non-zero.
 A T20Z shows word 13 in its window too (0x13540234; a T20X reads 0 there),
 and its stock SPL ("Ver:20180521-Pylon") takes the fast-boot path only when
 it is non-zero, any value; at 0 it falls back to U-Boot and a normal kernel.
-The model signs the model's chip ID as on the other Z parts, which is an
-assumption: the chip ID is not visible in a T20's window to check it against.
-That fast-boot kernel (an od_cam application) oopses unless an SC2235 answers
-at 0x30 on a bit-banged I2C bus on pads 12 and 13:
-`-device ingenic-gpio-i2c,id=i2c-gpio0,sda=12,scl=13 -device
-image-sensor,model=sc2235,bus=i2c-gpio0`. With it the stock flash streams
-1920x1080 and 640x360 H.264 and stops at its Wi-Fi (SDIO) bring-up, which an
-MCU on pads 54 and 51 powers; the wake pin of that MCU is not known here.
+The model signs the model's chip ID there as on the other Z parts, which is
+an assumption: the chip ID is not visible in a T20's window to check it
+against. The fast-boot kernel (an od_cam application) oopses unless an
+SC2235 answers at 0x30 on a bit-banged I2C bus on pads 12 and 13.
 
 The T41's fast-boot SPLs also compare SUBSOCTYPE2's lower half with their
 own part's code and print "error ddr_check" for one they do not know: it
@@ -2623,6 +2619,63 @@ contrib/ingenic/wco2-sleep-e2e.py wco2.bin --wdt-scale 10
 ```
 
 `-trace 'wyze_wco2_mcu*'` logs each command, output change and NAK.
+
+### Wyze Cam Outdoor v1 (WVOD1, a T20Z)
+
+The stock flash boots through the T20 bootrom. Its board is the Outdoor
+v2's with an older MCU: the same STM32L0 and the same frames on a
+bit-banged bus at address 0x11 (pads 54 and 51), woken by a rising edge
+on PC18 (GPIO 82; the v2's is 53), but firmware 01.01.45, whose replies are
+8 bytes with no CRC-8, so `crc=off`. The Wi-Fi is a BCM43438 on MSC1 (the
+`cywdhd` driver and `fw_bcm43438a1.bin`), its power switched by the MCU and
+its out-of-band interrupt on PC17: the driver prints `host_oob_irq: 156`,
+an IRQ number, which is GPIO 81 on a T20 (the first GPIO IRQ is 75). The fuel
+gauge is a CW2015 on pads 79 (SDA) and 77 (SCL), the sensor an SC2235 on
+pads 12 (SDA) and 13 (SCL), and the card detect is the reference board's
+PB27. A card goes in as for any machine; the ssid and psk below are made up
+(the camera's own are in the flash's tag partition, where its boot
+environment carries them):
+
+```bash
+qemu-system-mipsel -M ingenic-t20 -m 128M -display none \
+    -bios t20x_bootrom.bin -global ingenic-gpio.in-pc=0xfffffffd \
+    -global ingenic-t31.soc-variant=t20z \
+    -drive file=wvod1-flash.bin,format=raw,if=none \
+    -drive file=card.img,format=raw,if=sd \
+    -serial null -serial stdio \
+    -device ingenic-gpio-i2c,id=i2c-gpio0,sda=12,scl=13 \
+    -device image-sensor,model=sc2235,bus=i2c-gpio0 \
+    -device ingenic-gpio-i2c,id=i2c-gpio1,sda=79,scl=77 \
+    -device cw2015,id=gauge,bus=i2c-gpio1,voltage-mv=3900 \
+    -device ingenic-gpio-i2c,id=i2c-gpio2,sda=54,scl=51 \
+    -device wyze-wco2-mcu,id=mcu,bus=i2c-gpio2,wake-pin=82,version=01.01.45,crc=off \
+    -device bcm43438,bus=msc1,netdev=w0,reg-on-pin=-1,host-wake-pin=81,ssid=<ssid>,psk=<psk> \
+    -netdev user,id=w0,net=192.168.200.0/24,host=192.168.200.1
+```
+
+The console is UART1. The stock scripts check the MCU's version against the
+`mcu.ver` in its system partition and flash the MCU through its boot loader
+when they differ (a reboot loop): `version=01.01.45` is what it holds. With
+the card in, the app mounts it and writes its event thumbnails. What is
+modelled and how to drive it from the monitor:
+
+| What | Pad or part | Monitor |
+|---|---|---|
+| button (the app's, the MCU's KEY0) | MCU PA15 | `qom-set /machine/peripheral/mcu button true`, then `false` |
+| button (the shell scripts', low = pressed) | PC12 (GPIO 76) | `qom-set /machine/soc/gpio in-pc 0xffffefff` |
+| PIR | MCU, analog (`pir-adc`, 12 bits) and digital | `qom-set /machine/peripheral/mcu pir-adc 3500`, `pir true` |
+| battery | CW2015 | `qom-set /machine/peripheral/gauge voltage-mv 3600`, MCU `battery-alert`, `usb-power`, `charge-stat` |
+| light | SADC | `qom-set /machine/soc/sadc aux0 300` |
+| status LEDs | PB8 blinking, PB9 solid then off during boot | `xp /1xw 0x10010100`, bits 8 and 9 |
+| Wi-Fi power, red LED, PIR power | MCU outputs | `qom-get /machine/peripheral/mcu out-wifi` (`out-red-led`, `out-pir`) |
+
+The stock app joins its Wi-Fi network with the dongle's own supplicant
+(`sup_wpa`, a pairwise master key set with WLC_SET_WSEC_PMK, then
+WLC_SET_SSID), which the BCM43438 model does not answer: the join fails, the
+app sees no network and goes to sleep a few seconds after it starts,
+cutting its own power through the MCU, as a battery camera does. The MCU's
+alarm wakes it again and the machine is reset, so a run is a series of
+short boots.
 
 ## Timing
 
