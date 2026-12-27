@@ -30,6 +30,8 @@
  * same encoder settings at 320x240, recorded as the writes arrived, with the
  * sizes put right and the addresses replaced by slots 0 to 2: kind 1 is a
  * slot's luma address, kind 2 its chroma address, kind 0 a plain value.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 struct SlRegs {
