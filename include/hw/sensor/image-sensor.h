@@ -149,6 +149,8 @@ struct ImageSensorState {
     char *scene;                /* a YUV4MPEG2 file or FIFO, else the bars */
     char *bayer_name;           /* "rggb" to "bggr", else the model's */
     ImageSensorBayer bayer;     /* the order its raw samples come in */
+    int isp_order;              /* the order the ISP demosaics in, -1: its */
+                                /* own (set by the ISP before each frame) */
     bool mclk_gate;             /* answer only with MCLK, if the pad is known */
     char *reset;                /* its reset pin as thingino.json gives it */
 
@@ -314,6 +316,19 @@ void image_sensor_render_exposure(ImageSensorState *s, uint64_t frame,
 void image_sensor_render_planes(ImageSensorState *s, uint64_t frame,
                                 uint32_t w, uint32_t h, uint8_t *luma,
                                 uint8_t *uv);
+
+/*
+ * The order the guest's driver declares for @s's readout: the order of its
+ * raw samples, but where a driver starts the sensor flipped
+ */
+ImageSensorBayer image_sensor_driver_bayer(const ImageSensorState *s);
+
+/*
+ * The ISP demosaics @s's frames in @order (-1: the sensor's own): its
+ * pictures are what a demosaic in that order makes of the raw frame, which
+ * stays the sensor's
+ */
+void image_sensor_set_demosaic(ImageSensorState *s, int order);
 
 /*
  * The factors that take the linear light of the picture @s renders to the

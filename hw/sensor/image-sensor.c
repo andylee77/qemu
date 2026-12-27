@@ -1205,6 +1205,7 @@ struct ImageSensorModel {
     /* the line rate the guest's registers give, over the fixed one above */
     const ImageSensorLineTime *line_time;
     ImageSensorBayer bayer;     /* the drivers' mbus_code, unflipped */
+    uint8_t drv_bayer;          /* +1: what the driver says, if not that */
 };
 
 #include "image-sensor-line.c.inc"
@@ -1269,7 +1270,7 @@ static const ImageSensorModel image_sensor_models[] = {
       0x0100, 0x01,
       .t41 = { 1750, 30 },
       .line_time = &image_sensor_gc5613_line,
-      .bayer = IMAGE_SENSOR_BGGR },
+      .bayer = IMAGE_SENSOR_BGGR, .drv_bayer = IMAGE_SENSOR_GRBG + 1 },
     /* gc2063 and gc4663 answer as gc2053 and gc4653 do */
     { "gc2023",  0x37, 1, 0xfe,  { { 0xf0, 0x20 }, { 0xf1, 0x23 } },
       0xf2, 0x0f },
@@ -3806,11 +3807,144 @@ overlays:
     }
 }
 
+static inline int image_sensor_sample(const uint8_t *p, uint32_t w,
+                                      uint32_t h, int x, int y)
+{
+    x = x < 0 ? 1 : x >= (int)w ? w - 2 : x;
+    y = y < 0 ? 1 : y >= (int)h ? h - 2 : y;
+    return p[(size_t)y * w + x];
+}
+
+/*
+ * The picture's colours at (x, y) of a Bayer frame @raw in order @order: its
+ * own sample, the neighbours' means else
+ */
+static void image_sensor_demosaic_at(const uint8_t *raw, uint32_t w,
+                                     uint32_t h, ImageSensorBayer order,
+                                     int x, int y, int *r, int *g, int *b)
+{
+    int p = image_sensor_sample(raw, w, h, x, y);
+    int hor = (image_sensor_sample(raw, w, h, x - 1, y) +
+               image_sensor_sample(raw, w, h, x + 1, y)) / 2;
+    int ver = (image_sensor_sample(raw, w, h, x, y - 1) +
+               image_sensor_sample(raw, w, h, x, y + 1)) / 2;
+    int diag = (image_sensor_sample(raw, w, h, x - 1, y - 1) +
+                image_sensor_sample(raw, w, h, x + 1, y - 1) +
+                image_sensor_sample(raw, w, h, x - 1, y + 1) +
+                image_sensor_sample(raw, w, h, x + 1, y + 1)) / 4;
+
+    switch (image_sensor_bayer_at(order, x, y)) {
+    case 0:
+        *r = p;
+        *g = (hor + ver) / 2;
+        *b = diag;
+        break;
+    case 1:
+        *r = hor;
+        *g = p;
+        *b = ver;
+        break;
+    case 2:
+        *r = ver;
+        *g = p;
+        *b = hor;
+        break;
+    default:
+        *r = diag;
+        *g = (hor + ver) / 2;
+        *b = p;
+        break;
+    }
+}
+
+static inline int image_sensor_clamp8(int v)
+{
+    return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
+/*
+ * The picture @luma and @uv (NV12, @w apart) as a demosaic in order @to
+ * makes it of the raw frame a sensor in order @from sends for it: each
+ * pixel keeps the one colour its place gives it in @from, and takes the
+ * others from its neighbours as @to says. A @to that puts the greens where
+ * @from has red and blue takes the green from them (a magenta cast); one
+ * that only swaps red and blue swaps them.
+ */
+static void image_sensor_demosaic_as(ImageSensorBayer from, ImageSensorBayer to,
+                                     uint32_t w, uint32_t h, uint8_t *luma,
+                                     uint8_t *uv)
+{
+    g_autofree uint8_t *raw = NULL;
+
+    if (w < 2 || h < 2) {
+        return;
+    }
+    raw = g_malloc((size_t)w * h);
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *c = uv + (size_t)(y / 2) * w;
+
+        for (uint32_t x = 0; x < w; x++) {
+            int l = 298 * (luma[(size_t)y * w + x] - 16);
+            int u = c[x & ~1] - 128, v = (x | 1) < w ? c[x | 1] - 128 : 0;
+            int at = image_sensor_bayer_at(from, x, y);
+
+            raw[(size_t)y * w + x] = image_sensor_clamp8(
+                at == 0 ? (l + 409 * v + 128) >> 8 :
+                at == 3 ? (l + 516 * u + 128) >> 8 :
+                          (l - 100 * u - 208 * v + 128) >> 8);
+        }
+    }
+    for (uint32_t y = 0; y < h; y += 2) {
+        for (uint32_t x = 0; x < w; x += 2) {
+            int sr = 0, sg = 0, sb = 0, n = 0;
+
+            for (uint32_t j = y; j < MIN(y + 2, h); j++) {
+                for (uint32_t i = x; i < MIN(x + 2, w); i++) {
+                    int r, g, b;
+
+                    image_sensor_demosaic_at(raw, w, h, to, i, j, &r, &g, &b);
+                    luma[(size_t)j * w + i] = image_sensor_clamp8(
+                        16 + ((66 * r + 129 * g + 25 * b + 128) >> 8));
+                    sr += r;
+                    sg += g;
+                    sb += b;
+                    n++;
+                }
+            }
+            sr /= n;
+            sg /= n;
+            sb /= n;
+            uv[(size_t)(y / 2) * w + x] = image_sensor_clamp8(
+                128 + ((-38 * sr - 74 * sg + 112 * sb + 128) >> 8));
+            if (x + 1 < w) {
+                uv[(size_t)(y / 2) * w + x + 1] = image_sensor_clamp8(
+                    128 + ((112 * sr - 94 * sg - 18 * sb + 128) >> 8));
+            }
+        }
+    }
+}
+
 void image_sensor_render_planes(ImageSensorState *s, uint64_t frame,
                                 uint32_t w, uint32_t h, uint8_t *luma,
                                 uint8_t *uv)
 {
     image_sensor_draw(s, frame, w, h, luma, uv, true);
+    if (s->isp_order >= 0 && s->isp_order != s->bayer) {
+        image_sensor_demosaic_as(s->bayer, s->isp_order, w, h, luma, uv);
+    }
+}
+
+ImageSensorBayer image_sensor_driver_bayer(const ImageSensorState *s)
+{
+    if (!s->bayer_name && s->model->drv_bayer) {
+        return s->model->drv_bayer - 1;
+    }
+    return s->bayer;
+}
+
+void image_sensor_set_demosaic(ImageSensorState *s, int order)
+{
+    s->isp_order = order;
 }
 
 /*
@@ -4039,6 +4173,7 @@ static void image_sensor_realize(DeviceState *dev, Error **errp)
     }
     s->soft_reset = image_sensor_soft_reset_of(s->model);
     s->bayer = s->model->bayer;
+    s->isp_order = -1;
     if (s->bayer_name) {
         static const char *const orders[] = { "rggb", "grbg", "gbrg",
                                               "bggr" };
