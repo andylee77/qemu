@@ -406,6 +406,114 @@ static void test_snapshot(const void *data)
 }
 
 /*
+ * A job's ring is the buffer's size, and what a stateless driver leaves in
+ * it before the window is whatever it held: parameter set start codes with
+ * nothing of a stream behind them (seen in a guest, one run in eight) do not
+ * make the slices a stream with parameter sets
+ */
+static void test_ring_tail(const void *data)
+{
+    const Clip *c = data;
+    static const uint8_t junk[] = {
+        0, 0, 1, 0x47, 0, 0, 0, 0x1f, 0x2a, 0, 0, 0x1c, 0x2a, 0, 0, 0x1e,
+        0x2a, 0, 0, 0x2e, 0xff, 0xff, 0, 0, 0, 1, 0x28, 0, 0, 0, 0xd8, 0xff,
+        0xff, 0
+    };
+    QTestState *qts;
+    Strm s;
+    uint8_t pic[NV12];
+
+    if (!have_avcodec()) {
+        return;
+    }
+    qts = qtest_init("-machine ingenic-a1");
+    dec_setup(qts);
+    strm_init(&s, c, 0, false);
+    for (unsigned n = 0; n < c->n; n++) {
+        job_regs(qts, &s, n, n);
+        qtest_memwrite(qts, s.buf + n % 4 * 0x10000 + 0x10000 - 0x400, junk,
+                       sizeof(junk));
+        g_assert_true(job_run(qts));
+        job_pic(qts, &s, pic);
+        check_md5(pic, c->md5[n]);
+    }
+    qtest_quit(qts);
+}
+
+/*
+ * A snapshot before the first picture, with its registers written, or with
+ * its job started and not ended: the machine it loads in decodes the whole
+ * clip, every picture as ffmpeg does
+ */
+typedef struct EarlyCase {
+    const Clip *c;
+    unsigned stage;             /* 0 nothing yet, 1 registers, 2 started */
+} EarlyCase;
+
+static void test_snapshot_early(const void *data)
+{
+    const EarlyCase *e = data;
+    const Clip *c = e->c;
+    g_autofree char *path = NULL, *uri = NULL, *args = NULL;
+    QTestState *qts;
+    Strm s;
+    uint8_t pic[NV12];
+    unsigned n, first = 0;
+    int fd;
+
+    if (!have_avcodec()) {
+        return;
+    }
+    fd = g_file_open_tmp("ingenic-a1-vdec-XXXXXX", &path, NULL);
+    close(fd);
+    qts = qtest_init("-machine ingenic-a1");
+    dec_setup(qts);
+    strm_init(&s, c, 0, false);
+    if (e->stage >= 1) {
+        job_regs(qts, &s, 0, 0);
+    }
+    if (e->stage >= 2) {
+        qtest_writel(qts, DEC + 4, 1);
+    }
+    uri = g_strdup_printf("file:%s", path);
+    qtest_qmp_assert_success(qts, "{'execute': 'migrate',"
+                             " 'arguments': {'uri': %s}}", uri);
+    qtest_qmp_eventwait(qts, "STOP");
+    for (int i = 0; i < 1000; i++) {
+        QDict *r = qtest_qmp_assert_success_ref(qts,
+                                                "{'execute': 'query-migrate'}");
+        bool ok = !g_strcmp0(qdict_get_try_str(r, "status"), "completed");
+
+        qobject_unref(r);
+        if (ok) {
+            break;
+        }
+        g_usleep(10 * 1000);
+    }
+    qtest_quit(qts);
+
+    args = g_strdup_printf("-machine ingenic-a1 -incoming %s", uri);
+    qts = qtest_init(args);
+    qtest_qmp_eventwait(qts, "RESUME");
+    if (e->stage == 2) {
+        /* the job that was running ends in the machine that loaded it */
+        qtest_clock_step(qts, 100000000);
+        g_assert_cmphex(qtest_readl(qts, DEC + 4) & 0x1100, ==, 0x1100);
+        qtest_writel(qts, DEC + 4, 0);
+        job_pic(qts, &s, pic);
+        g_test_message("picture 0 after the load");
+        check_md5(pic, c->md5[0]);
+        first = 1;
+    }
+    for (n = first; n < c->n; n++) {
+        g_test_message("picture %u", n);
+        run_job(qts, &s, n, n, true);
+    }
+    qtest_quit(qts);
+    unlink(path);
+}
+
+/*
  * Register, table and slice values of no sense end every job and leave the
  * machine as it was
  */
@@ -654,6 +762,27 @@ int main(int argc, char **argv)
                         &clips[2], test_garbage);
     qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc-tmvp/snapshot",
                         &clips[2], test_snapshot);
+    qtest_add_data_func("ingenic-a1-vc8000d-slices/h264/ring-tail",
+                        &clips[0], test_ring_tail);
+    qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc/ring-tail",
+                        &clips[1], test_ring_tail);
+    for (int st = 0; st < 3; st++) {
+        static EarlyCase ec[2][3];
+        char *name;
+
+        for (int k = 0; k < 2; k++) {
+            if (k && st == 2) {
+                continue;       /* HEVC takes no reference from memory */
+            }
+            ec[k][st] = (EarlyCase){ &clips[k], st };
+            name = g_strdup_printf("ingenic-a1-vc8000d-slices/%s/snapshot-%s",
+                                   k ? "hevc" : "h264",
+                                   st == 0 ? "idle" : st == 1 ? "regs" :
+                                   "started");
+            qtest_add_data_func(name, &ec[k][st], test_snapshot_early);
+            g_free(name);
+        }
+    }
     qtest_add_func("ingenic-a1-vc8000d-slices/hevc/ext-len", test_ext_len);
     qtest_add_func("ingenic-a1-vc8000d-slices/hevc/odd-rows", test_odd_rows);
     qtest_add_func("ingenic-a1-vc8000d-slices/hevc/sps-zeros",

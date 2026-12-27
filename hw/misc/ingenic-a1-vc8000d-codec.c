@@ -569,6 +569,33 @@ void vc8000d_job_finish(Vc8000dJob *j)
     }
 }
 
+/*
+ * Whether a NAL found where parameter sets would be is one: the ring before
+ * a job's window is whatever the buffer held before, and a stateless
+ * driver's ring has the stream only in the window
+ */
+static bool param_plausible(const NalKind *k, const uint8_t *nal, size_t len)
+{
+    static const uint8_t profiles[] = { 44, 66, 77, 83, 86, 88, 100, 110, 118,
+                                        122, 128, 134, 135, 138, 139, 244 };
+
+    if (len < k->hdr + 1) {
+        return false;
+    }
+    if (k->hdr == 2) {
+        /* forbidden bit, layer id and temporal id plus 1 */
+        return !(nal[0] & 0x81) && !(nal[1] & 0xf8) && (nal[1] & 7);
+    }
+    if ((nal[0] & 0x80) || !(nal[0] & 0x60)) {
+        return false;
+    }
+    if ((nal[0] & 0x1f) == 7) {
+        return len >= 4 && nal[3] &&
+               memchr(profiles, nal[1], sizeof(profiles));
+    }
+    return true;
+}
+
 /* The parameter sets of the job's view: the ring before it and its window */
 static bool has_params(Vc8000dCodec *c, const NalKind *k, uint32_t base,
                        uint32_t ring, uint32_t off, const uint8_t *win,
@@ -589,6 +616,9 @@ static bool has_params(Vc8000dCodec *c, const NalKind *k, uint32_t base,
             int p = n.data + k->hdr <= n.end ? k->param(k->type(b + n.data)) :
                                                -1;
 
+            if (p >= 0 && !param_plausible(k, b + n.data, n.end - n.data)) {
+                p = -1;
+            }
             if (p >= 0) {
                 seen |= 1u << p;
             }
