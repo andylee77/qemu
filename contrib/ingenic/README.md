@@ -1116,6 +1116,81 @@ own motion detection see it. A `usb-uvc-camera` with `sensor=` shows it
 without the size and the rates, unless the SoC's video input takes the same
 sensor.
 
+### Lens and autofocus
+
+`lens=on` makes the picture as sharp as the lens is well focused. The focus
+and the zoom are places in steps from the lens' stops, the best focus follows
+from the zoom and the subject's distance, and the picture is blurred (a box
+blur of the luma and the chroma) by an amount that grows with the distance
+from it; every statistic that reads the picture follows. With `texture`, the
+AF sums of the T31, T23, T21, T32, T40 and T41 and the zone contrasts of the
+T10, T20 and T30 each have one peak over the focus' whole travel, at the best
+place, falling off to both sides (`ingenic-sensor-lens-test` reads them in the
+ISPs' registers; a guest's own autofocus has been run on a T31 only, below).
+Without `lens` and `texture` the picture is as it was, byte for byte, at no
+cost.
+
+| Property | Meaning |
+|---|---|
+| `lens` | blur the picture by the focus' error |
+| `focus`, `zoom` | the lens' places in steps, `qom-set` at run time |
+| `subject-distance` | the subject's distance in mm (0: far away); a nearer subject needs the focus further out, more so with the zoom in |
+| `lens-blur` | the blur radius for a step of error, in 1/1000 pixel at 1920 pixels across (150 by default), growing with the focal length |
+| `texture` | luma levels of hard-edged texture (blocks of 1 to 64 pixels) added to the bars' picture, so that there is something to focus on; 0 (off) by default, 40 is plenty |
+
+The curves are invented, not measured on a lens: a 4x zoom of 400 steps over
+2.8 to 12 mm, the focus' step 10 micrometres, and a tracking curve (the best
+focus at the zoom's every place for a far subject) fitted to where a Vanhua
+Z55D's stock firmware drives its focus motor along the zoom. The field of
+view does not change with the zoom (that would need the picture resampled
+every frame), nor does the light. With a still scene (`motion=off`) a
+blurred picture is kept, for each of four sizes it is drawn at, until
+something changes, which costs about half a millisecond a frame at
+1920x1080 (a thingino guest draws two sizes a frame, the statistics' and
+the AE's); a moving one is blurred every frame, about 4 ms.
+
+`ms419xx` takes `lens=<the sensor's id>` with `lens-zoom=` and `lens-focus=`
+naming the motor (0 for A and B, 1 for C and D) that moves each: its
+position in `lens-step` units (64 by default, the vendor's step) is the
+lens' place, and `lens=on` is set on the sensor. A chip's two motors may be
+the zoom and the focus, or each of two chips one; the sensor comes first on
+the command line. A `gpio-stepper` does the same with `lens=`, `lens-axis=`
+(`focus` or `zoom`) and `lens-step=` (its half steps to a step of the lens).
+For a motor of another kind `qom-set /machine/peripheral/cam focus 120` does
+the same.
+
+```bash
+-device image-sensor,model=gc4653,bus=i2c0,id=cam,lens=on,texture=40,motion=off \
+-device ingenic-gpio-spi,id=lens-spi,clk=61,mosi=59,miso=60,cs=62,cs-high=on,mode=3 \
+-device ms419xx,id=lens,bus=lens-spi,cs=0,vd-pin=63,out-lead=on,range-ab=25664,range-cd=76864,pi-ab-pin=54,pi-ab-pos=14016,pi-ab-level=1,pi-cd-pin=51,pi-cd-pos=19776,pi-cd-level=1,lens=cam,lens-zoom=0,lens-focus=1
+qom-set /machine/peripheral/cam subject-distance 1500
+qom-get /machine/peripheral/cam focus
+```
+
+On a Vanhua Z55D that is its stock firmware's lens (zoom on AB, focus on CD,
+`-global ingenic-gpio.in-pa=0xfffebdff` as above), whose own autofocus
+runs after the app's start-up calibration: after every zoom move, and when
+the picture changes (a `qom-set` of the focus or the subject's distance),
+it ended within two steps of the best focus in 23 of 25 runs (kicks of the
+focus by up to 40 steps, a subject at 1 m, zooming from either side); a kick
+of 60 at the tele stop, next to the lower stop, was not recovered (39 off),
+nor was the zoom move after it (12 off). A guest's own search
+reads the AF statistics (the T31's zone sums, `IMP_ISP_Tuning_GetAfHist`)
+and moves the focus motor: `qom-get /machine/peripheral/lens steps-cd` and
+the `focus` of the sensor say where it is, and the best place, which
+the zoom and `subject-distance` set, is the focus at which the statistics
+peak. The best place for a far subject follows the zoom's place z in steps:
+`8 + 528.6 * (1 - (z / 400) ^ 3.76)` (a fit to what the stock firmware does;
+invented as a lens, not measured), and a subject at d millimetres adds
+`100 * f * f / (d - f)` with f the focal length, `2.8 + 9.2 * z / 400` mm
+(d - f at least f).
+
+The lens blurs the picture the sensor sees, before a sensor's samples and
+the ISP's demosaic: an ISP whose Bayer order only swaps red and blue keeps the
+peak, one that puts the greens elsewhere than the sensor has them makes a
+zipper on the coloured areas that no focus takes out, and the statistics
+have no peak.
+
 ### Lens correction
 
 The T21's, T23's, T31's, T40's and T41's ISPs correct lens distortion along
