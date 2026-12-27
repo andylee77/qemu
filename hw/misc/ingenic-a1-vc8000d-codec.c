@@ -434,7 +434,12 @@ static void tiles_store(AddressSpace *as, uint32_t addr, uint32_t stride,
 
         for (unsigned x = 0; x < w; x += 4) {
             for (unsigned k = 0; k < 4; k++) {
-                memcpy(line + 4 * x + 4 * k, src + k * w + x, 4);
+                /* a picture whose rows are no multiple of four has grey */
+                if (y + k < rows) {
+                    memcpy(line + 4 * x + 4 * k, src + k * w + x, 4);
+                } else {
+                    memset(line + 4 * x + 4 * k, 0x80, 4);
+                }
             }
         }
         address_space_write(as, addr + (hwaddr)(y / 4) * stride,

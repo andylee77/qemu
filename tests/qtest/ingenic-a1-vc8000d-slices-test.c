@@ -499,6 +499,33 @@ static void test_ext_len(void)
     qtest_quit(qts);
 }
 
+/*
+ * Rows that are no multiple of eight (the part takes any multiple of four)
+ * leave the last tile row of the chroma plane short: what is missing is
+ * grey, and nothing past the picture is read
+ */
+static void test_odd_rows(void)
+{
+    QTestState *qts;
+    Strm s;
+    uint8_t line[W * 4];
+
+    qts = qtest_init("-machine ingenic-a1");
+    dec_setup(qts);
+    strm_init(&s, &clips[1], 0, false);
+    job_regs(qts, &s, 0, 0);
+    wreg(qts, 20, (W / 4) << 16 | 20 / 4);
+    g_assert_true(job_run(qts));
+    /* chroma has 10 rows: the tile row at row 8 holds 8, 9 and two more */
+    qtest_memread(qts, chroma_at(&s, 0) + 2 * 0x80, line, sizeof(line));
+    for (unsigned t = 0; t < W / 4; t++) {
+        for (unsigned i = 8; i < 16; i++) {
+            g_assert_cmphex(line[16 * t + i], ==, 0x80);
+        }
+    }
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -541,5 +568,6 @@ int main(int argc, char **argv)
     qtest_add_data_func("ingenic-a1-vc8000d-slices/hevc-tmvp/snapshot",
                         &clips[2], test_snapshot);
     qtest_add_func("ingenic-a1-vc8000d-slices/hevc/ext-len", test_ext_len);
+    qtest_add_func("ingenic-a1-vc8000d-slices/hevc/odd-rows", test_odd_rows);
     return g_test_run();
 }
