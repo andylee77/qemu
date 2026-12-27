@@ -258,6 +258,11 @@ static bool nal_next(const uint8_t *b, size_t len, size_t from, Nal *n)
     size_t i;
 
     for (i = from; i + 3 <= len; i++) {
+        if (b[i + 2] > 1) {
+            /* no prefix starts at i, i + 1 or i + 2 */
+            i += 2;
+            continue;
+        }
         if (b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1) {
             size_t j, st = i;
 
@@ -267,7 +272,9 @@ static bool nal_next(const uint8_t *b, size_t len, size_t from, Nal *n)
             n->start = st;
             n->data = i + 3;
             for (j = n->data; j + 3 <= len; j++) {
-                if (b[j] == 0 && b[j + 1] == 0 && b[j + 2] == 1) {
+                if (b[j + 2] > 1) {
+                    j += 2;
+                } else if (b[j] == 0 && b[j + 1] == 0 && b[j + 2] == 1) {
                     break;
                 }
             }

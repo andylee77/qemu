@@ -110,9 +110,37 @@ static void bw_se(BW *w, int v)
     bw_ue(w, v > 0 ? 2 * v - 1 : -2 * v);
 }
 
-/* the bits of r from from to to, copied */
+/* the bits of r from from to to, copied: whole bytes at a time where it can */
 static void bw_copy(BW *w, const BR *r, size_t from, size_t to)
 {
+    size_t nbytes;
+
+    for (; from < to && (from & 7); from++) {
+        bw_bit(w, (r->d[from >> 3] >> (7 - (from & 7))) & 1);
+    }
+    nbytes = from < to ? (to - from) / 8 : 0;
+    if (nbytes) {
+        const uint8_t *src = r->d + (from >> 3);
+        unsigned sh = w->n & 7;
+
+        if (!sh) {
+            g_byte_array_append(w->a, src, nbytes);
+        } else {
+            size_t at = w->n >> 3, i;
+            uint8_t *o;
+
+            /* the partial byte, and a byte on for each one that comes */
+            g_byte_array_set_size(w->a, at + 1 + nbytes);
+            o = w->a->data + at;
+            memset(o + 1, 0, nbytes);
+            for (i = 0; i < nbytes; i++) {
+                o[i] |= src[i] >> sh;
+                o[i + 1] = src[i] << (8 - sh);
+            }
+        }
+        w->n += nbytes * 8;
+        from += nbytes * 8;
+    }
     for (; from < to; from++) {
         bw_bit(w, (r->d[from >> 3] >> (7 - (from & 7))) & 1);
     }
@@ -132,35 +160,47 @@ static void nal_put(GByteArray *out, const uint8_t *hdr, unsigned nhdr,
 {
     static const uint8_t sc[4] = { 0, 0, 0, 1 };
     unsigned zeros = 0;
-    size_t i;
+    size_t i, at;
+    uint8_t *o;
 
     g_byte_array_append(out, sc, 4);
     g_byte_array_append(out, hdr, nhdr);
+    /* at most one byte of prevention for each two of data */
+    at = out->len;
+    g_byte_array_set_size(out, at + n + n / 2 + 1);
+    o = out->data + at;
     for (i = 0; i < n; i++) {
         if (zeros >= 2 && rbsp[i] <= 3) {
-            static const uint8_t e = 3;
-
-            g_byte_array_append(out, &e, 1);
+            *o++ = 3;
             zeros = 0;
         }
-        g_byte_array_append(out, &rbsp[i], 1);
+        *o++ = rbsp[i];
         zeros = rbsp[i] ? 0 : zeros + 1;
     }
+    g_byte_array_set_size(out, o - out->data);
 }
 
 /* The RBSP of the NAL payload p, len bytes (after the NAL header) */
 static GByteArray *rbsp_of(const uint8_t *p, size_t len)
 {
     GByteArray *a = g_byte_array_sized_new(len);
-    size_t i;
+    size_t i = 2, start = 0;
 
-    for (i = 0; i < len; i++) {
-        if (i >= 2 && p[i] == 3 && !p[i - 1] && !p[i - 2] && i + 1 < len + 1) {
-            /* 00 00 03 xx: the 03 is not data (also at the very end) */
-            continue;
+    while (i < len) {
+        const uint8_t *q = memchr(p + i, 3, len - i);
+
+        if (!q) {
+            break;
         }
-        g_byte_array_append(a, &p[i], 1);
+        i = q - p;
+        if (!p[i - 1] && !p[i - 2]) {
+            /* 00 00 03 xx: the 03 is not data (also at the very end) */
+            g_byte_array_append(a, p + start, i - start);
+            start = i + 1;
+        }
+        i++;
     }
+    g_byte_array_append(a, p + start, len - start);
     return a;
 }
 
@@ -177,12 +217,19 @@ static unsigned nals_find(const uint8_t *b, size_t len, Nal *nal, unsigned max)
     while (i + 3 <= len && n < max) {
         size_t j;
 
+        if (b[i + 2] > 1) {
+            /* no prefix starts at i, i + 1 or i + 2 */
+            i += 3;
+            continue;
+        }
         if (b[i] || b[i + 1] || b[i + 2] != 1) {
             i++;
             continue;
         }
         for (j = i + 3; j + 3 <= len; j++) {
-            if (!b[j] && !b[j + 1] && b[j + 2] == 1) {
+            if (b[j + 2] > 1) {
+                j += 2;
+            } else if (!b[j] && !b[j + 1] && b[j + 2] == 1) {
                 break;
             }
         }
