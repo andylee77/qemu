@@ -61,6 +61,11 @@
  * EZVIZ CS-MY3-3WHY's ez_ms419x9: PB30): give the device a "cs" of 2, which
  * no SSI controller wires, so that the pad alone selects it.
  *
+ * "lens" links the motors to an image sensor's lens: "lens-zoom" and
+ * "lens-focus" name the motor (0 for AB, 1 for CD; -1: none) whose position
+ * in "lens-step" units (64, the vendor's step) the sensor takes as its zoom
+ * and its focus, and the sensor's own "lens" is turned on.
+ *
  * "vd-pin" is the VD_FZ input, a GPIO of the SoC's controller (the sample's
  * VDFZ, PB31); "reset-pin" holds the registers at their initial values while
  * at "reset-level". The datasheet's RSTB is active low, but the sample's
@@ -119,6 +124,9 @@ struct Ms419xxState {
     bool lsb_first;
     char *variant;
     bool has_ab, out_lead, pi_led;
+    DeviceState *lens;
+    int32_t lens_zoom, lens_focus;
+    uint32_t lens_step;
     int32_t pi_pin[2];
     int32_t pi_pos[2];
     uint32_t pi_level[2];
@@ -176,8 +184,23 @@ static int32_t ms_range(const Ms419xxState *s, int ch)
     return s->range_m[ch] >= 0 ? s->range_m[ch] : s->range;
 }
 
+/* The lens' zoom and focus places, in steps, to the sensor that blurs */
+static void ms_lens_update(Ms419xxState *s, int ch)
+{
+    const char *prop = ch == s->lens_zoom ? "zoom" :
+                       ch == s->lens_focus ? "focus" : NULL;
+
+    if (s->lens && prop) {
+        /* with no stops ("range" 0) a reverse move runs below 0 */
+        object_property_set_uint(OBJECT(s->lens), prop,
+                                 MIN(MAX(s->pos[ch], 0) / s->lens_step,
+                                     UINT32_MAX), &error_abort);
+    }
+}
+
 static void ms_pi_update(Ms419xxState *s, int ch)
 {
+    ms_lens_update(s, ch);
     bool below = s->pos[ch] < s->pi_pos[ch];
 
     if (!s->pi_pull[ch]) {
@@ -516,6 +539,18 @@ static void ms_realize(SSIPeripheral *dev, Error **errp)
         error_setg(errp, "variant is ms41929 or ms41939");
         return;
     }
+    if (s->lens) {
+        if (!s->lens_step || s->lens_zoom < -1 || s->lens_zoom > 1 ||
+            s->lens_focus < -1 || s->lens_focus > 1 ||
+            (s->lens_zoom >= 0 && s->lens_zoom == s->lens_focus)) {
+            error_setg(errp, "lens-zoom and lens-focus are -1, 0 (AB) or 1 "
+                       "(CD), not the same motor; lens-step is not 0");
+            return;
+        }
+        if (!object_property_set_bool(OBJECT(s->lens), "lens", true, errp)) {
+            return;
+        }
+    }
     for (int ch = 0; ch < 2; ch++) {
         if (s->pi_pin[ch] >= (int32_t)pins || s->pi_pos[ch] < 0 ||
             s->pi_level[ch] > 1 ||
@@ -595,6 +630,10 @@ static void ms_reset_hold(Object *obj, ResetType type)
 
 static const Property ms_props[] = {
     DEFINE_PROP_LINK("gpio", Ms419xxState, gpio, TYPE_DEVICE, DeviceState *),
+    DEFINE_PROP_LINK("lens", Ms419xxState, lens, TYPE_DEVICE, DeviceState *),
+    DEFINE_PROP_INT32("lens-zoom", Ms419xxState, lens_zoom, -1),
+    DEFINE_PROP_INT32("lens-focus", Ms419xxState, lens_focus, -1),
+    DEFINE_PROP_UINT32("lens-step", Ms419xxState, lens_step, 64),
     DEFINE_PROP_INT32("vd-pin", Ms419xxState, vd_pin, -1),
     DEFINE_PROP_INT32("reset-pin", Ms419xxState, reset_pin, -1),
     DEFINE_PROP_INT32("cs-pin", Ms419xxState, cs_pin, -1),
@@ -644,6 +683,8 @@ static int ms_post_load(void *opaque, int version_id)
             s->due[ch] = timer_expire_time_ns(m->wait);
         }
         ms_pi_arm(s, ch);
+        /* a snapshot of a machine without the link has the sensor at 0 */
+        ms_lens_update(s, ch);
     }
     return 0;
 }

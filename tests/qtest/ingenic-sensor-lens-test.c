@@ -3,7 +3,8 @@
  * its tx-isp firmware sets the block up for 1920x1080, are highest with the
  * focus at the best place and fall off to both sides, the best place moves
  * with the zoom and the subject's distance, a lens that does not blur (or
- * none) leaves the picture as it was, and a saved lens comes up the same
+ * none) leaves the picture as it was, a motor driver's positions set the
+ * lens, and a saved lens comes up the same
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -546,6 +547,53 @@ static void test_unused(void)
     qtest_quit(a);
 }
 
+/* A motor driver's positions are the lens' zoom and focus, in steps */
+static void test_motor(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-t31 "
+                                 "-device image-sensor,model=jxf28,"
+                                 "bus=i2c0,id=cam "
+                                 "-device ms419xx,id=ms,bus=ssi0,cs=0,"
+                                 "lens=cam,lens-zoom=0,lens-focus=1");
+
+    g_assert_cmpint(get(qts, "/machine/peripheral/cam", "lens"), ==, 1);
+    set(qts, "/machine/peripheral/ms", "position-ab", 64 * 25);
+    set(qts, "/machine/peripheral/ms", "position-cd", 64 * 77 + 5);
+    g_assert_cmpint(get(qts, "/machine/peripheral/cam", "zoom"), ==, 25);
+    g_assert_cmpint(get(qts, "/machine/peripheral/cam", "focus"), ==, 77);
+    qtest_quit(qts);
+}
+
+/* Two chips, one for the zoom and one for the focus; a reset puts both to 0 */
+static void test_two_chips(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-t31 "
+                                 "-device image-sensor,model=jxf28,"
+                                 "bus=i2c0,id=cam,lens=on "
+                                 "-device ms419xx,id=a,bus=ssi0,cs=0,"
+                                 "lens=cam,lens-zoom=0 "
+                                 "-device ms419xx,id=b,bus=ssi0,cs=1,"
+                                 "lens=cam,lens-focus=1,lens-step=32");
+    char *tree;
+
+    set(qts, "/machine/peripheral/a", "position-ab", 64 * 25);
+    set(qts, "/machine/peripheral/a", "position-cd", 64 * 99);
+    set(qts, "/machine/peripheral/b", "position-ab", 64 * 98);
+    set(qts, "/machine/peripheral/b", "position-cd", 64 * 77);
+    /* chip a's axis AB is the zoom, chip b's CD the focus, in b's steps */
+    g_assert_cmpint(get(qts, "/machine/peripheral/cam", "zoom"), ==, 25);
+    g_assert_cmpint(get(qts, "/machine/peripheral/cam", "focus"), ==, 154);
+    tree = qtest_hmp(qts, "info qtree");
+    g_assert_nonnull(strstr(tree, "lens-focus = 1"));
+    g_free(tree);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'system_reset' }");
+    qtest_qmp_eventwait(qts, "RESET");
+    g_assert_cmpint(get(qts, "/machine/peripheral/b", "position-cd"), ==, 0);
+    g_assert_cmpint(get(qts, "/machine/peripheral/cam", "zoom"), ==, 0);
+    g_assert_cmpint(get(qts, "/machine/peripheral/cam", "focus"), ==, 0);
+    qtest_quit(qts);
+}
+
 /*
  * Pictures of every tiny size, and values of the lens that no one sets in
  * earnest: nothing breaks (run under the sanitizers to see)
@@ -638,6 +686,33 @@ static void test_migrate(void)
     unlink(path);
 }
 
+/* A snapshot of a machine without the link, the motors' places in it, put in */
+static void test_migrate_link(void)
+{
+    const char *dev = "-machine ingenic-t31 -device image-sensor,"
+                      "model=jxf28,bus=i2c0,id=cam -device ms419xx,id=ms,"
+                      "bus=ssi0,cs=0,range=640";
+    g_autofree char *path = g_strdup_printf("%s/lens-link-%d.state",
+                                            g_get_tmp_dir(), getpid());
+    g_autofree char *uri = g_strdup_printf("file:%s", path);
+    QTestState *src = qtest_initf("%s", dev), *dst;
+
+    set(src, "/machine/peripheral/ms", "position-ab", 64 * 5);
+    set(src, "/machine/peripheral/ms", "position-cd", 64 * 2 + 9);
+    qtest_qmp_assert_success(src, "{ 'execute': 'stop' }");
+    qtest_qmp_assert_success(src, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': %s } }", uri);
+    wait_status(src, "query-migrate", "active");
+    dst = qtest_initf("%s,lens=cam,lens-zoom=0,lens-focus=1 -incoming %s",
+                      dev, uri);
+    wait_status(dst, "query-status", "inmigrate");
+    g_assert_cmpint(get(dst, "/machine/peripheral/cam", "zoom"), ==, 5);
+    g_assert_cmpint(get(dst, "/machine/peripheral/cam", "focus"), ==, 2);
+    qtest_quit(dst);
+    qtest_quit(src);
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -653,6 +728,9 @@ int main(int argc, char **argv)
     qtest_add_func("sensor-lens/remap", test_remap);
     qtest_add_func("sensor-lens/unused", test_unused);
     qtest_add_func("sensor-lens/extremes", test_extremes);
+    qtest_add_func("sensor-lens/motor", test_motor);
+    qtest_add_func("sensor-lens/two-chips", test_two_chips);
     qtest_add_func("sensor-lens/migrate", test_migrate);
+    qtest_add_func("sensor-lens/migrate-link", test_migrate_link);
     return g_test_run();
 }

@@ -925,6 +925,28 @@ static QTestState *ms_timing_start(const char *opts)
     return qts;
 }
 
+/* A motor with no stops runs below 0, and the lens it sets stays at 0 */
+static void test_ms419xx_lens_reverse(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-t31 "
+                                 "-global ingenic-t31.soc-variant=t31x "
+                                 "-device image-sensor,model=jxf28,bus=i2c0,"
+                                 "id=cam -device ms419xx,id=ms,bus=ssi0,cs=0,"
+                                 "vd-pin=63,lens=cam,lens-zoom=0,lens-focus=1");
+
+    ms_write(qts, 0x20, 0x1e01);
+    ms_write(qts, 0x22, 0x0001);
+    ms_write(qts, 0x25, 0x0100);
+    ms_write(qts, 0x24, 0x3508);
+    gpio_out(qts, VD, 0);
+    qtest_clock_step(qts, 3 * MS);
+    gpio_out(qts, VD, 1);
+    qtest_clock_step(qts, 10 * MS);
+    g_assert_cmpint(prop(qts, "ms", "position-ab"), ==, -64);
+    g_assert_cmpint(prop(qts, "cam", "zoom"), ==, 0);
+    qtest_quit(qts);
+}
+
 /*
  * A move counts from the deadline of the waits, however far the clock goes
  * in one step, and is cut at the next edge by what has run by then
@@ -1087,6 +1109,8 @@ int main(int argc, char **argv)
     qtest_add_func("motor-chips/ms419xx", test_ms419xx);
     qtest_add_func("motor-chips/ms419xx-cs-pin", test_ms419xx_cs_pin);
     qtest_add_func("motor-chips/ms419xx-deadline", test_ms419xx_deadline);
+    qtest_add_func("motor-chips/ms419xx-lens-reverse",
+                   test_ms419xx_lens_reverse);
     qtest_add_func("motor-chips/ms419xx-stop", test_ms419xx_stop);
     qtest_add_func("motor-chips/ms419xx-crossing", test_ms419xx_crossing);
     qtest_add_data_func("motor-chips/ms419xx-migrate-wait", &(int){ 0 },
