@@ -62,6 +62,16 @@
 #define CDCF_IOC_ERROR  BIT(0)
 #define CDCF_IOC_SET    BIT(1)
 #define WLC_SET_FAKEFRAG 219
+#define WLC_SET_SSID    26
+#define WLC_SET_WSEC    134
+#define WLC_SET_WPA_AUTH 165
+#define WLC_SET_WSEC_PMK 268
+
+#define WLC_E_SET_SSID  0
+#define WLC_E_LINK      16
+#define WLC_E_PSK_SUP   46
+#define SDPCM_CHAN_EVENT 1
+#define SDPCM_CHAN_DATA 2
 #define WLC_GET_VAR     262
 #define WLC_SET_VAR     263
 
@@ -328,6 +338,137 @@ static void test_commands(const void *data)
     qtest_quit(qts);
 }
 
+/* What the host reads off function 2 meanwhile: events and EAPOL frames */
+typedef struct Seen {
+    struct {
+        uint32_t type, status, reason;
+    } ev[32];
+    unsigned nev;
+    unsigned eapol;             /* data frames of the 4-way handshake */
+} Seen;
+
+static void drain(QTestState *qts, Seen *seen)
+{
+    for (;;) {
+        uint8_t r[2048] = {};
+        size_t rlen;
+
+        sd_io_extended(qts, false, 2, 0, false, r, 4);
+        rlen = lduw_le_p(r);
+        if (!rlen) {
+            return;
+        }
+        sd_io_extended(qts, false, 2, 0, false, r + 4,
+                       ROUND_UP(rlen, 4) - 4);
+        if ((r[5] & 0xf) == SDPCM_CHAN_EVENT) {
+            /* SDPCM, BDC, an Ethernet header, Broadcom's header */
+            g_assert_cmpuint(seen->nev, <, ARRAY_SIZE(seen->ev));
+            seen->ev[seen->nev].type = ldl_be_p(r + 44);
+            seen->ev[seen->nev].status = ldl_be_p(r + 48);
+            seen->ev[seen->nev].reason = ldl_be_p(r + 52);
+            seen->nev++;
+        } else if ((r[5] & 0xf) == SDPCM_CHAN_DATA &&
+                   lduw_be_p(r + 16 + 12) == 0x888e) {
+            seen->eapol++;
+        }
+    }
+}
+
+static bool seen_event(const Seen *s, uint32_t type, uint32_t status,
+                       uint32_t reason)
+{
+    for (unsigned i = 0; i < s->nev; i++) {
+        if (s->ev[i].type == type && s->ev[i].status == status &&
+            s->ev[i].reason == reason) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * The join as a camera whose driver leaves the handshake to the firmware
+ * does it: the WPA2 settings, the key in a wsec_pmk_t (a passphrase), the
+ * firmware's supplicant on, then the SSID; and as one whose host
+ * supplicant does it, which sees the access point's message 1 itself
+ */
+static void join(QTestState *qts, const char *ssid, const char *psk,
+                 bool firmware, Seen *seen)
+{
+    uint8_t buf[68] = {}, req[36] = {};
+    unsigned i;
+
+    sdio_enumerate(qts);
+    fw_boot(qts);
+    stl_le_p(buf, 2 << 1);
+    g_assert_cmphex(ioctl(qts, WLC_SET_WSEC, true, buf, 4, NULL) &
+                    CDCF_IOC_ERROR, ==, 0);
+    stl_le_p(buf, 0x80);
+    g_assert_cmphex(ioctl(qts, WLC_SET_WPA_AUTH, true, buf, 4, NULL) &
+                    CDCF_IOC_ERROR, ==, 0);
+    if (firmware) {
+        uint8_t v[32];
+        size_t n = iovar(v, "sup_wpa", 1);
+
+        g_assert_cmphex(ioctl(qts, WLC_SET_VAR, true, v, n, NULL) &
+                        CDCF_IOC_ERROR, ==, 0);
+        memset(buf, 0, sizeof(buf));
+        stw_le_p(buf, strlen(psk));
+        stw_le_p(buf + 2, 1);
+        memcpy(buf + 4, psk, strlen(psk));
+        g_assert_cmphex(ioctl(qts, WLC_SET_WSEC_PMK, true, buf, 68, NULL) &
+                        CDCF_IOC_ERROR, ==, 0);
+    }
+    stl_le_p(req, strlen(ssid));
+    memcpy(req + 4, ssid, strlen(ssid));
+    g_assert_cmphex(ioctl(qts, WLC_SET_SSID, true, req, sizeof(req), NULL) &
+                    CDCF_IOC_ERROR, ==, 0);
+    for (i = 0; i < 100; i++) {
+        qtest_clock_step(qts, 100 * 1000000LL);
+        drain(qts, seen);
+    }
+}
+
+static void test_sup_join(void)
+{
+    QTestState *qts = card_init("bcm43438", ",ssid=suptest,psk=correct-horse");
+    Seen seen = {};
+
+    join(qts, "suptest", "correct-horse", true, &seen);
+    g_assert_true(seen_event(&seen, WLC_E_SET_SSID, 0, 0));
+    g_assert_true(seen_event(&seen, WLC_E_LINK, 0, 0));
+    /* WLC_SUP_KEYED, and the host never sees the handshake */
+    g_assert_true(seen_event(&seen, WLC_E_PSK_SUP, 6, 0));
+    g_assert_cmpuint(seen.eapol, ==, 0);
+    qtest_quit(qts);
+}
+
+/* the access point's retries run out and it sends the station away */
+static void test_sup_wrong_psk(void)
+{
+    QTestState *qts = card_init("bcm43438", ",ssid=suptest,psk=correct-horse");
+    Seen seen = {};
+
+    join(qts, "suptest", "wrong-horse-x", true, &seen);
+    g_assert_false(seen_event(&seen, WLC_E_PSK_SUP, 6, 0));
+    /* WLC_SUP_KEYXCHANGE_WAIT_M3, WLC_E_SUP_WPA_PSK_TMO */
+    g_assert_true(seen_event(&seen, WLC_E_PSK_SUP, 8, 15));
+    qtest_quit(qts);
+}
+
+/* without sup_wpa the host gets the access point's EAPOL frames, as ever */
+static void test_host_supplicant(void)
+{
+    QTestState *qts = card_init("bcm43438", ",ssid=suptest,psk=correct-horse");
+    Seen seen = {};
+
+    join(qts, "suptest", "correct-horse", false, &seen);
+    g_assert_true(seen_event(&seen, WLC_E_LINK, 0, 0));
+    g_assert_cmpuint(seen.eapol, >, 0);
+    g_assert_false(seen_event(&seen, WLC_E_PSK_SUP, 6, 0));
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     static const Ident chips[] = {
@@ -359,6 +500,11 @@ int main(int argc, char **argv)
 
             qtest_add_data_func(name, &chips[i], cases[j].fn);
         }
+    }
+    if (qtest_has_device("bcm43438")) {
+        qtest_add_func("bcm/bcm43438/sup-join", test_sup_join);
+        qtest_add_func("bcm/bcm43438/sup-wrong-psk", test_sup_wrong_psk);
+        qtest_add_func("bcm/bcm43438/host-supplicant", test_host_supplicant);
     }
     return g_test_run();
 }

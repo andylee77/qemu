@@ -35,6 +35,13 @@ typedef enum {
     BCM_STA_ASSOCIATED,
 } BcmStaState;
 
+/* where the firmware's own handshake stands */
+enum {
+    BCM_SUP_IDLE,
+    BCM_SUP_KEYING,                 /* message 2 sent */
+    BCM_SUP_KEYED,
+};
+
 typedef struct BcmCore BcmCore;
 
 struct BcmCore {
@@ -74,6 +81,18 @@ struct BcmCore {
     uint32_t req_ies_len;
     uint8_t resp_ies[BCM_IES_MAX];
     uint32_t resp_ies_len;
+
+    /*
+     * The dongle's own supplicant (sup_wpa): the host hands it a
+     * passphrase or a PMK and the join, and the 4-way handshake is the
+     * firmware's, none of the host's
+     */
+    bool sup_on;
+    uint16_t sup_flags;             /* WSEC_PASSPHRASE or a raw PMK */
+    uint16_t sup_key_len;
+    uint8_t sup_key[64];
+    uint8_t sup_state;              /* BCM_SUP_* */
+    WifiSup sup;
 
     /* the BSS run as an access point, and the one station it takes */
     bool ap_mode;

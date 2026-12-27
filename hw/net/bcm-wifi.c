@@ -23,6 +23,7 @@
 #include "bcm-wifi.h"
 #include "trace.h"
 #include "wifi-frame.h"
+#include "wifi-rsn.h"
 #include "migration/qemu-file-types.h"
 #include "wifi-vmstate.h"
 
@@ -42,6 +43,8 @@
 #define WLC_DOWN                3
 #define WLC_SET_PROMISC         10
 #define WLC_GET_RATE            12
+#define WLC_GET_AUTH            21
+#define WLC_SET_AUTH            22
 #define WLC_SET_INFRA           20
 #define WLC_GET_BSSID           23
 #define WLC_GET_SSID            25
@@ -64,6 +67,8 @@
 #define WLC_SET_AP              118
 #define WLC_SCB_AUTHORIZE       121
 #define WLC_SCB_DEAUTHORIZE     122
+#define WLC_GET_WSEC            133
+#define WLC_SET_WSEC            134
 #define WLC_GET_RSSI            127
 #define WLC_GET_BSS_INFO        136
 #define WLC_GET_PKTCNTS         137
@@ -71,6 +76,8 @@
 #define WLC_GET_BAND            141
 #define WLC_SET_BAND            142
 #define WLC_GET_ASSOCLIST       159
+#define WLC_GET_WPA_AUTH        164
+#define WLC_SET_WPA_AUTH        165
 #define WLC_SET_SCAN_CHANNEL_TIME 185
 #define WLC_SET_SCAN_UNASSOC_TIME 187
 #define WLC_SCB_DEAUTHENTICATE_FOR_REASON 201
@@ -80,6 +87,7 @@
 #define WLC_SET_SCAN_PASSIVE_TIME 258
 #define WLC_GET_VAR             262
 #define WLC_SET_VAR             263
+#define WLC_SET_WSEC_PMK        268
 
 /* what WLC_GET_VERSION answers: chanspecs in the 802.11ac layout */
 #define WLC_IOCTL_VERSION       2
@@ -100,6 +108,7 @@
 #define WLC_E_DISASSOC          11
 #define WLC_E_DISASSOC_IND      12
 #define WLC_E_LINK              16
+#define WLC_E_PSK_SUP           46
 #define WLC_E_ESCAN_RESULT      69
 
 #define WLC_E_STATUS_SUCCESS    0
@@ -107,6 +116,14 @@
 #define WLC_E_STATUS_NO_NETWORKS 3
 #define WLC_E_STATUS_ABORT      4
 #define WLC_E_STATUS_PARTIAL    8
+
+/* WLC_E_PSK_SUP: the supplicant's state, and why it gave up */
+#define WLC_SUP_KEYED           6
+#define WLC_SUP_KEYXCHANGE_WAIT_M3 8
+#define WLC_E_SUP_WPA_PSK_TMO   15
+/* wsec_pmk_t: the key length, flags, then 64 bytes of key */
+#define WSEC_PMK_LEN            68
+#define WSEC_PASSPHRASE         1
 #define WLC_EVENT_MSG_LINK      BIT(0)
 
 /*
@@ -475,8 +492,13 @@ static void bcm_sta_send(BcmCore *c)
         n += sizeof(WIFI_RATES_IE);
         memcpy(f + n, WIFI_XRATES_IE, sizeof(WIFI_XRATES_IE));
         n += sizeof(WIFI_XRATES_IE);
-        memcpy(f + n, c->wpaie, c->wpaie_len);
-        n += c->wpaie_len;
+        if (c->sup_on && !c->wpaie_len) {
+            memcpy(f + n, wifi_rsn_ie, sizeof(wifi_rsn_ie));
+            n += sizeof(wifi_rsn_ie);
+        } else {
+            memcpy(f + n, c->wpaie, c->wpaie_len);
+            n += c->wpaie_len;
+        }
         c->req_ies_len = f + n - ies;
         memcpy(c->req_ies, ies, c->req_ies_len);
     }
@@ -567,6 +589,11 @@ static void bcm_sta_leave(BcmCore *c, bool tell_ap, uint32_t event,
         bcm_set_sta(c, BCM_STA_IDLE);
         return;
     }
+    if (c->sup_on && c->sup_state != BCM_SUP_KEYED) {
+        bcm_event(c, WLC_E_PSK_SUP, WLC_SUP_KEYXCHANGE_WAIT_M3,
+                  WLC_E_SUP_WPA_PSK_TMO, c->bssid.a, 0, NULL, 0);
+    }
+    c->sup_state = BCM_SUP_IDLE;
     if (tell_ap) {
         n = bcm_sta_hdr(c, f, WIFI_FC_MGMT(WIFI_STYPE_DISASSOC));
         stw_le_p(f + n, reason);
@@ -578,6 +605,58 @@ static void bcm_sta_leave(BcmCore *c, bool tell_ap, uint32_t event,
               0);
     bcm_event(c, WLC_E_LINK, WLC_E_STATUS_SUCCESS, reason, c->bssid.a, 0,
               NULL, 0);
+}
+
+/*
+ * The key the host gave the dongle, as the PMK for the SSID joined: a
+ * passphrase is hashed with the SSID, anything else is taken as the PMK
+ */
+static void bcm_sup_start(BcmCore *c)
+{
+    c->sup_state = BCM_SUP_IDLE;
+    if (!c->sup_on || !c->sup_key_len) {
+        return;
+    }
+    memset(&c->sup, 0, sizeof(c->sup));
+    if (c->sup_flags & WSEC_PASSPHRASE) {
+        g_autofree char *psk = g_strndup((char *)c->sup_key,
+                                         c->sup_key_len);
+
+        wifi_rsn_pmk(psk, c->ssid, c->ssid_len, c->sup.pmk);
+    } else {
+        memcpy(c->sup.pmk, c->sup_key, MIN(c->sup_key_len, WIFI_PMK_LEN));
+    }
+    c->sup_state = BCM_SUP_KEYING;
+}
+
+/* An EAPOL-Key frame from the access point, answered by the firmware */
+static void bcm_sup_eapol(BcmCore *c, const uint8_t *p, size_t len)
+{
+    uint8_t key[WIFI_KEY_DATA + sizeof(wifi_rsn_ie)];
+    uint8_t eth[ETH_HLEN + sizeof(key)];
+    uint8_t f[WIFI_HDR_LEN + 6 + sizeof(eth)];
+    size_t n;
+    int msg;
+
+    if (c->sup_state == BCM_SUP_IDLE) {
+        return;
+    }
+    n = wifi_rsn_sup_answer(&c->sup, c->bssid.a, c->mac.a, wifi_rsn_ie, p,
+                            len, key, &msg);
+    if (!n) {
+        return;
+    }
+    memcpy(eth, c->bssid.a, 6);
+    memcpy(eth + 6, c->mac.a, 6);
+    stw_be_p(eth + 12, WIFI_ETH_P_EAPOL);
+    memcpy(eth + ETH_HLEN, key, n);
+    n = bcm_wrap(f, WIFI_FC_DATA | WIFI_FC_TODS, c->bssid.a, c->mac.a,
+                 c->bssid.a, c->seq++, eth, ETH_HLEN + n);
+    wifi_ap_receive(&c->ap, f, n);
+    if (msg == 4) {
+        c->sup_state = BCM_SUP_KEYED;
+        bcm_event(c, WLC_E_PSK_SUP, WLC_SUP_KEYED, 0, c->bssid.a, 0, NULL, 0);
+    }
 }
 
 static void bcm_sta_mgmt(BcmCore *c, uint16_t fc, const uint8_t *f,
@@ -615,6 +694,7 @@ static void bcm_sta_mgmt(BcmCore *c, uint16_t fc, const uint8_t *f,
         c->resp_ies_len = MIN(blen - 6, sizeof(c->resp_ies));
         memcpy(c->resp_ies, body + 6, c->resp_ies_len);
         bcm_set_sta(c, BCM_STA_ASSOCIATED);
+        bcm_sup_start(c);
         bcm_event(c, WLC_E_AUTH, WLC_E_STATUS_SUCCESS, 0, c->bssid.a, 0,
                   NULL, 0);
         bcm_event(c, WLC_E_ASSOC, WLC_E_STATUS_SUCCESS, 0, c->bssid.a, 0,
@@ -658,6 +738,10 @@ static void bcm_ap_deliver(void *opaque, const uint8_t *f, size_t len,
         /* from the distribution system: destination 1, source 3 */
         if (c->sta == BCM_STA_ASSOCIATED && (fc & WIFI_FC_FROMDS) &&
             !(fc & WIFI_FC_TODS) && bcm_unwrap(fc, f, len, &proto, &off)) {
+            if (proto == WIFI_ETH_P_EAPOL && c->sup_on) {
+                bcm_sup_eapol(c, f + off, len - off);
+                break;
+            }
             bcm_to_host(c, f + 4, f + 16, proto, f + off, len - off);
         }
         break;
@@ -849,7 +933,8 @@ static const char *const bcm_iovars_ignored[] = {
     "arp_ol", "bw_cap", "ap_isolate", "closednet", "pmkid_info",
     "tdls_enable", "tdls_auto_op", "vndr_ie", "wsec_key", "country",
     "mcast_list", "allmulti", "join_pref", "qtxpower", "clmload",
-    "txcapload", "pm2_sleep_ret",
+    "txcapload", "pm2_sleep_ret", "sup_wpa2_eapver", "sup_wpa_tmo",
+    "sup_wpa_pre_passhash_pmk",
 };
 
 /*
@@ -895,6 +980,14 @@ static int bcm_iovar(BcmCore *c, const char *name, bool set,
     if (!strcmp(name, "auth")) {
         return set ? bcm_set_int(val, vlen, &c->auth)
                    : bcm_get_int(buf, len, c->auth);
+    }
+    /* only a SET: a driver that finds none to read does its own handshake */
+    if (!strcmp(name, "sup_wpa") && set) {
+        if (vlen < 4) {
+            return BCME_BADARG;
+        }
+        c->sup_on = ldl_le_p(val);
+        return BCME_OK;
     }
     if (!strcmp(name, "chanspec")) {
         return set ? bcm_set_int(val, vlen, &c->chanspec)
@@ -1071,6 +1164,26 @@ static int bcm_ioctl(BcmCore *c, uint32_t cmd, bool set, uint8_t *buf,
             stl_le_p(buf, c->ssid_len);
             memcpy(buf + 4, c->ssid, c->ssid_len);
         }
+        return BCME_OK;
+    case WLC_GET_WSEC:
+    case WLC_SET_WSEC:
+        return cmd == WLC_SET_WSEC ? bcm_set_int(buf, len, &c->wsec)
+                                   : bcm_get_int(buf, len, c->wsec);
+    case WLC_GET_AUTH:
+    case WLC_SET_AUTH:
+        return cmd == WLC_SET_AUTH ? bcm_set_int(buf, len, &c->auth)
+                                   : bcm_get_int(buf, len, c->auth);
+    case WLC_GET_WPA_AUTH:
+    case WLC_SET_WPA_AUTH:
+        return cmd == WLC_SET_WPA_AUTH ? bcm_set_int(buf, len, &c->wpa_auth)
+                                       : bcm_get_int(buf, len, c->wpa_auth);
+    case WLC_SET_WSEC_PMK:
+        if (len < WSEC_PMK_LEN || lduw_le_p(buf) == 0) {
+            return BCME_BADARG;
+        }
+        c->sup_key_len = MIN(lduw_le_p(buf), sizeof(c->sup_key));
+        c->sup_flags = lduw_le_p(buf + 2);
+        memcpy(c->sup_key, buf + 4, sizeof(c->sup_key));
         return BCME_OK;
     case WLC_SET_SSID:
         if (!c->ap_mode) {
@@ -1256,6 +1369,9 @@ void bcm_core_reset(BcmCore *c)
     c->auth = 0;
     c->chanspec = CHANSPEC_2G_20(1);
     c->wpaie_len = 0;
+    c->sup_on = false;
+    c->sup_key_len = 0;
+    c->sup_state = BCM_SUP_IDLE;
     c->sta = BCM_STA_IDLE;
     c->ssid_len = 0;
     c->req_ies_len = 0;
@@ -1463,6 +1579,34 @@ static int bcm_core_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static bool bcm_sup_needed(void *opaque)
+{
+    BcmCore *c = opaque;
+
+    return c->sup_on || c->sup_key_len || c->sup_state;
+}
+
+static const VMStateDescription vmstate_bcm_sup_sub = {
+    .name = "bcm-core/sup",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = bcm_sup_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(sup_on, BcmCore),
+        VMSTATE_UINT16(sup_flags, BcmCore),
+        VMSTATE_UINT16(sup_key_len, BcmCore),
+        VMSTATE_UINT8_ARRAY(sup_key, BcmCore, 64),
+        VMSTATE_UINT8(sup_state, BcmCore),
+        VMSTATE_UINT64(sup.replay, BcmCore),
+        VMSTATE_UINT8_ARRAY(sup.pmk, BcmCore, 32),
+        VMSTATE_UINT8_ARRAY(sup.anonce, BcmCore, 32),
+        VMSTATE_UINT8_ARRAY(sup.snonce, BcmCore, 32),
+        VMSTATE_UINT8_ARRAY(sup.ptk, BcmCore, 48),
+        VMSTATE_UINT8_ARRAY(sup.gtk, BcmCore, 32),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 /*
  * What the firmware keeps: the messages for the host, the ioctl settings
  * (MAC, event mask, security and channel), the scan and join timers, the
@@ -1511,6 +1655,7 @@ const VMStateDescription vmstate_bcm_core = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_bcm_client_sub,
+        &vmstate_bcm_sup_sub,
         NULL
     },
 };
