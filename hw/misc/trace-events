@@ -616,6 +616,7 @@ gpio_stepper_limit(const char *id, int pos, int min, int max) "%s: position %d, 
 
 # ms419xx.c
 ms419xx_write(int64_t ns, unsigned reg, unsigned val) "%" PRId64 " ns: reg 0x%02x = 0x%04x"
+ms419xx_begin(int64_t ns, int ch, int64_t late) "%" PRId64 " ns: channel %d: move begins, its wait served %" PRId64 " ns late"
 ms419xx_move(int64_t ns, int ch, int64_t pos, int down, int psum) "%" PRId64 " ns: channel %d: position %" PRId64 ", down %d, %d micro steps"
 ms419xx_stall(int64_t ns, int ch, int64_t pos) "%" PRId64 " ns: channel %d: stalled at %" PRId64
 

@@ -129,6 +129,7 @@ struct Ms419xxState {
     bool vd;
     int64_t pos[2];
     uint64_t stalls[2];
+    int64_t due[2];         /* each wait's deadline: where the move begins */
     Ms419xxMove mv[2];
 };
 
@@ -235,10 +236,13 @@ static void ms_begin(Ms419xxState *s, int ch)
     m->dir = v & BIT(8) ? -1 : 1;
     m->units = psum * 8;
     m->done = 0;
-    m->start_ns = now;
+    /* from the deadline of the wait, not from when the timer was served */
+    m->start_ns = s->due[ch] ? s->due[ch] : now;
+    trace_ms419xx_begin(now, ch, now - m->start_ns);
+    s->due[ch] = 0;
     m->unit_ns = MAX(muldiv64(3ull * intct, NANOSECONDS_PER_SECOND,
                               s->oscin), 1);
-    timer_mod(m->timer, now + m->unit_ns * m->units);
+    timer_mod(m->timer, m->start_ns + m->unit_ns * m->units);
 }
 
 static void ms_move_done(Ms419xxState *s, int ch)
@@ -286,10 +290,11 @@ static void ms_vd_edge(Ms419xxState *s)
             m->active = false;
         }
         timer_del(m->wait);
+        s->due[ch] = 0;
         if (dt1 && dt2) {
-            timer_mod(m->wait, now + muldiv64((uint64_t)(dt1 + dt2) * 8192,
-                                              NANOSECONDS_PER_SECOND,
-                                              s->oscin));
+            s->due[ch] = now + muldiv64((uint64_t)(dt1 + dt2) * 8192,
+                                    NANOSECONDS_PER_SECOND, s->oscin);
+            timer_mod(m->wait, s->due[ch]);
         }
     }
 }
@@ -304,6 +309,7 @@ static void ms_reset_regs(Ms419xxState *s)
     for (int ch = 0; ch < 2; ch++) {
         timer_del(s->mv[ch].timer);
         timer_del(s->mv[ch].wait);
+        s->due[ch] = 0;
         s->mv[ch].active = false;
     }
 }
@@ -567,10 +573,26 @@ static const VMStateDescription vmstate_ms_move = {
     },
 };
 
+/* A snapshot of a release without the deadline */
+static int ms_post_load(void *opaque, int version_id)
+{
+    Ms419xxState *s = opaque;
+
+    for (int ch = 0; ch < 2; ch++) {
+        Ms419xxMove *m = &s->mv[ch];
+
+        if (!s->due[ch] && timer_pending(m->wait)) {
+            s->due[ch] = timer_expire_time_ns(m->wait);
+        }
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_ms = {
     .name = TYPE_MS419XX,
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 2,
+    .post_load = ms_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(reg, Ms419xxState, MS_REGS),
         VMSTATE_UINT32(nbytes, Ms419xxState),
@@ -579,6 +601,7 @@ static const VMStateDescription vmstate_ms = {
         VMSTATE_BOOL(vd, Ms419xxState),
         VMSTATE_INT64_ARRAY(pos, Ms419xxState, 2),
         VMSTATE_UINT64_ARRAY(stalls, Ms419xxState, 2),
+        VMSTATE_INT64_ARRAY_V(due, Ms419xxState, 2, 3),
         VMSTATE_STRUCT_ARRAY(mv, Ms419xxState, 2, 1, vmstate_ms_move,
                              Ms419xxMove),
         VMSTATE_END_OF_LIST()

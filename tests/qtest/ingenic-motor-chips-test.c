@@ -900,12 +900,125 @@ static void test_ms32006_address(void)
     qtest_quit(qts);
 }
 
+#define MS_UNIT_NS      28444   /* 3 * INTCT 256 / 27 MHz */
+#define MS_WAIT_NS      606814  /* (DT1 1 + DT2 1) * 8192 / 27 MHz */
+
+static QTestState *ms_timing_start(const char *opts)
+{
+    QTestState *qts = qtest_initf("-machine ingenic-t31 "
+                                  "-global ingenic-t31.soc-variant=t31x "
+                                  "-device ms419xx,id=ms,bus=ssi0,cs=0,"
+                                  "vd-pin=63,%s", opts);
+
+    ms_write(qts, 0x20, 0x1e01);
+    ms_write(qts, 0x22, 0x0001);
+    ms_write(qts, 0x25, 0x0100);
+    ms_write(qts, 0x24, 0x3408);
+    gpio_out(qts, VD, 0);
+    qtest_clock_step(qts, 3 * MS);
+    return qts;
+}
+
+/*
+ * A move counts from the deadline of the waits, however far the clock goes
+ * in one step, and is cut at the next edge by what has run by then
+ */
+static void test_ms419xx_deadline(void)
+{
+    QTestState *qts = ms_timing_start("range=640");
+
+    gpio_out(qts, VD, 1);
+    /* the clock runs past the move's start and 20.5 units into it */
+    qtest_clock_step(qts, MS_WAIT_NS + 20 * MS_UNIT_NS + MS_UNIT_NS / 2);
+    gpio_out(qts, VD, 0);
+    gpio_out(qts, VD, 1);
+    g_assert_cmpint(prop(qts, "ms", "position-ab"), ==, 20);
+    /* the edge that cut it starts the next, which runs its 64 units */
+    qtest_clock_step(qts, 10 * MS);
+    g_assert_cmpint(prop(qts, "ms", "position-ab"), ==, 84);
+    qtest_quit(qts);
+}
+
+static void wait_status(QTestState *qts, const char *key, const char *busy)
+{
+    for (int i = 0; i < 6000; i++) {
+        QDict *rsp = qtest_qmp(qts, "{ 'execute': %s }", key);
+        QDict *ret = qdict_get_qdict(rsp, "return");
+        const char *st = qdict_get_try_str(ret, "status");
+        bool done = st && strcmp(st, busy) && strcmp(st, "setup") &&
+                    strcmp(st, "device");
+
+        if (done) {
+            g_assert_cmpstr(st, !=, "failed");
+            qobject_unref(rsp);
+            return;
+        }
+        qobject_unref(rsp);
+        g_usleep(10000);
+    }
+    g_assert_not_reached();
+}
+
+/*
+ * A move saved in flight, in its start point wait (@mid false) or running
+ * (@mid true), is finished by the machine it comes up in.
+ * QTEST_MS_SOURCE names the binary that saves it, to try another release's.
+ */
+static void test_ms419xx_migrate(gconstpointer mid)
+{
+    const char *opts = "-machine ingenic-t31 "
+                       "-global ingenic-t31.soc-variant=t31x "
+                       "-device ms419xx,id=ms,bus=ssi0,cs=0,vd-pin=63,"
+                       "range=640";
+    g_autofree char *path = g_strdup_printf("%s/ms419xx-move-%d.state",
+                                            g_get_tmp_dir(), getpid());
+    g_autofree char *uri = g_strdup_printf("file:%s", path);
+    const char *bin = g_getenv("QTEST_QEMU_BINARY");
+    const char *old = g_getenv("QTEST_MS_SOURCE");
+    QTestState *src, *dst;
+
+    if (old) {
+        g_setenv("QTEST_QEMU_BINARY", old, true);
+    }
+    src = qtest_init(opts);
+    g_setenv("QTEST_QEMU_BINARY", bin, true);
+    ms_write(src, 0x20, 0x1e01);
+    ms_write(src, 0x22, 0x0001);
+    ms_write(src, 0x25, 0x0100);
+    ms_write(src, 0x24, 0x3410);
+    gpio_out(src, VD, 0);
+    qtest_clock_step(src, 3 * MS);
+    gpio_out(src, VD, 1);
+    /* the waits take 607 us, the 128 units 3.6 ms after them */
+    qtest_clock_step(src, *(int *)mid ? 607000 + 40 * 28444 + 14000 : 300000);
+    g_assert_cmpint(prop(src, "ms", "position-ab"), ==, 0);
+
+    qtest_qmp_assert_success(src, "{ 'execute': 'stop' }");
+    qtest_qmp_assert_success(src, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': %s } }", uri);
+    wait_status(src, "query-migrate", "active");
+    dst = qtest_initf("%s -incoming %s", opts, uri);
+    wait_status(dst, "query-status", "inmigrate");
+    qtest_qmp_assert_success(dst, "{ 'execute': 'cont' }");
+    /* long enough for the saved deadlines whatever the new clock reads */
+    qtest_clock_step(dst, 150 * MS);
+    g_assert_cmpint(prop(dst, "ms", "position-ab"), ==, 128);
+    qtest_quit(dst);
+    qtest_quit(src);
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
 
     qtest_add_func("motor-chips/ms419xx", test_ms419xx);
     qtest_add_func("motor-chips/ms419xx-cs-pin", test_ms419xx_cs_pin);
+    qtest_add_func("motor-chips/ms419xx-deadline", test_ms419xx_deadline);
+    qtest_add_data_func("motor-chips/ms419xx-migrate-wait", &(int){ 0 },
+                        test_ms419xx_migrate);
+    qtest_add_data_func("motor-chips/ms419xx-migrate-move", &(int){ 1 },
+                        test_ms419xx_migrate);
     qtest_add_func("motor-chips/tmi8152", test_tmi8152);
     qtest_add_func("motor-chips/tmi8152-driver", test_tmi8152_driver);
     qtest_add_func("motor-chips/tmi8160-regs", test_tmi8160_regs);
