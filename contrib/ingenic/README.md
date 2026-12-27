@@ -2648,12 +2648,15 @@ qemu-system-mipsel -M ingenic-t20 -m 128M -display none \
     -device ingenic-gpio-i2c,id=i2c-gpio1,sda=79,scl=77 \
     -device cw2015,id=gauge,bus=i2c-gpio1,voltage-mv=3900 \
     -device ingenic-gpio-i2c,id=i2c-gpio2,sda=54,scl=51 \
-    -device wyze-wco2-mcu,id=mcu,bus=i2c-gpio2,wake-pin=82,version=01.01.45,crc=off \
+    -rtc clock=vm \
+    -device wyze-wco2-mcu,id=mcu,bus=i2c-gpio2,wake-pin=82,version=01.01.45,crc=off,rtc-start=946684800 \
     -device bcm43438,bus=msc1,netdev=w0,reg-on-pin=-1,host-wake-pin=81,ssid=<ssid>,psk=<psk> \
     -netdev user,id=w0,net=192.168.200.0/24,host=192.168.200.1
 ```
 
-The console is UART1. The stock scripts check the MCU's version against the
+The console is UART1. `rtc-start` is where the camera's own clock reads at
+power-on (the year 2000): the app sets the MCU's alarms by it, and an MCU on
+the host's time would take them for the next midnight. The stock scripts check the MCU's version against the
 `mcu.ver` in its system partition and flash the MCU through its boot loader
 when they differ (a reboot loop): `version=01.01.45` is what it holds. With
 the card in, the app mounts it and writes its event thumbnails. What is
