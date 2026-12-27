@@ -600,7 +600,7 @@ static void pp_unit_plan(IngenicA1Vc8000dState *s, PpUnit *p, unsigned u,
         g_free(p->ah.rev);
         g_free(p->av.coef);
         g_free(p->av.rev);
-        p->ah.coef = p->av.coef = NULL;
+        p->ah.coef = p->ah.rev = p->av.coef = p->av.rev = NULL;
         return;
     }
     p->run = true;

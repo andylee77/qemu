@@ -841,6 +841,21 @@ static void test_pp_mode3(void)
     qtest_quit(qts);
 }
 
+/*
+ * A table for the first axis that reads and taps that make none for the
+ * second: the first one's filter is let go once
+ */
+static void test_pp_badtaps(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-a1");
+
+    qtest_writel(qts, DEC + 4 * 0x1b9, 9 | 4 << 12);
+    qtest_writel(qts, DEC + 4 * 0x1bb, RAM + 0x40000);
+    pp_job(qts, (8 << 19) | (8 << 6), 0, (32 << 16) | 32, (24 << 16) | 16,
+           (64 << 16) | 64, 0x60004000, false);
+    qtest_quit(qts);
+}
+
 static void test_pp_crop(void)
 {
     QTestState *qts = qtest_init("-machine ingenic-a1");
@@ -1403,6 +1418,7 @@ int main(int argc, char **argv)
                    test_unpatched_status_gives_up);
     qtest_add_func("ingenic-a1-vc8000d/empty-stream", test_empty_stream);
     qtest_add_func("ingenic-a1-vc8000d/pp-mode3", test_pp_mode3);
+    qtest_add_func("ingenic-a1-vc8000d/pp-badtaps", test_pp_badtaps);
     qtest_add_func("ingenic-a1-vc8000d/direct", test_direct);
     qtest_add_func("ingenic-a1-vc8000d/tiles", test_tiles);
     qtest_add_func("ingenic-a1-vc8000d/pp-downscale", test_pp_downscale);
