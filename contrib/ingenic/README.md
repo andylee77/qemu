@@ -1057,12 +1057,35 @@ is not 4:2:0 YUV4MPEG2 is refused at start (`-pix_fmt yuv420p`).
 Raw frames (the VICs' raw capture, the T41's and T32's raw WDMA, a T10's,
 T20's or T30's raw writer, the frame tap's `.raw` files) come in the
 sensor's own Bayer order, as on silicon, where the ISP's order register
-tells the core the order but changes nothing in the raw frame. Each model
+changes nothing in the raw frame. Each model
 has the order its vendor drivers give for the unmirrored, unflipped
 readout (BGGR for most, RGGB for the gc2053 and gc4023, GRBG for the
 gc4653); `bayer=rggb`, `grbg`, `gbrg` or `bggr` sets another. A real
 sensor's order moves with its own mirror and flip, which the model does
 not follow.
+
+The ISP core's own order register sets the order its demosaic works in,
+and the pictures follow it, as measured on a T31X and a T41NQ: a T31's
+and T23's 0x008 and a T41's 0x088, bits 4:0, code 0 RGGB, 1 BGGR, 2
+GRBG, 3 GBRG (the T41's 0x008 is not it and reads 0). An order that is
+not the one the sensor's driver says gives what a demosaic in it makes of
+the frame: red and blue swapped when the greens stay where they are, a
+magenta cast when they move. The NV12 channels, the statistics and the
+RDMA's frames follow; the raw taps stay the sensor's. Codes of 4 and up
+are accepted and do nothing (`-d unimp`). The order counts once the guest
+has written the register; a guest that never does gets the sensor's.
+
+The driver's order is the model's for most parts. For those whose drivers
+switch the media bus code with the flip (jxf37, jxh62, os02g10, os02n10,
+os03b10, cv2003, cv8001) it follows the flip registers the guest has
+written, as the drivers' set_vflip say, the 3.10 and 4.4 ones both where
+they differ, so a sensor flipped before streaming or as it runs keeps its
+colours and an order written as frames run shows, as it does on silicon.
+The gc5603's code also goes with its mode, which the model does not tell:
+there an order that changes as frames run is taken for the driver's own
+doing. The T21, T30, T32, T33, T40 and A1 do not use the register, as
+the T10's and T20's 0x80018 only describes the sensor
+(`ingenic-isp-bayer-test`).
 
 ### Text over the picture
 
