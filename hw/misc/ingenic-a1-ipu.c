@@ -268,7 +268,7 @@ static void job_raw(IngenicA1IpuState *s, const Surface *src,
 
         bool upward = !fill && ss == ds && (ss > 0 ? da > sa : da < sa);
 
-        if (!plane_geometry(dst, plane, &bytes, &rows)) {
+        if (!plane_geometry(dst, plane, &bytes, &rows) || !bytes) {
             continue;
         }
         row = g_realloc(row, bytes);

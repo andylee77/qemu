@@ -427,6 +427,33 @@ static void test_mirror(void)
     qtest_quit(qts);
 }
 
+/* A one pixel wide NV12 picture has no chroma pair to turn round */
+static void test_mirror_narrow(void)
+{
+    QTestState *qts = ipu_init();
+    const uint8_t y[4] = { 11, 12, 13, 14 }, uv[4] = { 0xee, 0xee, 0xee, 0xee };
+    uint8_t gy[4], guv[4];
+    uint32_t fg[7] = { 1 << 16 | 4, SRC, SRC_UV, 1 << 16 | 1,
+                       INFO(T_NV12, 0) | 1u << 30, PIXEL_ALPHA, 0 };
+    uint32_t ot[5] = { 1 << 16 | 4, DST, DST_UV, 1 << 16 | 1,
+                       INFO(T_NV12, 0) | 1u << 30 | 1u << 28 };
+    Desc d;
+
+    qtest_memwrite(qts, SRC, y, sizeof(y));
+    qtest_memset(qts, DST, 0, sizeof(y));
+    qtest_memwrite(qts, DST_UV, uv, sizeof(uv));
+    desc_begin(&d, 2);
+    desc_regs(&d, REG_FG, 7, fg);
+    desc_regs(&d, REG_OT, 5, ot);
+    desc_kick(&d);
+    run_job(qts, &d);
+    qtest_memread(qts, DST, gy, sizeof(gy));
+    qtest_memread(qts, DST_UV, guv, sizeof(guv));
+    g_assert(!memcmp(gy, y, sizeof(y)));
+    g_assert(!memcmp(guv, uv, sizeof(uv)));
+    qtest_quit(qts);
+}
+
 /* CLIP: INFO bit 0 keeps the box, clear keeps all but it */
 static void clip_case(bool inside)
 {
@@ -1980,6 +2007,7 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic/a1-ipu/copy-nv12", test_copy_nv12);
     qtest_add_func("ingenic/a1-ipu/fill", test_fill);
     qtest_add_func("ingenic/a1-ipu/mirror", test_mirror);
+    qtest_add_func("ingenic/a1-ipu/mirror-narrow", test_mirror_narrow);
     qtest_add_func("ingenic/a1-ipu/clip-inside", test_clip_inside);
     qtest_add_func("ingenic/a1-ipu/clip-outside", test_clip_outside);
     qtest_add_func("ingenic/a1-ipu/resize-every-second",
