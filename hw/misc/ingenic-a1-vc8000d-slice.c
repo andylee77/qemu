@@ -1622,13 +1622,20 @@ static bool avc_header(const uint32_t *r, AvPic *pc, const uint8_t *nal,
         } else {
             unsigned x;
 
-            /* what the driver's picture set no longer holds goes */
-            bw_u(w, 1, 1);
+            /*
+             * What the driver's picture set no longer holds goes; with
+             * nothing to drop the sliding window does what the part's
+             * does at 16 references, where the table still has the one
+             * the driver dropped with this picture
+             */
+            bw_u(w, 1, !!pc->nmm);
             for (x = 0; x < pc->nmm; x++) {
                 bw_ue(w, 1);
                 bw_ue(w, pc->mm[x]);
             }
-            bw_ue(w, 0);
+            if (pc->nmm) {
+                bw_ue(w, 0);
+            }
         }
     }
     if (p->cabac && type != 2) {
