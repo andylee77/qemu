@@ -583,6 +583,15 @@ static void test_version(void)
  * The 01.x firmware's replies are 8 bytes with no CRC, and its host tools
  * read 8: the status, then the data, and the session goes on
  */
+/* rtc-start puts the RTC where the guest's clock reads, in the year 2000 */
+static void test_rtc_start(void)
+{
+    QTestState *qts = mcu_init(",rtc-start=946684800");
+
+    g_assert_cmphex(cmd_get(qts, 0xc006), ==, bcd_time(2000, 1, 1, 0, 0, 0));
+    qtest_quit(qts);
+}
+
 static void test_no_crc(void)
 {
     QTestState *qts = mcu_init(",version=01.01.45,crc=off");
@@ -627,5 +636,6 @@ int main(int argc, char **argv)
     qtest_add_func("wyze-wco2-mcu/power", test_power_commands);
     qtest_add_func("wyze-wco2-mcu/version", test_version);
     qtest_add_func("wyze-wco2-mcu/no-crc", test_no_crc);
+    qtest_add_func("wyze-wco2-mcu/rtc-start", test_rtc_start);
     return g_test_run();
 }

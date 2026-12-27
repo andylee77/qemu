@@ -193,6 +193,7 @@ struct Wco2McuState {
     int32_t int_pin;
     int32_t wifi_pin;
     bool crc;                   /* the replies end in a CRC-8, as 02.x's do */
+    int64_t rtc_start;          /* the RTC at power-on, in epoch seconds */
     char *version;
     bool quit_on_power_off;
     uint32_t pir_adc;
@@ -1521,7 +1522,8 @@ static void wco2_mcu_realize(DeviceState *dev, Error **errp)
                    TYPE_WYZE_WCO2_MCU);
         return;
     }
-    s->rtc_ref_s = qemu_clock_get_ns(QEMU_CLOCK_HOST) / NANOSECONDS_PER_SECOND;
+    s->rtc_ref_s = s->rtc_start >= 0 ? s->rtc_start :
+                   qemu_clock_get_ns(QEMU_CLOCK_HOST) / NANOSECONDS_PER_SECOND;
     s->rtc_ref_ns = rtc_ns();
     s->done.notify = wco2_mcu_done;
     qemu_add_machine_init_done_notifier(&s->done);
@@ -1659,6 +1661,7 @@ static const Property wco2_mcu_props[] = {
     DEFINE_PROP_INT32("int-pin", Wco2McuState, int_pin, 10),
     DEFINE_PROP_INT32("wifi-pin", Wco2McuState, wifi_pin, -1),
     DEFINE_PROP_BOOL("crc", Wco2McuState, crc, true),
+    DEFINE_PROP_INT64("rtc-start", Wco2McuState, rtc_start, -1),
     DEFINE_PROP_STRING("version", Wco2McuState, version),
     DEFINE_PROP_UINT32("wdt-scale", Wco2McuState, wdt_scale, 1),
     DEFINE_PROP_BOOL("quit-on-power-off", Wco2McuState, quit_on_power_off,
