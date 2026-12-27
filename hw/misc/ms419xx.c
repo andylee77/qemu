@@ -194,11 +194,13 @@ static void ms_apply(Ms419xxState *s, int ch, int n)
     m->done += n;
     if (ms_range(s, ch) > 0 && (target < 0 || target > ms_range(s, ch))) {
         s->stalls[ch]++;
-        trace_ms419xx_stall(ch, s->pos[ch]);
+        trace_ms419xx_stall(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), ch,
+                            s->pos[ch]);
         return;
     }
     s->pos[ch] = target;
-    trace_ms419xx_move(ch, target, m->dir < 0, n);
+    trace_ms419xx_move(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), ch, target,
+                       m->dir < 0, n);
     ms_pi_update(s, ch);
 }
 
@@ -356,7 +358,8 @@ static uint32_t ms_transfer(SSIPeripheral *dev, uint32_t val)
         s->lo = b;
     } else if (n == 2) {
         s->reg[addr] = (s->lo | b << 8) & ms_mask(s, addr);
-        trace_ms419xx_write(addr, s->reg[addr]);
+        trace_ms419xx_write(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), addr,
+                            s->reg[addr]);
         if (addr == MS_DRIVE(0) || addr == MS_DRIVE(1)) {
             ms_pi_update(s, addr == MS_DRIVE(1));
         }

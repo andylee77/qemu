@@ -615,9 +615,9 @@ gpio_stepper_stall(const char *id, int pos, int step) "%s: stalled at %d against
 gpio_stepper_limit(const char *id, int pos, int min, int max) "%s: position %d, min switch %d, max switch %d"
 
 # ms419xx.c
-ms419xx_write(unsigned reg, unsigned val) "reg 0x%02x = 0x%04x"
-ms419xx_move(int ch, int64_t pos, int down, int psum) "channel %d: position %" PRId64 ", down %d, %d micro steps"
-ms419xx_stall(int ch, int64_t pos) "channel %d: stalled at %" PRId64
+ms419xx_write(int64_t ns, unsigned reg, unsigned val) "%" PRId64 " ns: reg 0x%02x = 0x%04x"
+ms419xx_move(int64_t ns, int ch, int64_t pos, int down, int psum) "%" PRId64 " ns: channel %d: position %" PRId64 ", down %d, %d micro steps"
+ms419xx_stall(int64_t ns, int ch, int64_t pos) "%" PRId64 " ns: channel %d: stalled at %" PRId64
 
 # tmi815x.c
 tmi815x_write(unsigned reg, unsigned val) "reg 0x%02x = 0x%02x"
