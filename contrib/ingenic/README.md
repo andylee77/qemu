@@ -2154,6 +2154,40 @@ app's factory reset key goes off every 5 seconds.
 qom-get /machine/peripheral/lens steps-ab
 ```
 
+An EZVIZ CS-MY3-3WHY (a T31 with a JXQ03P, a PCF85163 clock, a 10/100 Ethernet
+PHY and an RTL8188FTV on USB) pans through an MS41939 and tilts through four
+pads. Its stock SPL powers the board off (an RTC hibernate) unless eFuse word
+13 is not zero, which a T31X reads and a T31ZX does: boot it as a
+`t31zx`. The kernel registers SSI channel 1 only: the `ez_ms419x9` driver
+bit-bangs the chip select on PB30 and sets the chip up with the table it
+shares with the larger parts (0x22 to 0x25 are written, and dropped by an
+MS41939), drives motor CD only and reads the IR-cut bridge (0x2c) back, so
+the device sits on a `cs` no SSI controller wires and takes PB30 as its
+`cs-pin`. The pan is 179 units a degree, the tilt 11.3 half steps. The
+clock is a PCF8563 at 0x51 on the kernel's i2c-gpio bus (PB25 and PB26);
+the NXP PCF85163 is taken for the same registers, which is assumed (the
+only public description found repeats the PCF8563's). The kernel talks to
+its PHY as an RTL8201F when `phy-id` says so (it pages register 17 then, as
+the board's driver does; with the model's 0x00000128 it takes another path).
+The wire gets an address by DHCP from the user-mode network, so the net is
+the app's own 192.0.0.0/24.
+
+```bash
+-M ingenic-t31 -m 128M -global ingenic-t31.soc-variant=t31zx \
+-netdev user,id=n0,net=192.0.0.0/24,host=192.0.0.2,restrict=on \
+-global ingenic-gmac.phy-id=0x001cc816 \
+-device image-sensor,model=jxq03p,bus=i2c0 \
+-device ingenic-gpio-i2c,id=i2c-gpio1,sda=57,scl=58 -device pcf8563,bus=i2c-gpio1 \
+-device ms419xx,id=pan,bus=ssi1,cs=2,cs-pin=62,variant=ms41939,vd-pin=49,reset-pin=50,range-cd=32000 \
+-device gpio-stepper,id=tilt,phase0=51,phase1=54,phase2=52,phase3=53,range=900 \
+-netdev user,id=w0,restrict=on -device rtl8188fu,bus=usb-bus.0,port=1,netdev=w0,ssid=lab,psk=passphrase1
+```
+
+The app's start-up self test drives the pan to its stop and across, and
+the tilt up and back; `t_tool 2562 MOTOR <0 pan, 1 tilt> <angle> <0|1> <speed 1..3>`
+from a shell moves them, `t_tool 2562 RTC 0` reads the clock the app
+takes its time from.
+
 **I2C driver.** `ms32006` (`sample_motor_i2c`, T23 and T32) is a two-channel
 stepper driver at 0x10 on the sample's bus, `/dev/i2c-1` on the T23 and
 `/dev/i2c-2` on the T32: `-device ms32006,bus=i2c1,id=mot` (`bus=i2c2` on
