@@ -1,5 +1,10 @@
 # See docs/devel/tracing.rst for syntax documentation.
 
+# ingenic-sadc.c
+ingenic_sadc_enable(uint32_t channels, uint32_t adena) "start 0x%02x, ADENA 0x%08x"
+ingenic_sadc_sample(unsigned ch, uint32_t value) "channel %u: %u"
+ingenic_sadc_read(unsigned ch, uint32_t value) "channel %u read: %u"
+
 # npcm7xx_adc.c
 npcm7xx_adc_read(const char *id, uint64_t offset, uint32_t value) " %s offset: 0x%04" PRIx64 " value 0x%04" PRIx32
 npcm7xx_adc_write(const char *id, uint64_t offset, uint32_t value) "%s offset: 0x%04" PRIx64 " value 0x%04" PRIx32

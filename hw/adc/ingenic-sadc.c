@@ -39,6 +39,7 @@
 #include "hw/adc/ingenic-sadc.h"
 #include "hw/misc/ingenic-cpm-clk.h"
 #include "migration/vmstate.h"
+#include "trace.h"
 
 #define ADENA       0x00
 #define ADCFG       0x04
@@ -77,6 +78,7 @@ static void sadc_convert(void *opaque)
     for (unsigned ch = 0; ch < INGENIC_SADC_CHANNELS; ch++) {
         if (s->pending & BIT(ch)) {
             s->data[ch] = s->aux[ch];
+            trace_ingenic_sadc_sample(ch, s->data[ch]);
         }
     }
     s->adstate |= s->pending;
@@ -118,6 +120,7 @@ static uint64_t sadc_read(void *opaque, hwaddr offset, unsigned size)
     case ADATA ... ADATA + 0xc: {
         unsigned ch = (offset - ADATA) / 2;
 
+        trace_ingenic_sadc_read(ch, s->data[ch]);
         return s->data[ch] | s->data[ch + 1] << 16;
     }
     case ADCLK:
@@ -147,6 +150,7 @@ static void sadc_write(void *opaque, hwaddr offset, uint64_t value,
             timer_del(s->timer);
             s->pending = 0;
         } else if (start) {
+            trace_ingenic_sadc_enable(start, s->adena);
             s->pending |= start;
             sadc_arm(s);
         }
