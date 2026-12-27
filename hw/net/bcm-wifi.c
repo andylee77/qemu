@@ -1567,7 +1567,8 @@ static int bcm_core_post_load(void *opaque, int version_id)
         c->wpaie_len > sizeof(c->wpaie) ||
         c->req_ies_len > sizeof(c->req_ies) ||
         c->resp_ies_len > sizeof(c->resp_ies) ||
-        c->peer_ies_len > sizeof(c->peer_ies)) {
+        c->peer_ies_len > sizeof(c->peer_ies) ||
+        c->sup_key_len > sizeof(c->sup_key) || c->sup_state > BCM_SUP_KEYED) {
         return -EINVAL;
     }
     /* frames the backend held for the old process are gone: let it flow */
