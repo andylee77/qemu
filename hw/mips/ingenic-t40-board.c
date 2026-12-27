@@ -147,6 +147,7 @@ static void ingenic_t40_board_init(MachineState *machine)
             qdev_prop_set_string(DEVICE(s), "soc-variant", "t40n");
         }
     }
+    ingenic_t40_check_variant(s->soc_variant, &error_fatal);
     ingenic_t40_check_ram(s, machine->ram_size);
     ingenic_boot_name_soc(ingenic_t40_variant_name(s));
 

@@ -204,7 +204,7 @@ two to three host cores busy.
 | Family | Variants |
 |--------|----------|
 | T10    | t10, t10l, t10n, t10a |
-| T20    | t20n, t20x, t20l |
+| T20    | t20n, t20x, t20l, t20z |
 | T21    | t21n, t21l, t21z |
 | T23    | t23n, t23x, t23dl, t23zn |
 | T30    | t30n, t30x, t30l, t30a, t30z |
@@ -218,6 +218,8 @@ two to three host cores busy.
 | T41    | t41nq, t41lq, t41zn, t41xq, t41zx |
 | A1     | a1n, a1l, a1x, a1a, a1nt |
 
+A name that is not in the tables is an error that lists the ones that are
+(the empty name is the machine's default).
 The variant selects EFUSE/PRid bits and PLL config, read by the
 firmware's `soc` tool and libimp, and how much DDR the part has: QEMU
 warns when `-m` gives less, as firmware built for the part stops early
@@ -344,7 +346,7 @@ With `-bios` it runs a chip's real 32 KiB boot ROM instead (mapped at
 0x1fc00000, the CPU starting at 0xbfc00000, its clock 24 MHz until the
 SPL sets the PLLs), which boots as the chip does: from the source its
 boot-select pads pick, then through its secure boot when the eFuse turns
-it on. The pads are PC's (PE's on the T20), set with `-global
+it on. The pads are PC's (the T20's too: its ports are 0x100 apart, the select at 0x10010200), set with `-global
 ingenic-gpio.in-pc=<mask>` (see [Test inputs](#test-inputs)): `0xfffffffd`
 (PC1 low) boots from SPI NOR, falling back to the SD card when the flash
 holds nothing to boot, and `0xfffffffc` (PC1 and PC0 low) boots straight
@@ -2479,6 +2481,18 @@ word 13 reads 0 on parts sold for other firmware (a T31X, a T23DL).
 `-global ingenic-t31.efuse-word13=<n>` sets word 13 on any of these SoCs.
 A T23ZN's type word (0x13540238) reads 0x77771111, as on a camera, with
 its word 13 non-zero.
+
+A T20Z shows word 13 in its window too (0x13540234; a T20X reads 0 there),
+and its stock SPL ("Ver:20180521-Pylon") takes the fast-boot path only when
+it is non-zero, any value; at 0 it falls back to U-Boot and a normal kernel.
+The model signs the model's chip ID as on the other Z parts, which is an
+assumption: the chip ID is not visible in a T20's window to check it against.
+That fast-boot kernel (an od_cam application) oopses unless an SC2235 answers
+at 0x30 on a bit-banged I2C bus on pads 12 and 13:
+`-device ingenic-gpio-i2c,id=i2c-gpio0,sda=12,scl=13 -device
+image-sensor,model=sc2235,bus=i2c-gpio0`. With it the stock flash streams
+1920x1080 and 640x360 H.264 and stops at its Wi-Fi (SDIO) bring-up, which an
+MCU on pads 54 and 51 powers; the wake pin of that MCU is not known here.
 
 The T41's fast-boot SPLs also compare SUBSOCTYPE2's lower half with their
 own part's code and print "error ddr_check" for one they do not know: it

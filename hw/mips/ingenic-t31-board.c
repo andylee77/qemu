@@ -157,6 +157,7 @@ static void ingenic_t31_board_init(MachineState *machine)
             qdev_prop_set_string(DEVICE(s), "soc-variant", "t20x");
         }
     }
+    ingenic_t31_check_variant(s->soc_variant, &error_fatal);
     ingenic_t31_check_ram(s, machine->ram_size);
     ingenic_boot_name_soc(ingenic_t31_variant_name(s));
 

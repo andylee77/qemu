@@ -499,6 +499,29 @@ static const A1Variant *ingenic_a1_find_variant(const char *name)
     return &a1_variants[ARRAY_SIZE(a1_variants) - 2];
 }
 
+/*
+ * The default, "" or no property, is the last row; a name that is not in
+ * the table is an error that lists the ones that are
+ */
+bool ingenic_a1_check_variant(const char *name, Error **errp)
+{
+    g_autoptr(GString) known = g_string_new(NULL);
+
+    if (!name || !name[0]) {
+        return true;
+    }
+    for (int i = 0; a1_variants[i].name; i++) {
+        if (g_ascii_strcasecmp(name, a1_variants[i].name) == 0) {
+            return true;
+        }
+        g_string_append_printf(known, "%s%s", i ? ", " : "",
+                               a1_variants[i].name);
+    }
+    error_setg(errp, "ingenic-a1: unknown soc-variant '%s', the known ones "
+               "are: %s", name, known->str);
+    return false;
+}
+
 const char *ingenic_a1_variant_name(IngenicA1State *s)
 {
     const A1Variant *v = ingenic_a1_find_variant(s->soc_variant);
@@ -719,6 +742,9 @@ static void ingenic_a1_realize(DeviceState *dev, Error **errp)
     IngenicA1State *s = INGENIC_A1(dev);
     unsigned i;
 
+    if (!ingenic_a1_check_variant(s->soc_variant, errp)) {
+        return;
+    }
     /* The model's chip ID unless given; a dump overrides every word */
     s->efuse_chipid[0] = 0x725C2516;
     s->efuse_chipid[1] = 0x94FE0281;

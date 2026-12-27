@@ -331,6 +331,29 @@ static const T31Variant *ingenic_t31_find_variant(const char *name)
     return &t31_variants[ARRAY_SIZE(t31_variants) - 2];
 }
 
+/*
+ * The default, "" or no property, is the last row; a name that is not in
+ * the table is an error that lists the ones that are
+ */
+bool ingenic_t31_check_variant(const char *name, Error **errp)
+{
+    g_autoptr(GString) known = g_string_new(NULL);
+
+    if (!name || !name[0]) {
+        return true;
+    }
+    for (int i = 0; t31_variants[i].name; i++) {
+        if (g_ascii_strcasecmp(name, t31_variants[i].name) == 0) {
+            return true;
+        }
+        g_string_append_printf(known, "%s%s", i ? ", " : "",
+                               t31_variants[i].name);
+    }
+    error_setg(errp, "ingenic-t31: unknown soc-variant '%s', the known ones "
+               "are: %s", name, known->str);
+    return false;
+}
+
 const char *ingenic_t31_variant_name(IngenicT31State *s)
 {
     const T31Variant *v = ingenic_t31_find_variant(s->soc_variant);
@@ -1655,6 +1678,9 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
     IngenicT31State *s = INGENIC_T31(dev);
     unsigned i;
 
+    if (!ingenic_t31_check_variant(s->soc_variant, errp)) {
+        return;
+    }
     /* The model's chip ID unless given; a dump overrides every word */
     s->efuse_chipid[0] = 0x725C2516;
     s->efuse_chipid[1] = 0x94FE0281;

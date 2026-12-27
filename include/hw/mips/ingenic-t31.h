@@ -251,6 +251,7 @@ void ingenic_t31_cpu_props(IngenicT31State *s, DeviceState *cpu);
 const char *ingenic_t31_variant_name(IngenicT31State *s);
 
 /* Warn when @ram_size is less than the variant's DDR, before realize */
+bool ingenic_t31_check_variant(const char *name, Error **errp);
 void ingenic_t31_check_ram(IngenicT31State *s, uint64_t ram_size);
 
 /*

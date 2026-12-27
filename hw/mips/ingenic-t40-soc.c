@@ -641,6 +641,29 @@ static const T40Variant *ingenic_t40_find_variant(const char *name)
     return &t40_variants[ARRAY_SIZE(t40_variants) - 2];
 }
 
+/*
+ * The default, "" or no property, is the last row; a name that is not in
+ * the table is an error that lists the ones that are
+ */
+bool ingenic_t40_check_variant(const char *name, Error **errp)
+{
+    g_autoptr(GString) known = g_string_new(NULL);
+
+    if (!name || !name[0]) {
+        return true;
+    }
+    for (int i = 0; t40_variants[i].name; i++) {
+        if (g_ascii_strcasecmp(name, t40_variants[i].name) == 0) {
+            return true;
+        }
+        g_string_append_printf(known, "%s%s", i ? ", " : "",
+                               t40_variants[i].name);
+    }
+    error_setg(errp, "ingenic-t40: unknown soc-variant '%s', the known ones "
+               "are: %s", name, known->str);
+    return false;
+}
+
 uint32_t ingenic_t40_l2_cache_size(IngenicT40State *s)
 {
     return ingenic_t40_find_variant(s->soc_variant)->l2_kib * KiB;
@@ -969,7 +992,12 @@ static void ingenic_t40_mscr_changed(void *opaque, uint32_t mscr)
 static void ingenic_t40_realize(DeviceState *dev, Error **errp)
 {
     IngenicT40State *s = INGENIC_T40(dev);
-    bool t41 = ingenic_t40_find_variant(s->soc_variant)->t41;
+    bool t41;
+
+    if (!ingenic_t40_check_variant(s->soc_variant, errp)) {
+        return;
+    }
+    t41 = ingenic_t40_find_variant(s->soc_variant)->t41;
 
     /* The model's chip ID unless given; a dump overrides every word */
     s->efuse_chipid[0] = 0x40401234;

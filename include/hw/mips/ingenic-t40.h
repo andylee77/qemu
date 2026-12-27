@@ -257,6 +257,7 @@ bool ingenic_t40_cpu1_has_cop2(IngenicT40State *s);
 const char *ingenic_t40_variant_name(IngenicT40State *s);
 
 /* Warn when @ram_size is less than the variant's DDR, before realize */
+bool ingenic_t40_check_variant(const char *name, Error **errp);
 void ingenic_t40_check_ram(IngenicT40State *s, uint64_t ram_size);
 
 /*
