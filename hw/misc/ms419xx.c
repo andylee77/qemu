@@ -39,7 +39,7 @@
  * 256ths of a cycle: 64 are a full step of a four-phase motor, the 8
  * PSUM units the vendor's sample_motor3 counts as one step. A motor runs
  * between 0 and "range" (0: no stops; "range-ab" and "range-cd" set one
- * motor's), and a move into a stop is lost.
+ * motor's), and a move into a stop runs up to it and loses the rest.
  *
  * The sheet's photo interrupter lights from the drive register's D11 (LEDB
  * for motor AB, the same bit of 0x29 for CD). "pi-ab-pin" and "pi-cd-pin"
@@ -191,17 +191,22 @@ static void ms_pi_update(Ms419xxState *s, int ch)
 static void ms_apply(Ms419xxState *s, int ch, int n)
 {
     Ms419xxMove *m = &s->mv[ch];
-    int64_t target;
+    int64_t target, range = ms_range(s, ch);
 
     if (n <= 0) {
         return;
     }
     target = s->pos[ch] + m->dir * n;
     m->done += n;
-    if (ms_range(s, ch) > 0 && (target < 0 || target > ms_range(s, ch))) {
+    if (range > 0 && (target < 0 || target > range)) {
+        /* the rotor runs up to the stop and loses the rest */
         s->stalls[ch]++;
         trace_ms419xx_stall(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), ch,
                             s->pos[ch]);
+        target = target < 0 ? 0 : range;
+        n = llabs(target - s->pos[ch]);
+    }
+    if (!n) {
         return;
     }
     s->pos[ch] = target;

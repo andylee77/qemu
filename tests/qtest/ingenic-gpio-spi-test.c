@@ -263,10 +263,10 @@ static void test_home(void)
     vd_pulse(qts);
     g_assert_cmpint(prop(qts, "ms", "position-ab"), ==, 64);
     g_assert_cmpint(pin_get(qts, FOCUSPI), ==, 0);
-    /* focus has a stop of its own at 128: 64 more is the last move */
+    /* focus has a stop of its own at 128: the rotor runs up to it */
     ms_write(&s, 0x24, 0x3c10);
     vd_pulse(qts);
-    g_assert_cmpint(prop(qts, "ms", "position-ab"), ==, 64);
+    g_assert_cmpint(prop(qts, "ms", "position-ab"), ==, 128);
     g_assert_cmpint(prop(qts, "ms", "stalls-ab"), ==, 1);
     ms_write(&s, 0x24, 0x3c00);
 

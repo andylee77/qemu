@@ -939,6 +939,34 @@ static void test_ms419xx_deadline(void)
     qtest_quit(qts);
 }
 
+/* A move into a stop runs up to it and loses what is left */
+static void test_ms419xx_stop(void)
+{
+    QTestState *qts = ms_timing_start("range=640");
+    QDict *r;
+
+    r = qtest_qmp(qts, "{'execute': 'qom-set', 'arguments': {'path': "
+                  "'/machine/peripheral/ms', 'property': 'position-ab', "
+                  "'value': 600}}");
+    qobject_unref(r);
+    gpio_out(qts, VD, 1);
+    qtest_clock_step(qts, 10 * MS);
+    g_assert_cmpint(prop(qts, "ms", "position-ab"), ==, 640);
+    g_assert_cmpint(prop(qts, "ms", "stalls-ab"), ==, 1);
+    /* and the other way, from 20 with 64 to go */
+    r = qtest_qmp(qts, "{'execute': 'qom-set', 'arguments': {'path': "
+                  "'/machine/peripheral/ms', 'property': 'position-ab', "
+                  "'value': 20}}");
+    qobject_unref(r);
+    ms_write(qts, 0x24, 0x3508);
+    gpio_out(qts, VD, 0);
+    gpio_out(qts, VD, 1);
+    qtest_clock_step(qts, 10 * MS);
+    g_assert_cmpint(prop(qts, "ms", "position-ab"), ==, 0);
+    g_assert_cmpint(prop(qts, "ms", "stalls-ab"), ==, 2);
+    qtest_quit(qts);
+}
+
 static void wait_status(QTestState *qts, const char *key, const char *busy)
 {
     for (int i = 0; i < 6000; i++) {
@@ -1015,6 +1043,7 @@ int main(int argc, char **argv)
     qtest_add_func("motor-chips/ms419xx", test_ms419xx);
     qtest_add_func("motor-chips/ms419xx-cs-pin", test_ms419xx_cs_pin);
     qtest_add_func("motor-chips/ms419xx-deadline", test_ms419xx_deadline);
+    qtest_add_func("motor-chips/ms419xx-stop", test_ms419xx_stop);
     qtest_add_data_func("motor-chips/ms419xx-migrate-wait", &(int){ 0 },
                         test_ms419xx_migrate);
     qtest_add_data_func("motor-chips/ms419xx-migrate-move", &(int){ 1 },
