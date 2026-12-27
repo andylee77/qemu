@@ -526,6 +526,34 @@ static void test_odd_rows(void)
     qtest_quit(qts);
 }
 
+/*
+ * An SPS of a stream with its own parameter sets that has 32 zero bits where
+ * a ue(v) is: the decoder takes it as it is, no shift of 32 on the way
+ */
+static void test_sps_zeros(void)
+{
+    static const uint8_t win[] = {
+        0, 0, 1, 0x42, 0x01, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0,
+        3, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0x80,
+        0, 0, 1, 0x44, 0x01, 0xc0,
+        0, 0, 1, 0x26, 0x01, 0xaf, 0x80,
+    };
+    QTestState *qts;
+    Strm s;
+
+    if (!have_avcodec()) {
+        return;
+    }
+    qts = qtest_init("-machine ingenic-a1");
+    dec_setup(qts);
+    strm_init(&s, &clips[1], 0, false);
+    job_regs(qts, &s, 0, 0);
+    qtest_memwrite(qts, s.buf, win, sizeof(win));
+    wreg(qts, 6, sizeof(win));
+    g_assert_true(job_run(qts));
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -569,5 +597,7 @@ int main(int argc, char **argv)
                         &clips[2], test_snapshot);
     qtest_add_func("ingenic-a1-vc8000d-slices/hevc/ext-len", test_ext_len);
     qtest_add_func("ingenic-a1-vc8000d-slices/hevc/odd-rows", test_odd_rows);
+    qtest_add_func("ingenic-a1-vc8000d-slices/hevc/sps-zeros",
+                   test_sps_zeros);
     return g_test_run();
 }

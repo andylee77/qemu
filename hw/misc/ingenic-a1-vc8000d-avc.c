@@ -140,6 +140,9 @@ static unsigned bits_ue(Bits *b)
     while (b->pos < b->nbits && !bits_get(b, 1) && zeros < 32) {
         zeros++;
     }
+    if (zeros > 31) {
+        return 0;
+    }
     return zeros ? (1u << zeros) - 1 + bits_get(b, zeros) : 0;
 }
 
