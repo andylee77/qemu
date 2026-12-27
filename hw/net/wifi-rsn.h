@@ -11,6 +11,8 @@
 #ifndef HW_NET_WIFI_RSN_H
 #define HW_NET_WIFI_RSN_H
 
+#include "hw/net/wifi-client.h"
+
 #define WIFI_ETH_P_EAPOL        0x888e
 
 /* An EAPOL-Key frame's fields, from its EAPOL header, as 802.11 has them */
@@ -39,6 +41,18 @@
 #define WIFI_PTK_TK             32
 #define WIFI_NONCE_LEN          32
 #define WIFI_GTK_LEN            16
+
+/*
+ * The supplicant's answer to an EAPOL-Key frame @p of @len bytes from the
+ * authenticator @aa: message 2 to a 1 (the PTK from both nonces, @rsn_ie as
+ * key data), message 4 to a 3 once its MIC and the GTK in its key data
+ * check. The reply goes to @f of WIFI_KEY_DATA + 22 bytes and its length
+ * is returned, @msg saying 2 or 4; 0 if the frame is not one to answer,
+ * @msg 3 when it is a message 3 that does not check (a wrong passphrase).
+ */
+size_t wifi_rsn_sup_answer(WifiSup *s, const uint8_t *aa, const uint8_t *spa,
+                           const uint8_t *rsn_ie, const uint8_t *p,
+                           size_t len, uint8_t *f, int *msg);
 
 /* WPA2: CCMP for both groups of traffic, PSK key management */
 extern const uint8_t wifi_rsn_ie[22];

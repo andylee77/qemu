@@ -9,6 +9,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
+#include "qemu/guest-random.h"
 #include "qapi/error.h"
 #include "crypto/aes.h"
 #include "crypto/hmac.h"
@@ -144,4 +145,82 @@ bool wifi_rsn_unwrap(const uint8_t *ptk, const uint8_t *in, size_t len,
         }
     }
     return a == 0xa6a6a6a6a6a6a6a6ULL;
+}
+
+/* The GTK KDE among the key data of message 3 */
+static bool wifi_rsn_gtk(WifiSup *s, const uint8_t *kd, size_t len)
+{
+    static const uint8_t gtk_kde[] = { 0x00, 0x0f, 0xac, 1 };
+
+    for (size_t i = 0; i + 2 <= len && kd[i + 1]; i += 2 + kd[i + 1]) {
+        size_t n = kd[i + 1];
+
+        if (kd[i] == 0xdd && n >= 6 + 16 && i + 2 + n <= len &&
+            !memcmp(kd + i + 2, gtk_kde, sizeof(gtk_kde))) {
+            /* key id and a reserved byte, then the key */
+            memset(s->gtk, 0, sizeof(s->gtk));
+            memcpy(s->gtk, kd + i + 8, MIN(n - 6, sizeof(s->gtk)));
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t wifi_rsn_sup_answer(WifiSup *s, const uint8_t *aa, const uint8_t *spa,
+                           const uint8_t *rsn_ie, const uint8_t *p,
+                           size_t len, uint8_t *f, int *msg)
+{
+    uint16_t info;
+    size_t elen, data_len = 0;
+
+    *msg = 0;
+    if (len < WIFI_KEY_DATA || p[1] != WIFI_EAPOL_KEY ||
+        p[WIFI_KEY_DESC] != WIFI_KEY_DESC_RSN) {
+        return 0;
+    }
+    /* the MIC covers the length the frame gives, its fixed fields at least */
+    elen = MIN(len, 4 + lduw_be_p(p + 2));
+    info = lduw_be_p(p + WIFI_KEY_INFO);
+    if (elen < WIFI_KEY_DATA || !(info & WIFI_KI_ACK) ||
+        !(info & WIFI_KI_PAIRWISE) ||
+        ldq_be_p(p + WIFI_KEY_REPLAY) < s->replay) {
+        return 0;
+    }
+    memset(f, 0, WIFI_KEY_DATA + 22);
+    if (!(info & WIFI_KI_MIC)) {
+        memcpy(s->anonce, p + WIFI_KEY_NONCE, sizeof(s->anonce));
+        qemu_guest_getrandom_nofail(s->snonce, sizeof(s->snonce));
+        wifi_rsn_ptk(s->pmk, aa, spa, s->anonce, s->snonce, s->ptk);
+        info = WIFI_KI_HMAC_SHA1_AES | WIFI_KI_PAIRWISE | WIFI_KI_MIC;
+        memcpy(f + WIFI_KEY_NONCE, s->snonce, sizeof(s->snonce));
+        memcpy(f + WIFI_KEY_DATA, rsn_ie, 22);
+        data_len = 22;
+        *msg = 2;
+    } else {
+        size_t wrapped = lduw_be_p(p + WIFI_KEY_DATA_LEN);
+        uint8_t mic[16], kd[128];
+
+        *msg = 3;
+        wifi_rsn_mic(s->ptk, p, elen, mic);
+        if (memcmp(mic, p + WIFI_KEY_MIC, sizeof(mic)) ||
+            !(info & WIFI_KI_ENC_DATA) || wrapped > sizeof(kd) + 8 ||
+            WIFI_KEY_DATA + wrapped > elen ||
+            !wifi_rsn_unwrap(s->ptk, p + WIFI_KEY_DATA, wrapped, kd) ||
+            !wifi_rsn_gtk(s, kd, wrapped - 8)) {
+            return 0;
+        }
+        info = WIFI_KI_HMAC_SHA1_AES | WIFI_KI_PAIRWISE | WIFI_KI_MIC |
+               WIFI_KI_SECURE;
+        *msg = 4;
+    }
+    s->replay = ldq_be_p(p + WIFI_KEY_REPLAY);
+    f[0] = p[0];
+    f[1] = WIFI_EAPOL_KEY;
+    stw_be_p(f + 2, WIFI_KEY_DATA - 4 + data_len);
+    f[WIFI_KEY_DESC] = WIFI_KEY_DESC_RSN;
+    stw_be_p(f + WIFI_KEY_INFO, info);
+    stq_be_p(f + WIFI_KEY_REPLAY, s->replay);
+    stw_be_p(f + WIFI_KEY_DATA_LEN, data_len);
+    wifi_rsn_mic(s->ptk, f, WIFI_KEY_DATA + data_len, f + WIFI_KEY_MIC);
+    return WIFI_KEY_DATA + data_len;
 }

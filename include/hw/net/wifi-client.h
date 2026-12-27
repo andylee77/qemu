@@ -26,6 +26,16 @@
  * user backend, 52:55 followed by the backend's host address.
  */
 
+/* A supplicant's side of the 4-way handshake: what it keeps between messages */
+typedef struct WifiSup {
+    uint64_t replay;
+    uint8_t pmk[32];
+    uint8_t anonce[32];
+    uint8_t snonce[32];
+    uint8_t ptk[48];
+    uint8_t gtk[32];            /* CCMP's or TKIP's */
+} WifiSup;
+
 typedef void (*WifiClientDeliverFn)(void *opaque, const uint8_t *frame,
                                     size_t len, bool protected);
 
@@ -58,12 +68,7 @@ typedef struct WifiClient {
     /* WPA2-PSK: a passphrase and an RSN element from the BSS */
     bool rsn;
     uint8_t rsn_ie[22];         /* the client's own, as it associates */
-    uint64_t replay;
-    uint8_t pmk[32];
-    uint8_t anonce[32];
-    uint8_t snonce[32];
-    uint8_t ptk[48];
-    uint8_t gtk[32];            /* CCMP's or TKIP's */
+    WifiSup sup;
 } WifiClient;
 
 extern const VMStateDescription vmstate_wifi_client;

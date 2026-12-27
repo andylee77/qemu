@@ -163,7 +163,7 @@ static void wifi_client_mgmt(WifiClient *cl, uint16_t fc, const uint8_t *f,
             return;
         }
         wifi_client_set_state(cl, WIFI_CLIENT_KEYING);
-        cl->replay = 0;
+        cl->sup.replay = 0;
         timer_mod(cl->timer,
                   qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + KEYING_MS);
         return;
@@ -191,90 +191,30 @@ static void wifi_client_data(WifiClient *cl, const uint8_t *da,
     wifi_client_send(cl, f, n + 8 + len, protected);
 }
 
-/* The GTK KDE among the key data of message 3 */
-static bool wifi_client_gtk(WifiClient *cl, const uint8_t *kd, size_t len)
-{
-    static const uint8_t gtk_kde[] = { 0x00, 0x0f, 0xac, 1 };
-
-    for (size_t i = 0; i + 2 <= len && kd[i + 1]; i += 2 + kd[i + 1]) {
-        size_t n = kd[i + 1];
-
-        if (kd[i] == 0xdd && n >= 6 + 16 && i + 2 + n <= len &&
-            !memcmp(kd + i + 2, gtk_kde, sizeof(gtk_kde))) {
-            /* key id and a reserved byte, then the key */
-            memset(cl->gtk, 0, sizeof(cl->gtk));
-            memcpy(cl->gtk, kd + i + 8, MIN(n - 6, sizeof(cl->gtk)));
-            return true;
-        }
-    }
-    return false;
-}
-
 /*
  * Messages 1 and 3 of the 4-way handshake, answered with 2 and 4: the PTK
  * from both nonces, then the GTK out of its wrap
  */
 static void wifi_client_eapol(WifiClient *cl, const uint8_t *p, size_t len)
 {
-    uint8_t f[WIFI_KEY_DATA + sizeof(cl->rsn_ie)] = {};
-    uint16_t info;
-    size_t elen, data_len = 0;
+    uint8_t f[WIFI_KEY_DATA + sizeof(cl->rsn_ie)];
+    size_t n;
     int msg;
 
-    if (cl->state != WIFI_CLIENT_KEYING || len < WIFI_KEY_DATA ||
-        p[1] != WIFI_EAPOL_KEY || p[WIFI_KEY_DESC] != WIFI_KEY_DESC_RSN) {
+    if (cl->state != WIFI_CLIENT_KEYING) {
         return;
     }
-    /* the MIC covers the length the frame gives, its fixed fields at least */
-    elen = MIN(len, 4 + lduw_be_p(p + 2));
-    info = lduw_be_p(p + WIFI_KEY_INFO);
-    if (elen < WIFI_KEY_DATA || !(info & WIFI_KI_ACK) ||
-        !(info & WIFI_KI_PAIRWISE) ||
-        ldq_be_p(p + WIFI_KEY_REPLAY) < cl->replay) {
+    n = wifi_rsn_sup_answer(&cl->sup, cl->bssid.a, cl->mac.a, cl->rsn_ie, p,
+                            len, f, &msg);
+    if (msg == 3) {
+        trace_wifi_client_eapol(3, n != 0);
+    }
+    /* a wrong passphrase: leave it to the timeout to start over */
+    if (!n) {
         return;
     }
-    if (!(info & WIFI_KI_MIC)) {
-        memcpy(cl->anonce, p + WIFI_KEY_NONCE, sizeof(cl->anonce));
-        qemu_guest_getrandom_nofail(cl->snonce, sizeof(cl->snonce));
-        wifi_rsn_ptk(cl->pmk, cl->bssid.a, cl->mac.a, cl->anonce,
-                     cl->snonce, cl->ptk);
-        info = WIFI_KI_HMAC_SHA1_AES | WIFI_KI_PAIRWISE | WIFI_KI_MIC;
-        memcpy(f + WIFI_KEY_NONCE, cl->snonce, sizeof(cl->snonce));
-        memcpy(f + WIFI_KEY_DATA, cl->rsn_ie, sizeof(cl->rsn_ie));
-        data_len = sizeof(cl->rsn_ie);
-        msg = 2;
-    } else {
-        size_t wrapped = lduw_be_p(p + WIFI_KEY_DATA_LEN);
-        uint8_t mic[16], kd[128];
-        bool ok;
-
-        wifi_rsn_mic(cl->ptk, p, elen, mic);
-        ok = !memcmp(mic, p + WIFI_KEY_MIC, sizeof(mic)) &&
-             (info & WIFI_KI_ENC_DATA) && wrapped <= sizeof(kd) + 8 &&
-             WIFI_KEY_DATA + wrapped <= elen &&
-             wifi_rsn_unwrap(cl->ptk, p + WIFI_KEY_DATA, wrapped, kd) &&
-             wifi_client_gtk(cl, kd, wrapped - 8);
-        trace_wifi_client_eapol(3, ok);
-        /* a wrong passphrase: leave it to the timeout to start over */
-        if (!ok) {
-            return;
-        }
-        info = WIFI_KI_HMAC_SHA1_AES | WIFI_KI_PAIRWISE | WIFI_KI_MIC |
-               WIFI_KI_SECURE;
-        msg = 4;
-    }
-    cl->replay = ldq_be_p(p + WIFI_KEY_REPLAY);
-    f[0] = p[0];
-    f[1] = WIFI_EAPOL_KEY;
-    stw_be_p(f + 2, WIFI_KEY_DATA - 4 + data_len);
-    f[WIFI_KEY_DESC] = WIFI_KEY_DESC_RSN;
-    stw_be_p(f + WIFI_KEY_INFO, info);
-    stq_be_p(f + WIFI_KEY_REPLAY, cl->replay);
-    stw_be_p(f + WIFI_KEY_DATA_LEN, data_len);
-    wifi_rsn_mic(cl->ptk, f, WIFI_KEY_DATA + data_len, f + WIFI_KEY_MIC);
     trace_wifi_client_eapol(msg, true);
-    wifi_client_data(cl, cl->bssid.a, WIFI_ETH_P_EAPOL, f,
-                     WIFI_KEY_DATA + data_len, false);
+    wifi_client_data(cl, cl->bssid.a, WIFI_ETH_P_EAPOL, f, n, false);
     if (msg == 4) {
         wifi_client_connected(cl);
     }
@@ -411,7 +351,7 @@ void wifi_client_bss(WifiClient *cl, const uint8_t *bssid,
     cl->ssid_len = ssid_len;
     cl->rsn = rsn && cl->psk && wifi_client_pick_rsn(cl, rsn);
     if (cl->rsn) {
-        wifi_rsn_pmk(cl->psk, cl->ssid, cl->ssid_len, cl->pmk);
+        wifi_rsn_pmk(cl->psk, cl->ssid, cl->ssid_len, cl->sup.pmk);
     }
     timer_mod(cl->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
                          JOIN_DELAY_MS);
@@ -460,12 +400,12 @@ const VMStateDescription vmstate_wifi_client = {
         VMSTATE_UINT32(tries, WifiClient),
         VMSTATE_BOOL(rsn, WifiClient),
         VMSTATE_UINT8_ARRAY(rsn_ie, WifiClient, 22),
-        VMSTATE_UINT64(replay, WifiClient),
-        VMSTATE_UINT8_ARRAY(pmk, WifiClient, 32),
-        VMSTATE_UINT8_ARRAY(anonce, WifiClient, 32),
-        VMSTATE_UINT8_ARRAY(snonce, WifiClient, 32),
-        VMSTATE_UINT8_ARRAY(ptk, WifiClient, 48),
-        VMSTATE_UINT8_ARRAY(gtk, WifiClient, 32),
+        VMSTATE_UINT64(sup.replay, WifiClient),
+        VMSTATE_UINT8_ARRAY(sup.pmk, WifiClient, 32),
+        VMSTATE_UINT8_ARRAY(sup.anonce, WifiClient, 32),
+        VMSTATE_UINT8_ARRAY(sup.snonce, WifiClient, 32),
+        VMSTATE_UINT8_ARRAY(sup.ptk, WifiClient, 48),
+        VMSTATE_UINT8_ARRAY(sup.gtk, WifiClient, 32),
         VMSTATE_END_OF_LIST()
     },
 };

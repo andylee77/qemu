@@ -496,7 +496,7 @@ static const uint8_t *zt_air_key(Zt9101State *s, bool from_client,
                                  bool group)
 {
     if (from_client) {
-        return s->wu.client.ptk + 32;
+        return s->wu.client.sup.ptk + 32;
     }
     return group ? s->wu.ap.gtk : s->wu.ap.ptk + 32;
 }
