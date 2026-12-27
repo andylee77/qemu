@@ -136,3 +136,40 @@ static void ISK_ATTR ISK(reverse)(uint8_t *restrict o,
         o[i] = r[n - 1 - i];
     }
 }
+
+/*
+ * The lens' box blur: @n samples of a row from the sums of its samples
+ * (@sums[i] of the first i of @line), the box @w2 - 1 wide with the two
+ * samples at its ends counting @frac, scaled by @inv
+ */
+static void ISK_ATTR ISK(box_h)(const int32_t *restrict sums,
+                                const uint8_t *restrict line,
+                                uint8_t *restrict o, size_t n, uint32_t w2,
+                                float frac, float inv)
+{
+    for (size_t x = 0; x < n; x++) {
+        int32_t s = sums[x + w2] - sums[x + 1];
+        float v = (s + frac * (line[x] + line[x + w2])) * inv;
+
+        o[x] = (uint8_t)(v + 0.5f);
+    }
+}
+
+/*
+ * The same down the columns: the sums @acc of the rows from @in to the one
+ * before @bot give @n samples, the rows @top and @bot at the ends counting
+ * @frac, then @bot's row joins the sums and @in's leaves them
+ */
+static void ISK_ATTR ISK(box_v)(const uint8_t *restrict top,
+                                const uint8_t *restrict bot,
+                                const uint8_t *restrict in,
+                                int32_t *restrict acc, uint8_t *restrict o,
+                                size_t n, float frac, float inv)
+{
+    for (size_t x = 0; x < n; x++) {
+        float v = (acc[x] + frac * (top[x] + bot[x])) * inv;
+
+        o[x] = (uint8_t)(v + 0.5f);
+        acc[x] += bot[x] - in[x];
+    }
+}

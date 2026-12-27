@@ -3758,6 +3758,8 @@ static void image_sensor_flicker_apply(uint32_t w, uint32_t h, uint8_t *luma,
     }
 }
 
+#include "image-sensor-lens.c.inc"
+
 /* @sensor_noise: the sensor's noise on the luma, if the property is set */
 static void image_sensor_draw(ImageSensorState *s, uint64_t frame, uint32_t w,
                               uint32_t h, uint8_t *luma, uint8_t *uv,
@@ -3861,6 +3863,9 @@ static void image_sensor_draw(ImageSensorState *s, uint64_t frame, uint32_t w,
 
         memcpy(uv + y * w, (sy < bars_h ? bar : ramp) + w, w);
     }
+    if (s->texture && !s->grey) {
+        image_sensor_texture_add(s, w, h, luma);
+    }
     if (s->object) {
         /* across and back every 4 seconds, in the ramp's middle */
         uint32_t side = MAX(h / 6, 4) & ~1;
@@ -3879,6 +3884,9 @@ static void image_sensor_draw(ImageSensorState *s, uint64_t frame, uint32_t w,
         }
     }
 overlays:
+    if (s->lens) {
+        image_sensor_lens_blur(s, w, h, luma, uv);
+    }
     if (s->noise) {
         for (uint32_t i = 0; i < w * h; i++) {
             uint32_t r = (i + 1) * 2654435761u ^ (uint32_t)frame * 40503u;
@@ -4355,6 +4363,7 @@ static void image_sensor_unrealize(DeviceState *dev)
         image_sensor_inputs[s->input] = NULL;
     }
     image_sensor_scene_close(s);
+    image_sensor_lens_free(s);
 }
 
 static void image_sensor_reset_hold(Object *obj, ResetType type)
@@ -4558,6 +4567,21 @@ static void image_sensor_init(Object *obj)
     object_property_add(obj, "flicker-depth", "uint32", &uint32_type_info,
                         image_sensor_get_flicker, image_sensor_set_flicker,
                         NULL, &s->flicker_depth);
+    s->lens_blur = 150;
+    s->blur = g_new0(ImageSensorBlur, LENS_BLUR_SLOTS);
+    object_property_add(obj, "lens", "bool", &bool_type_info,
+                        image_sensor_get_flag, image_sensor_set_flag, NULL,
+                        &s->lens);
+    object_property_add_uint32_ptr(obj, "focus", &s->focus,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "zoom", &s->zoom,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "subject-distance", &s->subject_mm,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "lens-blur", &s->lens_blur,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "texture", &s->texture,
+                                   OBJ_PROP_FLAG_READWRITE);
     object_property_add(obj, "object", "bool",
                         &bool_type_info, image_sensor_get_flag,
                         image_sensor_set_flag, NULL, &s->object);
@@ -4652,6 +4676,29 @@ static const VMStateDescription vmstate_image_sensor_info = {
     }
 };
 
+static bool image_sensor_lens_needed(void *opaque)
+{
+    ImageSensorState *s = opaque;
+
+    return s->lens || s->texture;
+}
+
+static const VMStateDescription vmstate_image_sensor_lens = {
+    .name = "image-sensor/lens",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = image_sensor_lens_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(lens, ImageSensorState),
+        VMSTATE_UINT32(focus, ImageSensorState),
+        VMSTATE_UINT32(zoom, ImageSensorState),
+        VMSTATE_UINT32(subject_mm, ImageSensorState),
+        VMSTATE_UINT32(lens_blur, ImageSensorState),
+        VMSTATE_UINT32(texture, ImageSensorState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_image_sensor = {
     .name = TYPE_IMAGE_SENSOR,
     .version_id = 5,
@@ -4710,6 +4757,7 @@ static const VMStateDescription vmstate_image_sensor = {
         &vmstate_image_sensor_reset_busy,
         &vmstate_image_sensor_flicker,
         &vmstate_image_sensor_info,
+        &vmstate_image_sensor_lens,
         NULL
     }
 };

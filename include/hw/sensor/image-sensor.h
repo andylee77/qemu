@@ -20,6 +20,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(ImageSensorState, IMAGE_SENSOR)
 typedef struct ImageSensorModel ImageSensorModel;
 typedef struct ImageSensorSoftReset ImageSensorSoftReset;
 typedef struct ImageSensorRaw ImageSensorRaw;
+typedef struct ImageSensorBlur ImageSensorBlur;
 
 #define IMAGE_SENSOR_SCENE_CACHE 4
 
@@ -147,6 +148,14 @@ struct ImageSensorState {
     char *ircut;                /* thingino.json's pins: one, or two */
     char *irled;                /* GPIOs, or pwmN channels */
     char *scene;                /* a YUV4MPEG2 file or FIFO, else the bars */
+    bool lens;                  /* the picture blurs with the focus' error */
+    uint32_t focus, zoom;       /* the lens' places, steps from its stop */
+    uint32_t subject_mm;        /* the subject's distance, 0: infinity */
+    uint32_t lens_blur;         /* milli-pixels of blur a focus step */
+    uint32_t texture;           /* luma levels of texture on the bars */
+    int8_t *tex_tile;
+    ImageSensorBlur *blur;      /* the planes of a few sizes, kept */
+    uint64_t blur_used;
     char *bayer_name;           /* "rggb" to "bggr", else the model's */
     ImageSensorBayer bayer;     /* the order its raw samples come in */
     int isp_order;              /* the order the ISP demosaics in, -1: its */
