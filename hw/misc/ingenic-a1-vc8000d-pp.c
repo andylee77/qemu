@@ -494,7 +494,8 @@ static bool pp_axis_load(IngenicA1Vc8000dState *s, PpAxis *a, unsigned mode,
     a->cubic = horizontal;
     a->k = k;
     a->inv = inv;
-    a->taps = taps;
+    /* the filter is the table's: a mode that is none of the three has none */
+    a->taps = mode == SCALE_DOWN ? taps : 0;
     a->coef = NULL;
     a->rev = NULL;
     if (mode != SCALE_DOWN || !taps) {

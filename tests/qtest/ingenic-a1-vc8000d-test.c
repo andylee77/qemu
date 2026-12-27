@@ -758,6 +758,9 @@ static void test_tiles(void)
 #define PP_CHROMA_BUF   (RAM + 0x20000)
 #define PP_SENTINEL     0xee
 
+/* both axes' scale modes, bits 26:25 and 24:23 of +8: 2 is a downscale */
+static uint32_t pp_modes = (2 << 25) | (2 << 23);
+
 static void pp_job(QTestState *qts, uint32_t pic, uint32_t crop, uint32_t src,
                    uint32_t out, uint32_t pitch, uint32_t inv, bool nv21)
 {
@@ -779,7 +782,7 @@ static void pp_job(QTestState *qts, uint32_t pic, uint32_t crop, uint32_t src,
     qtest_memset(qts, PP_LUMA_BUF, PP_SENTINEL, 0x4000);
     qtest_memset(qts, PP_CHROMA_BUF, PP_SENTINEL, 0x4000);
     qtest_writel(qts, PP1 + 0, 1 | (nv21 ? 2 : 0));
-    qtest_writel(qts, PP1 + 4 * 2, (2 << 25) | (2 << 23));
+    qtest_writel(qts, PP1 + 4 * 2, pp_modes);
     qtest_writel(qts, PP1 + 4 * 4, inv);
     qtest_writel(qts, PP1 + 4 * 6, PP_LUMA_BUF);
     qtest_writel(qts, PP1 + 4 * 8, PP_CHROMA_BUF);
@@ -819,6 +822,22 @@ static void test_pp_downscale(void)
            (64 << 16) | 64, 0x60004000, false);
     pp_check(qts, PP_LUMA_BUF, 24, 16, 64, 0x80);
     pp_check(qts, PP_CHROMA_BUF, 24, 8, 64, 0x80);
+    qtest_quit(qts);
+}
+
+/*
+ * A scale mode of 3 is no downscale and has no filter table: filter taps
+ * for it do not send the unit to a table that was never read
+ */
+static void test_pp_mode3(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-a1");
+
+    pp_modes = (3 << 25) | (3 << 23);
+    qtest_writel(qts, DEC + 4 * 0x1b9, 9 | 9 << 12);
+    pp_job(qts, (8 << 19) | (8 << 6), 0, (32 << 16) | 32, (24 << 16) | 16,
+           (64 << 16) | 64, 0x60004000, false);
+    pp_modes = (2 << 25) | (2 << 23);
     qtest_quit(qts);
 }
 
@@ -1383,6 +1402,7 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-a1-vc8000d/unpatched-status-gives-up",
                    test_unpatched_status_gives_up);
     qtest_add_func("ingenic-a1-vc8000d/empty-stream", test_empty_stream);
+    qtest_add_func("ingenic-a1-vc8000d/pp-mode3", test_pp_mode3);
     qtest_add_func("ingenic-a1-vc8000d/direct", test_direct);
     qtest_add_func("ingenic-a1-vc8000d/tiles", test_tiles);
     qtest_add_func("ingenic-a1-vc8000d/pp-downscale", test_pp_downscale);
