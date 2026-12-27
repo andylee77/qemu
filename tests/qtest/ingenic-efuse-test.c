@@ -108,6 +108,26 @@ static const EfuseCase cases[] = {
         },
         .latches = true, .ctrl_boot = 0x02c10000, .latch_word = 14,
     }, {
+        /*
+         * A T20Z shows word 13 too, which the model takes to be the ID's
+         * signature as on the other Z parts (assumed: the ID is not in a
+         * T20's window to check it against)
+         */
+        .part = "t20z-chipid", .machine = "ingenic-t20", .soc = "ingenic-t31",
+        .variant = "t20z",
+        .props = "-global ingenic-t31.efuse-chipid=" BENCH_ID,
+        .mode = BY_BYTE, .nwords = 24,
+        .window = { [13] = BENCH_SIGN, [14] = 0x66660000,
+                    [15] = BENCH_LICENCE },
+        .array = { BENCH0, BENCH1, BENCH2, [13] = BENCH_SIGN,
+                   [14] = 0x66660000, [15] = BENCH_LICENCE },
+        .ctrl_mask = 0x0fe70000,
+        .reads = {
+            { 0x80030000, BENCH0 },         /* 4 bytes at 0 */
+            { 0x86830000, BENCH_SIGN },     /* 4 bytes at 52: word 13 */
+        },
+        .latches = true, .ctrl_boot = 0x02c10000, .latch_word = 13,
+    }, {
         .part = "t21n", .machine = "ingenic-t21", .soc = "ingenic-t31",
         .variant = "t21n", .mode = BY_WORD, .nwords = 32,
         .window = { ID0, ID1, ID2, [4] = 0x01000000, [14] = 0x11110000,

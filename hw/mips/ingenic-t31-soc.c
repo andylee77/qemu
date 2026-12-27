@@ -147,6 +147,15 @@ static const T31Variant t31_variants[] = {
       128, 32, 128, T31_MXU2, 0x00d00101, 0x00ae147a }, /* 860.16/1000 */
     { "t20l", 0x12000002, 0x33330000, 0, MNOD(59, 2, 1, 1), MNOD(125, 3, 1, 1),
       64, 32, 128, T31_MXU2, 0x00d00101, 0x00645a1c }, /* 712.70/1000 */
+    /*
+     * The T20Z. Read from a board: soc_id, the grade, 128 MiB of DDR2 at
+     * 400 MHz (MPLL 1200 / 3), and the CPU's 909 MHz from its stock
+     * kernel. The PLLs are its stock SPL's, traced in this model from the
+     * flash, and our U-Boot's, which agree. The caches and PRId are taken
+     * from the T20X, whose bootrom it shares byte for byte.
+     */
+    { "t20z", 0x12000002, 0x66660000, 0, MNOD(75, 2, 1, 1), MNOD(50, 1, 1, 1),
+      128, 32, 128, T31_MXU2, 0x00d00101, 0x00c6a7ef }, /* 909.31/1200 */
     /* T21 family (cpuid 0x10021003 on a T21N, InnoSilicon DDR PHY like T31) */
     { "t21n", 0x10021003, 0x11110000, 0, 0x0470484d, 0x04a0484d, 64, 16, 64,
       T31_MXU2_FUSED }, /* 864/900 */
@@ -435,6 +444,15 @@ static const T31UbootClocks t31_uboot_clocks[] = {
      */
     { "t20x", 0x04708909, 0x07d0c909, 0x9a794410, 0xa0000001,
       0x60000013, 0x80000014, 0xa0000013 },
+    /*
+     * The T20Z, as our U-Boot leaves it when it flash-boots in this model
+     * (its stock SPL sets the same PLLs and CPCCR): APLL 909.31 MHz, MPLL
+     * 1200 and the DDR at a third of it. The MAC's clock stays parked, the
+     * MSC0 24 MHz and the SFC 100 MHz off the MPLL. No board's U-Boot
+     * prompt was read.
+     */
+    { "t20z", 0x04b08909, 0x03204909, 0x9a7b5510, 0xa0000002,
+      0x60000000, 0xa0000031, 0xa000000b },
     { NULL, 0x04704849, 0x04a04849, 0x9a773310, 0xa0000001,
       0x60000023, 0x20000007, 0x50000010 },     /* T21N */
     /* The T23's MAC clock is left parked unless U-Boot brings the MAC up */
@@ -989,6 +1007,15 @@ static const IngenicT31Efuse ingenic_t20_efuse = {
     .mirror = 0x238, .words = 24, .word = { [15] = EFUSE_MXU_LICENCE },
 };
 
+/*
+ * A T20Z's window also shows word 13 (0x234), at the offset the T20X's
+ * reads 0; read from a board with the grade (0x238) and the licence.
+ */
+static const IngenicT31Efuse ingenic_t20z_efuse = {
+    .ctrl_mask = 0x0fe70000, .addr_bits = 7, .len_bits = 3,
+    .mirror = 0x234, .words = 24, .word = { [15] = EFUSE_MXU_LICENCE },
+};
+
 /* From the T21 on, the address is a word index */
 static const IngenicT31Efuse ingenic_t21_efuse = {
     .ctrl_mask = 0x07e00000, .addr_bits = 6,
@@ -1079,6 +1106,10 @@ static const IngenicT31Efuse *ingenic_t31_efuse(IngenicT31State *s)
     case 0x0005:        /* T10 */
         return &ingenic_t10_efuse;
     case 0x2000:        /* T20 */
+        if (s->variant &&
+            !strcmp(((const T31Variant *)s->variant)->name, "t20z")) {
+            return &ingenic_t20z_efuse;
+        }
         return &ingenic_t20_efuse;
     case 0x0021:        /* T21 */
         return &ingenic_t21_efuse;
@@ -1673,12 +1704,15 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
          * the signature. The DL and DN parts carry a crc8 of word 0 in
          * word 12 (a T23DL's), and a T33's Z, V and DL parts a key of the
          * ID in byte 0x213, class 2, which its libimp and SPL take. Word
-         * 13 reads 0 on the others, a T31X's and a T23DL's as well.
+         * 13 reads 0 on the others, a T31X's and a T23DL's as well. A
+         * T20Z's word 13 is non-zero on a board, but that chip's ID is not
+         * visible in the T20's window: the rule is assumed to be the
+         * others'.
          */
         static const char *const signed_parts[] = {
-            "t30z", "t31zl", "t31zx", "t31zc", "t31a", "t23zn", "t23zx",
-            "t32zl", "t32zn", "t32zx", "t32vl", "t32vn", "t32vnp", "t32vx",
-            "t32prozl", "t32prozn", "t32prozx", "t32provl", "t32provn",
+            "t20z", "t30z", "t31zl", "t31zx", "t31zc", "t31a", "t23zn",
+            "t23zx", "t32zl", "t32zn", "t32zx", "t32vl", "t32vn", "t32vnp",
+            "t32vx", "t32prozl", "t32prozn", "t32prozx", "t32provl", "t32provn",
             "t32provx", "t32provnp",
         };
         static const char *const crc_parts[] = { "t23dl", "t23dn", "t32dl" };

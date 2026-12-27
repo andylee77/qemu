@@ -29,6 +29,7 @@ typedef struct {
     uint32_t grade_off;         /* the eFuse word, from the window */
 } Family;
 
+static const Family t20 = { "ingenic-t20", "ingenic-t31", 0x12000002, 0x38 };
 static const Family t21 = { "ingenic-t21", "ingenic-t31", 0x10021003, 0x38 };
 static const Family t23 = { "ingenic-t23", "ingenic-t31", 0x10023003, 0x38 };
 static const Family t32 = { "ingenic-t32", "ingenic-t31", 0x10032004, 0x38 };
@@ -44,6 +45,7 @@ typedef struct {
 } GradeCase;
 
 static const GradeCase cases[] = {
+    { "t20z", &t20, 0x66660000, 0x04b0890d, 0x0320490d },
     { "t21x", &t21, 0x22220000, 0x0470484d, 0x04a0484d },
     { "t23dn", &t23, 0x55550000, 0x15e0d10d, 0x0640510d },
     { "t23zx", &t23, 0x66660000, 0x15e0d10d, 0x0640510d },
