@@ -214,7 +214,8 @@ static void lens_drive(Spi *s)
 static void test_home(void)
 {
     QTestState *qts = lens_init(",mode=3",
-                                "range=640,pi-cd-pin=54,pi-cd-pos=128,"
+                                "range=640,range-ab=128,pi-cd-pin=54,"
+                                "pi-cd-pos=128,"
                                 "pi-ab-pin=51,pi-ab-pos=64,pi-ab-level=1");
     Spi s = { qts, 3 };
 
@@ -260,6 +261,12 @@ static void test_home(void)
     vd_pulse(qts);
     g_assert_cmpint(prop(qts, "ms", "position-ab"), ==, 64);
     g_assert_cmpint(pin_get(qts, FOCUSPI), ==, 0);
+    /* focus has a stop of its own at 128: 64 more is the last move */
+    ms_write(&s, 0x24, 0x3c10);
+    vd_pulse(qts);
+    g_assert_cmpint(prop(qts, "ms", "position-ab"), ==, 64);
+    g_assert_cmpint(prop(qts, "ms", "stalls-ab"), ==, 1);
+    ms_write(&s, 0x24, 0x3c00);
 
     /* the lens placed away from its home, and the LED taking the beam off */
     set_prop(qts, "ms", "position-cd", 500);

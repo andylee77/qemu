@@ -38,7 +38,8 @@
  * clear and INTCT not 0. The position of each motor is a property, in
  * 256ths of a cycle: 64 are a full step of a four-phase motor, the 8
  * PSUM units the vendor's sample_motor3 counts as one step. A motor runs
- * between 0 and "range" (0: no stops), and a move into a stop is lost.
+ * between 0 and "range" (0: no stops; "range-ab" and "range-cd" set one
+ * motor's), and a move into a stop is lost.
  *
  * The sheet's photo interrupter lights from the drive register's D11 (LEDB
  * for motor AB, the same bit of 0x29 for CD). "pi-ab-pin" and "pi-cd-pin"
@@ -106,6 +107,7 @@ struct Ms419xxState {
     DeviceState *gpio;
     int32_t vd_pin, reset_pin;
     int32_t range;
+    int32_t range_m[2];
     uint32_t reset_level;
     uint32_t oscin;
     bool lsb_first;
@@ -161,6 +163,12 @@ static uint8_t ms_wire(const Ms419xxState *s, uint8_t b)
     return s->lsb_first ? revbit8(b) : b;
 }
 
+/* "range-ab" and "range-cd" give a motor a stop of its own (-1: "range") */
+static int32_t ms_range(const Ms419xxState *s, int ch)
+{
+    return s->range_m[ch] >= 0 ? s->range_m[ch] : s->range;
+}
+
 static void ms_pi_update(Ms419xxState *s, int ch)
 {
     bool below = s->pos[ch] < s->pi_pos[ch];
@@ -184,7 +192,7 @@ static void ms_apply(Ms419xxState *s, int ch, int n)
     }
     target = s->pos[ch] + m->dir * n;
     m->done += n;
-    if (s->range > 0 && (target < 0 || target > s->range)) {
+    if (ms_range(s, ch) > 0 && (target < 0 || target > ms_range(s, ch))) {
         s->stalls[ch]++;
         trace_ms419xx_stall(ch, s->pos[ch]);
         return;
@@ -374,7 +382,7 @@ static void ms_set_pos(Object *obj, Visitor *v, const char *name,
     if (!visit_type_int(v, name, &pos, errp)) {
         return;
     }
-    if (pos < 0 || (s->range > 0 && pos > s->range)) {
+    if (pos < 0 || (ms_range(s, ch) > 0 && pos > ms_range(s, ch))) {
         error_setg(errp, "%s is 0 to the range", name);
         return;
     }
@@ -511,6 +519,8 @@ static const Property ms_props[] = {
     DEFINE_PROP_UINT32("reset-level", Ms419xxState, reset_level, 1),
     DEFINE_PROP_UINT32("oscin", Ms419xxState, oscin, 27000000),
     DEFINE_PROP_INT32("range", Ms419xxState, range, 0),
+    DEFINE_PROP_INT32("range-ab", Ms419xxState, range_m[0], -1),
+    DEFINE_PROP_INT32("range-cd", Ms419xxState, range_m[1], -1),
     DEFINE_PROP_BOOL("lsb-first", Ms419xxState, lsb_first, true),
     DEFINE_PROP_STRING("variant", Ms419xxState, variant),
     DEFINE_PROP_BOOL("out-lead", Ms419xxState, out_lead, false),
