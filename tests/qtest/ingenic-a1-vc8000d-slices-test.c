@@ -554,6 +554,22 @@ static void test_sps_zeros(void)
     qtest_quit(qts);
 }
 
+/* A picture of no size ends the job all the same, grey and of no bytes */
+static void test_empty_picture(void)
+{
+    QTestState *qts;
+    Strm s;
+
+    qts = qtest_init("-machine ingenic-a1");
+    dec_setup(qts);
+    strm_init(&s, &clips[1], 0, false);
+    job_regs(qts, &s, 0, 0);
+    wreg(qts, 4, 0);
+    wreg(qts, 20, 0);
+    g_assert_true(job_run(qts));
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -599,5 +615,7 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-a1-vc8000d-slices/hevc/odd-rows", test_odd_rows);
     qtest_add_func("ingenic-a1-vc8000d-slices/hevc/sps-zeros",
                    test_sps_zeros);
+    qtest_add_func("ingenic-a1-vc8000d-slices/hevc/empty-picture",
+                   test_empty_picture);
     return g_test_run();
 }

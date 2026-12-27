@@ -254,9 +254,10 @@ static void put_nal(GByteArray *a, const uint8_t *b, const Nal *n)
 
 static uint8_t *nv12_grey(unsigned w, unsigned h)
 {
-    uint8_t *img = g_malloc((size_t)w * h * 3 / 2);
+    size_t n = (size_t)w * h * 3 / 2;
+    uint8_t *img = g_malloc(MAX(n, 1));
 
-    memset(img, 0x80, (size_t)w * h * 3 / 2);
+    memset(img, 0x80, n);
     return img;
 }
 
