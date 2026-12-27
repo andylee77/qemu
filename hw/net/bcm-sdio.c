@@ -595,6 +595,7 @@ static void bcm_sdio_read(SDIOCard *card, unsigned fn, uint32_t addr,
     BcmSdioState *s = BCM_SDIO(card);
 
     if (fn == 2) {
+        trace_bcm_sdio_f2(0, len);
         bcm_sdio_f2_read(s, buf, len);
         return;
     }
@@ -617,6 +618,7 @@ static void bcm_sdio_write(SDIOCard *card, unsigned fn, uint32_t addr,
     BcmSdioState *s = BCM_SDIO(card);
 
     if (fn == 2) {
+        trace_bcm_sdio_f2(1, len);
         bcm_sdio_f2_write(s, buf, len);
         return;
     }
