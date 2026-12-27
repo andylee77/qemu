@@ -1,6 +1,7 @@
 system_ss.add(when: 'CONFIG_ALLWINNER_A10_SPI', if_true: files('allwinner-a10-spi.c'))
 system_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files('aspeed_smc.c'))
 system_ss.add(when: 'CONFIG_INGENIC_SSI', if_true: files('ingenic-ssi.c'))
+system_ss.add(when: 'CONFIG_INGENIC_GPIO_SPI', if_true: files('ingenic-gpio-spi.c'))
 system_ss.add(when: 'CONFIG_INGENIC_SSI_SLV', if_true: files('ingenic-ssi-slv.c', 'ingenic-sslv.c'))
 system_ss.add(when: 'CONFIG_MSF2', if_true: files('mss-spi.c'))
 system_ss.add(when: 'CONFIG_NPCM7XX', if_true: files('npcm7xx_fiu.c', 'npcm_pspi.c'))

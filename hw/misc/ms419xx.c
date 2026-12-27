@@ -1,10 +1,14 @@
 /*
  * MS419xx lens motor driver (SPI): two micro-stepping motor drivers
  *
- * Follows RuiMeng's MS41929 datasheet (V1.2, 2015.08.10; the MS41939's
- * V-series sheet has the same 0x20 to 0x2c map): Serial Interface
+ * Follows RuiMeng's MS41929 datasheet (V1.2, 2015.08.10): Serial Interface
  * Specifications (p.12) for the frame, the Register Map and List (pp.12 to
  * 14) and the Register detail description (pp.15 to 31) for the bits.
+ * "variant" picks the part: "ms41929" (the default) has the two motors
+ * below; "ms41939" follows its V2.7 sheet (2024.07.04, p.12 on): one
+ * stepper, the beta motor on C and D with the registers 0x27 to 0x2a, no
+ * 0x22 to 0x25 (they are not kept and read 0, and motor AB never moves),
+ * and the same 0x0b, 0x20, 0x21 and 0x2c bits as the MS41929.
  *
  * The frame is 24 bits, sent LSB first with chip select high: the address
  * A5 to A0, C0 (1 reads) and C1, then D15 to D0 as low byte and high byte.
@@ -35,6 +39,21 @@
  * 256ths of a cycle: 64 are a full step of a four-phase motor, the 8
  * PSUM units the vendor's sample_motor3 counts as one step. A motor runs
  * between 0 and "range" (0: no stops), and a move into a stop is lost.
+ *
+ * The sheet's photo interrupter lights from the drive register's D11 (LEDB
+ * for motor AB, the same bit of 0x29 for CD). "pi-ab-pin" and "pi-cd-pin"
+ * put a home sensor on a pad of the SoC's controller: it reads
+ * "pi-ab-level" (0 by default) while the motor is below "pi-ab-pos" (256ths
+ * of a cycle, as the position) and the other level from there up, as a
+ * flag on a lens group breaking a slot sensor's beam. With "pi-led" set (the
+ * default; assumed, the sheets give the bit no more than its name) the
+ * sensor reads the upper level whenever D11 is clear, as a photo
+ * transistor with its LED off. "steps-ab" and "steps-cd" give the positions
+ * in PSUM units (8 of the 256ths). The position properties can be set, to
+ * start a lens away from its stop. "ircut" is register 0x2c as written;
+ * "out-lead" answers a read's command byte with the register's low byte and
+ * the next with the high byte, for a master that shifts its bits one byte
+ * behind the exchange (ingenic-gpio-spi).
  *
  * "vd-pin" is the VD_FZ input, a GPIO of the SoC's controller (the sample's
  * VDFZ, PB31); "reset-pin" holds the registers at their initial values while
@@ -90,6 +109,12 @@ struct Ms419xxState {
     uint32_t reset_level;
     uint32_t oscin;
     bool lsb_first;
+    char *variant;
+    bool has_ab, out_lead, pi_led;
+    int32_t pi_pin[2];
+    int32_t pi_pos[2];
+    uint32_t pi_level[2];
+    qemu_irq pi_pull[2];
 
     uint16_t reg[MS_REGS];
     unsigned nbytes;
@@ -101,8 +126,11 @@ struct Ms419xxState {
 };
 
 /* The bits each register keeps, 0 for an address the chip has none at */
-static uint16_t ms_mask(unsigned addr)
+static uint16_t ms_mask(const Ms419xxState *s, unsigned addr)
 {
+    if (!s->has_ab && addr >= 0x22 && addr <= 0x25) {
+        return 0;
+    }
     switch (addr) {
     case 0x0b:
         return 0x0500;
@@ -133,6 +161,19 @@ static uint8_t ms_wire(const Ms419xxState *s, uint8_t b)
     return s->lsb_first ? revbit8(b) : b;
 }
 
+static void ms_pi_update(Ms419xxState *s, int ch)
+{
+    bool below = s->pos[ch] < s->pi_pos[ch];
+
+    if (!s->pi_pull[ch]) {
+        return;
+    }
+    if (s->pi_led && !(s->reg[MS_DRIVE(ch)] & BIT(11))) {
+        below = false;
+    }
+    qemu_set_irq(s->pi_pull[ch], below ? s->pi_level[ch] : !s->pi_level[ch]);
+}
+
 static void ms_apply(Ms419xxState *s, int ch, int n)
 {
     Ms419xxMove *m = &s->mv[ch];
@@ -150,6 +191,7 @@ static void ms_apply(Ms419xxState *s, int ch, int n)
     }
     s->pos[ch] = target;
     trace_ms419xx_move(ch, target, m->dir < 0, n);
+    ms_pi_update(s, ch);
 }
 
 /* What the move has done by now (or all of it, when it is over) */
@@ -218,7 +260,7 @@ static void ms_vd_edge(Ms419xxState *s)
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     unsigned dt1 = s->reg[0x20] & 0xff;
 
-    for (int ch = 0; ch < 2; ch++) {
+    for (int ch = !s->has_ab; ch < 2; ch++) {
         unsigned dt2 = s->reg[MS_DT2(ch)] & 0xff;
         Ms419xxMove *m = &s->mv[ch];
 
@@ -241,7 +283,7 @@ static void ms_reset_regs(Ms419xxState *s)
 {
     memset(s->reg, 0, sizeof(s->reg));
     s->reg[0x20] = 0x3c0a;
-    s->reg[0x22] = 0x0003;
+    s->reg[0x22] = s->has_ab ? 0x0003 : 0;
     s->reg[0x27] = 0x0003;
     s->nbytes = 0;
     for (int ch = 0; ch < 2; ch++) {
@@ -289,19 +331,27 @@ static uint32_t ms_transfer(SSIPeripheral *dev, uint32_t val)
 
     if (n == 0) {
         s->cmd = b;
-        return 0;
+        if (!(b & 0x40) || !s->out_lead) {
+            return 0;
+        }
+        return ms_wire(s, s->reg[b & (MS_REGS - 1)]);
     }
     if (s->cmd & 0x40) {
-        if (n <= 2) {
-            out = s->reg[addr] >> (8 * (n - 1));
+        unsigned first = s->out_lead ? 0 : 1;
+
+        if (n >= first && n < first + 2) {
+            out = s->reg[addr] >> (8 * (n - first));
         }
         return ms_wire(s, out);
     }
     if (n == 1) {
         s->lo = b;
     } else if (n == 2) {
-        s->reg[addr] = (s->lo | b << 8) & ms_mask(addr);
+        s->reg[addr] = (s->lo | b << 8) & ms_mask(s, addr);
         trace_ms419xx_write(addr, s->reg[addr]);
+        if (addr == MS_DRIVE(0) || addr == MS_DRIVE(1)) {
+            ms_pi_update(s, addr == MS_DRIVE(1));
+        }
     }
     return 0;
 }
@@ -312,6 +362,40 @@ static void ms_get_pos(Object *obj, Visitor *v, const char *name,
     int64_t pos = MS419XX(obj)->pos[GPOINTER_TO_INT(opaque)];
 
     visit_type_int(v, name, &pos, errp);
+}
+
+static void ms_set_pos(Object *obj, Visitor *v, const char *name,
+                       void *opaque, Error **errp)
+{
+    Ms419xxState *s = MS419XX(obj);
+    int ch = GPOINTER_TO_INT(opaque);
+    int64_t pos;
+
+    if (!visit_type_int(v, name, &pos, errp)) {
+        return;
+    }
+    if (pos < 0 || (s->range > 0 && pos > s->range)) {
+        error_setg(errp, "%s is 0 to the range", name);
+        return;
+    }
+    s->pos[ch] = pos;
+    ms_pi_update(s, ch);
+}
+
+static void ms_get_steps(Object *obj, Visitor *v, const char *name,
+                         void *opaque, Error **errp)
+{
+    int64_t steps = MS419XX(obj)->pos[GPOINTER_TO_INT(opaque)] / 8;
+
+    visit_type_int(v, name, &steps, errp);
+}
+
+static void ms_get_ircut(Object *obj, Visitor *v, const char *name,
+                         void *opaque, Error **errp)
+{
+    int64_t v2c = MS419XX(obj)->reg[0x2c];
+
+    visit_type_int(v, name, &v2c, errp);
 }
 
 static void ms_get_stalls(Object *obj, Visitor *v, const char *name,
@@ -345,6 +429,25 @@ static void ms_realize(SSIPeripheral *dev, Error **errp)
         return;
     }
     pins = INGENIC_GPIO(s->gpio)->nr_ports * 32;
+    if (!s->variant || !strcmp(s->variant, "ms41929")) {
+        s->has_ab = true;
+    } else if (!strcmp(s->variant, "ms41939")) {
+        s->has_ab = false;
+    } else {
+        error_setg(errp, "variant is ms41929 or ms41939");
+        return;
+    }
+    for (int ch = 0; ch < 2; ch++) {
+        if (s->pi_pin[ch] >= (int32_t)pins || s->pi_pos[ch] < 0 ||
+            s->pi_level[ch] > 1 ||
+            (s->pi_pin[ch] >= 0 && (s->pi_pin[ch] == s->vd_pin ||
+                                    s->pi_pin[ch] == s->reset_pin))) {
+            error_setg(errp, "a pi pin is a GPIO under %u, not the vd or "
+                       "reset pin; pi-pos is not negative, pi-level is 0 "
+                       "or 1", pins);
+            return;
+        }
+    }
     if (s->vd_pin >= (int32_t)pins || s->reset_pin >= (int32_t)pins ||
         s->range < 0 || s->reset_level > 1 || !s->oscin) {
         error_setg(errp, "vd-pin and reset-pin are GPIOs under %u, range "
@@ -366,10 +469,22 @@ static void ms_realize(SSIPeripheral *dev, Error **errp)
     s->mv[1].timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ms_done1, s);
     s->mv[0].wait = timer_new_ns(QEMU_CLOCK_VIRTUAL, ms_start0, s);
     s->mv[1].wait = timer_new_ns(QEMU_CLOCK_VIRTUAL, ms_start1, s);
+    for (int ch = 0; ch < 2; ch++) {
+        if (s->pi_pin[ch] >= 0) {
+            s->pi_pull[ch] = qdev_get_gpio_in_named(s->gpio, "pull",
+                                                    s->pi_pin[ch]);
+        }
+    }
     object_property_add(OBJECT(d), "position-ab", "int", &int_type_info,
-                        ms_get_pos, NULL, NULL, GINT_TO_POINTER(0));
+                        ms_get_pos, ms_set_pos, NULL, GINT_TO_POINTER(0));
     object_property_add(OBJECT(d), "position-cd", "int", &int_type_info,
-                        ms_get_pos, NULL, NULL, GINT_TO_POINTER(1));
+                        ms_get_pos, ms_set_pos, NULL, GINT_TO_POINTER(1));
+    object_property_add(OBJECT(d), "steps-ab", "int", &int_type_info,
+                        ms_get_steps, NULL, NULL, GINT_TO_POINTER(0));
+    object_property_add(OBJECT(d), "steps-cd", "int", &int_type_info,
+                        ms_get_steps, NULL, NULL, GINT_TO_POINTER(1));
+    object_property_add(OBJECT(d), "ircut", "int", &int_type_info,
+                        ms_get_ircut, NULL, NULL, NULL);
     object_property_add(OBJECT(d), "stalls-ab", "uint64", &uint64_type_info,
                         ms_get_stalls, NULL, NULL, GINT_TO_POINTER(0));
     object_property_add(OBJECT(d), "stalls-cd", "uint64", &uint64_type_info,
@@ -384,6 +499,9 @@ static void ms_reset_hold(Object *obj, ResetType type)
     s->vd = true;
     s->pos[0] = s->pos[1] = 0;
     s->stalls[0] = s->stalls[1] = 0;
+    for (int ch = 0; ch < 2; ch++) {
+        ms_pi_update(s, ch);
+    }
 }
 
 static const Property ms_props[] = {
@@ -394,6 +512,15 @@ static const Property ms_props[] = {
     DEFINE_PROP_UINT32("oscin", Ms419xxState, oscin, 27000000),
     DEFINE_PROP_INT32("range", Ms419xxState, range, 0),
     DEFINE_PROP_BOOL("lsb-first", Ms419xxState, lsb_first, true),
+    DEFINE_PROP_STRING("variant", Ms419xxState, variant),
+    DEFINE_PROP_BOOL("out-lead", Ms419xxState, out_lead, false),
+    DEFINE_PROP_BOOL("pi-led", Ms419xxState, pi_led, true),
+    DEFINE_PROP_INT32("pi-ab-pin", Ms419xxState, pi_pin[0], -1),
+    DEFINE_PROP_INT32("pi-cd-pin", Ms419xxState, pi_pin[1], -1),
+    DEFINE_PROP_INT32("pi-ab-pos", Ms419xxState, pi_pos[0], 0),
+    DEFINE_PROP_INT32("pi-cd-pos", Ms419xxState, pi_pos[1], 0),
+    DEFINE_PROP_UINT32("pi-ab-level", Ms419xxState, pi_level[0], 0),
+    DEFINE_PROP_UINT32("pi-cd-level", Ms419xxState, pi_level[1], 0),
 };
 
 static const VMStateDescription vmstate_ms_move = {

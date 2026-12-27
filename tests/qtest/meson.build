@@ -225,7 +225,7 @@ qtests_mipsel = qtests_mips + \
     'ingenic-aw87559-test',
     'ingenic-aic-burst-test',
     'ingenic-hash-test', 'ingenic-rsa-test',
-    'ingenic-dtrng-test', 'ingenic-gpio-i2c-test', 'ingenic-gpio-stepper-test', 'ingenic-i2c-periph-test', 'ingenic-motor-chips-test', 'ingenic-sslv-test',
+    'ingenic-dtrng-test', 'ingenic-gpio-i2c-test', 'ingenic-gpio-spi-test', 'ingenic-gpio-stepper-test', 'ingenic-i2c-periph-test', 'ingenic-motor-chips-test', 'ingenic-sslv-test',
     'ingenic-t40-nor-test', 'ingenic-t40-cpu1-test', 'ingenic-uart-smp-test', 'ingenic-isp-smp-test',
     'ingenic-isp-late-test', 'ingenic-t20-pass-test',
     'ingenic-t30-frame-test',
