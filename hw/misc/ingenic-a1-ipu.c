@@ -32,9 +32,9 @@
  * bits 4 and 5 the scaler, bits 31:16 the length of the rest) followed by
  * the next descriptor's address (0xffffffff for none) and the scaler tables
  * of the vertical and of the horizontal direction (in that order, measured),
- * then a list of register writes: a word of count << 16 | register offset and that many values. The write of 1 to
- * 0x1010 that ends the list runs the job. The chain's end raises the IRQ
- * with STATUS bit 0.
+ * then a list of register writes: a word of count << 16 | register offset
+ * and that many values. The write of 1 to 0x1010 that ends the list runs
+ * the job. The chain's end raises the IRQ with STATUS bit 0.
  * A chain that comes back to a descriptor of its own never ends: the block
  * stays busy until +0x40 resets it.
  *
