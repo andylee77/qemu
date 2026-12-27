@@ -2665,17 +2665,29 @@ modelled and how to drive it from the monitor:
 | button (the shell scripts', low = pressed) | PC12 (GPIO 76) | `qom-set /machine/soc/gpio in-pc 0xffffefff` |
 | PIR | MCU, analog (`pir-adc`, 12 bits) and digital | `qom-set /machine/peripheral/mcu pir-adc 3500`, `pir true` |
 | battery | CW2015 | `qom-set /machine/peripheral/gauge voltage-mv 3600`, MCU `battery-alert`, `usb-power`, `charge-stat` |
-| light | SADC | `qom-set /machine/soc/sadc aux0 300` |
+| light (CdS), the app's day/night | SADC channel 0, a low reading is dark | `qom-set /machine/soc/sadc aux0 20`: at or under 26 the app turns the IR LED (PB17) on and pulses the IR cut on PC8, from 28 up it pulses PC9 and leaves the LED off |
 | status LEDs | PB8 blinking, PB9 solid then off during boot | `xp /1xw 0x10010100`, bits 8 and 9 |
 | Wi-Fi power, red LED, PIR power | MCU outputs | `qom-get /machine/peripheral/mcu out-wifi` (`out-red-led`, `out-pir`) |
 
 The stock app joins its Wi-Fi network with the dongle's own supplicant
-(`sup_wpa`, a pairwise master key set with WLC_SET_WSEC_PMK, then
-WLC_SET_SSID), which the BCM43438 model does not answer: the join fails, the
-app sees no network and goes to sleep a few seconds after it starts,
-cutting its own power through the MCU, as a battery camera does. The MCU's
-alarm wakes it again and the machine is reset, so a run is a series of
-short boots.
+(`sup_wpa`, a key in a `wsec_pmk_t`, then the SSID), which the BCM43438 model
+answers: the camera associates, the handshake runs in the model, and the
+camera takes its static address. The `ssid` and `psk` of the device are the
+network the camera was paired to, in the boot environment the SPL hands the
+kernel (the `[DUAL]` section of the tag partition), so a run with a flash
+of someone's camera needs those two, which the flash itself holds: read
+them from it for your own, never publish them.
+
+Then the camera looks for its base station at 192.168.200.1 (a user-mode
+network with `net=192.168.200.0/24,host=192.168.200.1` reaches the host's
+loopback there): TCP 11111 gets `{"associate_wifi_report": "<ssid>"}` and
+answers `{"associate_wifi_confirm": ..., "wifi_reassociate": 0}`; TCP 9109
+gets "done"; TCP 9090 gets a frame, `01 10 00 00`, a length, and
+`<ip>, <mac>`, whose answer is not known; UDP 9998 gets 64-byte ZLink
+handshakes, which the camera waits on for 8 s. Without the ZLink server it
+sleeps ("zlink connect timeout"), cuts its power through the MCU and the
+MCU's alarm wakes it in under a minute: a run is a series of short boots, as
+a battery camera without its base station does.
 
 ## Timing
 
