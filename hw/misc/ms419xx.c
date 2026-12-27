@@ -98,6 +98,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(Ms419xxState, MS419XX)
 typedef struct Ms419xxMove {
     QEMUTimer *timer;       /* the move's end */
     QEMUTimer *wait;        /* the start point waits' end */
+    QEMUTimer *pi;          /* the rotor's crossing of the home sensor */
     int64_t start_ns;
     int64_t unit_ns;
     int32_t units;
@@ -226,6 +227,36 @@ static void ms_progress(Ms419xxState *s, int ch, bool over)
     ms_apply(s, ch, n);
 }
 
+/*
+ * Where the rotor passes the home sensor's place on this move, as a timer:
+ * the pad reads the other level from then on, however late the move's
+ * progress is taken
+ */
+static void ms_pi_arm(Ms419xxState *s, int ch)
+{
+    Ms419xxMove *m = &s->mv[ch];
+    int64_t pos = s->pos[ch], stop = ms_range(s, ch), at = s->pi_pos[ch], k;
+
+    timer_del(m->pi);
+    if (!s->pi_pull[ch] || !m->active) {
+        return;
+    }
+    if (m->dir > 0) {
+        k = at - pos;
+        if (k <= 0 || (stop > 0 && pos + k > stop)) {
+            return;
+        }
+    } else {
+        k = pos - at + 1;
+        if (k <= 0 || pos - k < 0) {
+            return;
+        }
+    }
+    if (m->done + k <= m->units) {
+        timer_mod(m->pi, m->start_ns + (m->done + k) * m->unit_ns);
+    }
+}
+
 static void ms_begin(Ms419xxState *s, int ch)
 {
     Ms419xxMove *m = &s->mv[ch];
@@ -248,6 +279,7 @@ static void ms_begin(Ms419xxState *s, int ch)
     m->unit_ns = MAX(muldiv64(3ull * intct, NANOSECONDS_PER_SECOND,
                               s->oscin), 1);
     timer_mod(m->timer, m->start_ns + m->unit_ns * m->units);
+    ms_pi_arm(s, ch);
 }
 
 static void ms_move_done(Ms419xxState *s, int ch)
@@ -255,7 +287,25 @@ static void ms_move_done(Ms419xxState *s, int ch)
     if (s->mv[ch].active) {
         ms_progress(s, ch, true);
         s->mv[ch].active = false;
+        timer_del(s->mv[ch].pi);
     }
+}
+
+static void ms_cross(Ms419xxState *s, int ch)
+{
+    if (s->mv[ch].active) {
+        ms_progress(s, ch, false);
+    }
+}
+
+static void ms_cross0(void *opaque)
+{
+    ms_cross(opaque, 0);
+}
+
+static void ms_cross1(void *opaque)
+{
+    ms_cross(opaque, 1);
 }
 
 static void ms_done0(void *opaque)
@@ -291,6 +341,7 @@ static void ms_vd_edge(Ms419xxState *s)
         if (m->active) {
             /* what has not run by this edge is cancelled */
             timer_del(m->timer);
+            timer_del(m->pi);
             ms_progress(s, ch, false);
             m->active = false;
         }
@@ -314,6 +365,7 @@ static void ms_reset_regs(Ms419xxState *s)
     for (int ch = 0; ch < 2; ch++) {
         timer_del(s->mv[ch].timer);
         timer_del(s->mv[ch].wait);
+        timer_del(s->mv[ch].pi);
         s->due[ch] = 0;
         s->mv[ch].active = false;
     }
@@ -504,6 +556,8 @@ static void ms_realize(SSIPeripheral *dev, Error **errp)
     s->mv[1].timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ms_done1, s);
     s->mv[0].wait = timer_new_ns(QEMU_CLOCK_VIRTUAL, ms_start0, s);
     s->mv[1].wait = timer_new_ns(QEMU_CLOCK_VIRTUAL, ms_start1, s);
+    s->mv[0].pi = timer_new_ns(QEMU_CLOCK_VIRTUAL, ms_cross0, s);
+    s->mv[1].pi = timer_new_ns(QEMU_CLOCK_VIRTUAL, ms_cross1, s);
     for (int ch = 0; ch < 2; ch++) {
         if (s->pi_pin[ch] >= 0) {
             s->pi_pull[ch] = qdev_get_gpio_in_named(s->gpio, "pull",
@@ -578,7 +632,7 @@ static const VMStateDescription vmstate_ms_move = {
     },
 };
 
-/* A snapshot of a release without the deadline */
+/* A snapshot of a release without the fields: the deadline, the crossing */
 static int ms_post_load(void *opaque, int version_id)
 {
     Ms419xxState *s = opaque;
@@ -589,6 +643,7 @@ static int ms_post_load(void *opaque, int version_id)
         if (!s->due[ch] && timer_pending(m->wait)) {
             s->due[ch] = timer_expire_time_ns(m->wait);
         }
+        ms_pi_arm(s, ch);
     }
     return 0;
 }

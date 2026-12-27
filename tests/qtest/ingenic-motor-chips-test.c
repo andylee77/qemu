@@ -900,6 +900,12 @@ static void test_ms32006_address(void)
     qtest_quit(qts);
 }
 
+/* The pad of the MS41929 test's home sensor */
+static int pad(QTestState *qts, int pin)
+{
+    return !!(qtest_readl(qts, PORT(pin)) & BIT_OF(pin));
+}
+
 #define MS_UNIT_NS      28444   /* 3 * INTCT 256 / 27 MHz */
 #define MS_WAIT_NS      606814  /* (DT1 1 + DT2 1) * 8192 / 27 MHz */
 
@@ -964,6 +970,44 @@ static void test_ms419xx_stop(void)
     qtest_clock_step(qts, 10 * MS);
     g_assert_cmpint(prop(qts, "ms", "position-ab"), ==, 0);
     g_assert_cmpint(prop(qts, "ms", "stalls-ab"), ==, 2);
+    qtest_quit(qts);
+}
+
+/* The home sensor's pad changes where the rotor passes the switch */
+static void test_ms419xx_crossing(void)
+{
+    QTestState *qts = ms_timing_start("range=640,pi-ab-pin=54,pi-ab-pos=128,"
+                                      "pi-ab-level=1");
+    QDict *r;
+
+    qtest_writel(qts, PORT(54) + MSK + 4, BIT_OF(54));
+    qtest_writel(qts, PORT(54) + PAT1 + 4, BIT_OF(54));
+    /* the sensor's LED on */
+    ms_write(qts, 0x24, 0x3c08);
+    r = qtest_qmp(qts, "{'execute': 'qom-set', 'arguments': {'path': "
+                  "'/machine/peripheral/ms', 'property': 'position-ab', "
+                  "'value': 100}}");
+    qobject_unref(r);
+    g_assert_cmpint(pad(qts, 54), ==, 1);
+    gpio_out(qts, VD, 1);
+    /* 28 units to the switch (the pad is high below it) */
+    qtest_clock_step(qts, MS_WAIT_NS + 27 * MS_UNIT_NS + MS_UNIT_NS / 2);
+    g_assert_cmpint(pad(qts, 54), ==, 1);
+    qtest_clock_step(qts, MS_UNIT_NS);
+    g_assert_cmpint(pad(qts, 54), ==, 0);
+    /* the move is not over, nor is its position taken yet */
+    g_assert_cmpint(prop(qts, "ms", "position-ab"), >, 100);
+    g_assert_cmpint(prop(qts, "ms", "position-ab"), <, 164);
+    qtest_clock_step(qts, 10 * MS);
+    g_assert_cmpint(prop(qts, "ms", "position-ab"), ==, 164);
+    /* and back down: 37 units to the first below it */
+    ms_write(qts, 0x24, 0x3d08);
+    gpio_out(qts, VD, 0);
+    gpio_out(qts, VD, 1);
+    qtest_clock_step(qts, MS_WAIT_NS + 36 * MS_UNIT_NS + MS_UNIT_NS / 2);
+    g_assert_cmpint(pad(qts, 54), ==, 0);
+    qtest_clock_step(qts, MS_UNIT_NS);
+    g_assert_cmpint(pad(qts, 54), ==, 1);
     qtest_quit(qts);
 }
 
@@ -1044,6 +1088,7 @@ int main(int argc, char **argv)
     qtest_add_func("motor-chips/ms419xx-cs-pin", test_ms419xx_cs_pin);
     qtest_add_func("motor-chips/ms419xx-deadline", test_ms419xx_deadline);
     qtest_add_func("motor-chips/ms419xx-stop", test_ms419xx_stop);
+    qtest_add_func("motor-chips/ms419xx-crossing", test_ms419xx_crossing);
     qtest_add_data_func("motor-chips/ms419xx-migrate-wait", &(int){ 0 },
                         test_ms419xx_migrate);
     qtest_add_data_func("motor-chips/ms419xx-migrate-move", &(int){ 1 },
