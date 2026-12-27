@@ -512,6 +512,7 @@ jobs:
               emconfigure /src/configure --cpu=wasm64 --static \
                 --target-list=${{ env.TARGET }} \
                 --disable-docs --disable-tools --disable-plugins \
+                --disable-sdl \
                 --disable-werror
               ninja qemu-system-mipsel.js'
 
