@@ -150,6 +150,17 @@ static void test_mdio(const void *data)
     qtest_quit(qts);
 }
 
+/* phy-id: an RTL8201F's 0x001cc816 in registers 2 and 3 */
+static void test_mdio_phy_id(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-t31 -nic none "
+                                 "-global ingenic-gmac.phy-id=0x001cc816");
+
+    g_assert_cmphex(mdio_read(qts, 2), ==, 0x001c);
+    g_assert_cmphex(mdio_read(qts, MII_PHYSID2), ==, 0xc816);
+    qtest_quit(qts);
+}
+
 static void test_mdio_hold(void)
 {
     QTestState *qts = qtest_init("-machine ingenic-t23 "
@@ -1544,6 +1555,7 @@ int main(int argc, char **argv)
     qtest_add_data_func("ingenic-gmac/mdio/phy", "", test_mdio);
     qtest_add_data_func("ingenic-gmac/mdio/no-phy", NULL, test_mdio);
     qtest_add_func("ingenic-gmac/mdio/hold", test_mdio_hold);
+    qtest_add_func("ingenic-gmac/mdio/phy-id", test_mdio_phy_id);
     qtest_add_func("ingenic-gmac/swr", test_swr);
     qtest_add_func("ingenic-gmac/regs", test_regs);
     qtest_add_func("ingenic-gmac/regs/t40", test_regs_t40);
