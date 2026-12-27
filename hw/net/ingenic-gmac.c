@@ -1459,8 +1459,8 @@ static void ingenic_gmac_phy_reset(IngenicGmacState *s)
                              MII_BMSR_10T_FD | MII_BMSR_10T_HD |
                              MII_BMSR_AN_COMP | MII_BMSR_AUTONEG |
                              MII_BMSR_LINK_ST | MII_BMSR_MFPS;
-    s->phy_regs[MII_PHYID1] = 0x0000;
-    s->phy_regs[MII_PHYID2] = 0x0128;
+    s->phy_regs[MII_PHYID1] = s->phy_id >> 16;
+    s->phy_regs[MII_PHYID2] = s->phy_id & 0xffff;
     s->phy_regs[MII_ANAR] = MII_ANAR_TXFD | MII_ANAR_TX |
                              MII_ANAR_10FD | MII_ANAR_10 | MII_ANAR_CSMACD;
     s->phy_regs[MII_ANLPAR] = MII_ANLPAR_ACK | MII_ANLPAR_TXFD |
@@ -1570,6 +1570,7 @@ static const VMStateDescription vmstate_ingenic_gmac = {
 static const Property ingenic_gmac_props[] = {
     DEFINE_NIC_PROPERTIES(IngenicGmacState, conf),
     DEFINE_PROP_BOOL("phy", IngenicGmacState, has_phy, true),
+    DEFINE_PROP_UINT32("phy-id", IngenicGmacState, phy_id, 0x00000128),
     DEFINE_PROP_BOOL("mdio-hold", IngenicGmacState, mdio_hold, false),
     DEFINE_PROP_BOOL("ephy", IngenicGmacState, ephy, false),
     DEFINE_PROP_BOOL("intf-cpm", IngenicGmacState, intf_cpm, false),

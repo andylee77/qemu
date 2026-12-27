@@ -33,6 +33,7 @@ struct IngenicGmacState {
     qemu_irq irq;
     qemu_irq speed_100;         /* MAC_CONFIG.FES */
     bool has_phy;               /* a PHY at MDIO address 0 */
+    uint32_t phy_id;            /* its ID registers 2 and 3 */
     bool mdio_hold;             /* no pull-up: the bus keeps its last bit */
     uint32_t hw_feature;        /* DMA_HW_FEATURE, as the SoC's MAC reads it */
     bool intf_cpm;              /* ACTPHYIF follows the CPM's MACPHYC INTF */
