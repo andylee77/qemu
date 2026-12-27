@@ -256,10 +256,15 @@ bool sysbus_realize_and_unref(SysBusDevice *dev, Error **errp)
 #ifdef CONFIG_HMP
 static void sysbus_dev_print(MonitorHMP *hmp, DeviceState *dev, int indent)
 {
-    SysBusDevice *s = SYS_BUS_DEVICE(dev);
+    SysBusDevice *s;
     hwaddr size;
     int i;
 
+    /* a plain device on the system bus has no regions to print */
+    if (!object_dynamic_cast(OBJECT(dev), TYPE_SYS_BUS_DEVICE)) {
+        return;
+    }
+    s = SYS_BUS_DEVICE(dev);
     for (i = 0; i < s->num_mmio; i++) {
         size = memory_region_size(s->mmio[i].memory);
         monitor_hmp_printf(hmp, "%*smmio " HWADDR_FMT_plx "/" HWADDR_FMT_plx "\n",

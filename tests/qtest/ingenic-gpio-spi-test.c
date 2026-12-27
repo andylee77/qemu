@@ -239,6 +239,8 @@ static void test_home(void)
     vd_pulse(qts);
     g_assert_cmpint(prop(qts, "ms", "position-cd"), ==, 128);
     g_assert_cmpint(prop(qts, "ms", "steps-cd"), ==, 16);
+    /* info qtree printed every device on the system bus as a sysbus device */
+    g_free(qtest_hmp(qts, "info qtree"));
     g_assert_cmpint(pin_get(qts, ZOOMPI), ==, 1);
     g_assert_cmpint(pin_get(qts, FOCUSPI), ==, 1);
     /* and back by half a flag's width: the sensor flips at the edge */
