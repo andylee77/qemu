@@ -1208,14 +1208,13 @@ struct ImageSensorModel {
     const ImageSensorLineTime *line_time;
     ImageSensorBayer bayer;     /* the drivers' mbus_code, unflipped */
     uint8_t drv_bayer;          /* +1: what the driver says, if not that */
+    uint8_t alt_bayer;          /* +1: a second order the driver says */
     /*
      * The media bus code the drivers give for the flip registers' values;
      * one row for each driver that differs
      */
     const ImageSensorFlipRow *flip;
     unsigned nflip;
-    bool flip_unknown;          /* its code moves with something the model */
-                                /* does not see */
 };
 
 #include "image-sensor-line.c.inc"
@@ -1382,14 +1381,14 @@ static const ImageSensorModel image_sensor_models[] = {
       .bayer = IMAGE_SENSOR_GRBG },
     /*
      * gc5603 answers as gc5613 does; GRBG as the T31, T40 and T41 drivers
-     * give it, BGGR the T32's
+     * give it, the T41's BGGR in its 2960x1666 and 40 fps modes, which the
+     * model does not tell: both count, and the T32's BGGR
      */
     { "gc5603",  0x31, 2, 0,     { { 0x03f0, 0x56 }, { 0x03f1, 0x03 } },
       .wdr = &image_sensor_gc_wdr,
       .t41 = { 1750, 30 },
       .line_time = &image_sensor_gc5603_line,
-      .bayer = IMAGE_SENSOR_GRBG,
-      .flip_unknown = true },
+      .bayer = IMAGE_SENSOR_GRBG, .alt_bayer = IMAGE_SENSOR_BGGR + 1 },
     /*
      * 0x3008 reads its reset value, as an imx307 does: older sinfo tables
      * see one
@@ -4057,6 +4056,9 @@ static unsigned image_sensor_driver_orders(const ImageSensorState *s)
     if (!orders) {
         orders = BIT(!s->bayer_name && m->drv_bayer ? m->drv_bayer - 1 :
                      s->bayer);
+        if (!s->bayer_name && m->alt_bayer) {
+            orders |= BIT(m->alt_bayer - 1);
+        }
     }
     return orders;
 }
@@ -4071,11 +4073,6 @@ ImageSensorBayer image_sensor_driver_bayer(const ImageSensorState *s)
 bool image_sensor_driver_says(const ImageSensorState *s, ImageSensorBayer order)
 {
     return image_sensor_driver_orders(s) & BIT(order);
-}
-
-bool image_sensor_flip_known(const ImageSensorState *s)
-{
-    return !s->model->flip_unknown;
 }
 
 void image_sensor_set_demosaic(ImageSensorState *s, int order)

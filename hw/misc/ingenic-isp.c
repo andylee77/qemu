@@ -6239,13 +6239,6 @@ static void isp_bayer_write(IngenicIspState *s, uint32_t v)
         qemu_log_mask(LOG_UNIMP, "ingenic-isp: Bayer order code %u has no "
                       "effect\n", code);
     }
-    /*
-     * A part whose code moves with something the model does not see (its
-     * mode) can only be told by the order changing as frames run
-     */
-    if (s->bayer_set && s->vic_running && code != s->bayer_code) {
-        s->bayer_flip = true;
-    }
     s->bayer_set = true;
     s->bayer_code = code;
 }
@@ -6253,9 +6246,7 @@ static void isp_bayer_write(IngenicIspState *s, uint32_t v)
 /*
  * The order the core demosaics @sensor's frames of VIC @vn in, or -1: the
  * sensor's own, while the guest has not written its order or writes the one
- * its sensor's driver says for the flip registers as they stand. A part
- * whose driver's code the model cannot follow (flip_unknown) is also left
- * alone once the order has changed while streaming.
+ * its sensor's driver says for the flip registers as they stand.
  */
 static int isp_bayer_order(IngenicIspState *s, const ImageSensorState *sensor,
                            unsigned vn)
@@ -6263,8 +6254,7 @@ static int isp_bayer_order(IngenicIspState *s, const ImageSensorState *sensor,
     const IngenicIspLayout *l = isp_layout(s);
     uint32_t code;
 
-    if (!l->bayer_reg || vn || !s->bayer_set ||
-        (s->bayer_flip && !image_sensor_flip_known(sensor))) {
+    if (!l->bayer_reg || vn || !s->bayer_set) {
         return -1;
     }
     code = R(l->bayer_reg) & 0x1f;
@@ -16741,7 +16731,6 @@ static void ingenic_isp_reset_hold(Object *obj, ResetType type)
 
     isp_quiesce(s);
     s->bayer_set = false;
-    s->bayer_flip = false;
     s->bayer_code = 0;
     s->due = 0;
     for (unsigned v = 0; v < INGENIC_ISP_VICS; v++) {
@@ -17812,7 +17801,6 @@ static const VMStateDescription vmstate_ingenic_isp_bayer_sub = {
     .needed = isp_bayer_needed,
     .fields = (const VMStateField[]) {
         VMSTATE_BOOL(bayer_set, IngenicIspState),
-        VMSTATE_BOOL(bayer_flip, IngenicIspState),
         VMSTATE_UINT8(bayer_code, IngenicIspState),
         VMSTATE_END_OF_LIST()
     }

@@ -476,9 +476,9 @@ static void test_flip(const void *data)
 }
 
 /*
- * A part whose code goes with its mode (a gc5603's): the model cannot tell
- * what its driver says, so an order that changes as frames run is taken for
- * the driver's own doing and does not show
+ * A part whose code goes with its mode (a gc5603's): both orders its
+ * driver says count, started in either or changed as frames run; another
+ * shows
  */
 static void test_unknown(void)
 {
@@ -489,6 +489,12 @@ static void test_unknown(void)
     run_with(&t31, &o, 2, NONE, 1, got, NULL, NULL);
     g_assert_cmpint(same(ref, got), ==, 0);
     run_with(&t31, &o, 1, NONE, NONE, got, NULL, NULL);
+    g_assert_cmpint(same(ref, got), ==, 0);
+    run_with(&t31, &o, 2, NONE, NONE, got, NULL, NULL);
+    g_assert_cmpint(same(ref, got), ==, 0);
+    run_with(&t31, &o, 0, NONE, NONE, got, NULL, NULL);
+    g_assert_cmpint(same(ref, got), !=, 0);
+    run_with(&t31, &o, 2, NONE, 3, got, NULL, NULL);
     g_assert_cmpint(same(ref, got), !=, 0);
     g_free(ref);
     g_free(got);

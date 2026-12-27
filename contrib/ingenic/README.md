@@ -1081,9 +1081,9 @@ os03b10, cv2003, cv8001) it follows the flip registers the guest has
 written, as the drivers' set_vflip say, the 3.10 and 4.4 ones both where
 they differ, so a sensor flipped before streaming or as it runs keeps its
 colours and an order written as frames run shows, as it does on silicon.
-The gc5603's code also goes with its mode, which the model does not tell:
-there an order that changes as frames run is taken for the driver's own
-doing. The T21, T30, T32, T33, T40 and A1 do not use the register, as
+The gc5603's code also goes with its mode (GRBG, but BGGR in the T41's
+2960x1666 and 40 fps modes), which the model does not tell: both count as
+what its driver says. The T21, T30, T32, T33, T40 and A1 do not use the register, as
 the T10's and T20's 0x80018 only describes the sensor
 (`ingenic-isp-bayer-test`).
 

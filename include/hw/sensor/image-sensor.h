@@ -330,12 +330,6 @@ bool image_sensor_driver_says(const ImageSensorState *s,
                               ImageSensorBayer order);
 
 /*
- * Whether the model knows what its drivers' code follows: false for a part
- * whose code also goes with its mode
- */
-bool image_sensor_flip_known(const ImageSensorState *s);
-
-/*
  * The ISP demosaics @s's frames in @order (-1: the sensor's own): its
  * pictures are what a demosaic in that order makes of the raw frame, which
  * stays the sensor's
