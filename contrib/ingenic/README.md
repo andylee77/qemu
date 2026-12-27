@@ -2683,14 +2683,13 @@ them from it for your own, never publish them.
 
 Then the camera looks for its base station at 192.168.200.1 (a user-mode
 network with `net=192.168.200.0/24,host=192.168.200.1` reaches the host's
-loopback there): TCP 11111 gets `{"associate_wifi_report": "<ssid>"}` and
-answers `{"associate_wifi_confirm": ..., "wifi_reassociate": 0}`; TCP 9109
-gets "done"; TCP 9090 gets a frame, `01 10 00 00`, a length, and
-`<ip>, <mac>`, whose answer is not known; UDP 9998 gets 64-byte ZLink
-handshakes, which the camera waits on for 8 s. Without the ZLink server it
-sleeps ("zlink connect timeout"), cuts its power through the MCU and the
-MCU's alarm wakes it in under a minute: a run is a series of short boots, as
-a battery camera without its base station does.
+loopback there, or a `tap` backend puts it on the station's segment). It talks
+to the station's own software: a bind exchange on TCP 11111, 9109 and 9090,
+then a ZLink session on UDP 9998. Without that software it sleeps ("zlink
+connect timeout"), cuts its power through the MCU and the MCU's alarm wakes it
+in under a minute: a run is a series of short boots, as a battery camera
+without its base station does. The station's software is needed to keep it
+awake, and is not part of this tree.
 
 ## Timing
 
