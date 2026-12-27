@@ -66,10 +66,20 @@ typedef struct StreamCtx {
     uint64_t used;
     bool slices;        /* fed by slices alone: sl is its view of the stream */
     SliceState sl;
+    uint64_t cost;      /* pixels its decoder may hold, see ctx_budget() */
 } StreamCtx;
 
 #define MAX_STREAMS     32
 #define LOOKBACK        8192
+/*
+ * What all the decoders together may hold: pictures of a decoder's size, as
+ * many as its table and the output queue can name. Sixteen 1920x1088
+ * streams and two 3840x2160 ones are 900M, a 4096x4096 one 302M.
+ */
+#define CTX_PICS        SLICE_PICS
+#define CTX_BUDGET      (1ull << 30)
+/* the parameter sets of any real stream are under 2 KiB */
+#define PS_MAX          (16 * KiB)
 
 struct Vc8000dCodec {
     IngenicA1Vc8000dState *s;
@@ -107,6 +117,54 @@ static void slice_ctx_free(StreamCtx *x)
     if (x->slices) {
         slice_state_clear(&x->sl);
         x->slices = false;
+    }
+}
+
+/* The decoder of x forgotten: what it has made stays in guest memory */
+static void ctx_drop(StreamCtx *x)
+{
+#ifdef CONFIG_INGENIC_VDEC_AVCODEC
+    vc8000d_avc_close(x->avc);
+    x->avc = NULL;
+#endif
+    slice_ctx_free(x);
+    for (unsigned i = 0; i < 3; i++) {
+        if (x->ps[i]) {
+            g_byte_array_free(x->ps[i], true);
+            x->ps[i] = NULL;
+        }
+    }
+    x->cost = 0;
+    x->used = 0;
+}
+
+/*
+ * x is to decode w x h pictures: the least recently used of the others go
+ * until all fit. None is in a job, as the one in flight is the only one
+ * that could use one and jobs are planned with none in flight.
+ */
+static void ctx_budget(Vc8000dCodec *c, StreamCtx *x, unsigned w, unsigned h)
+{
+    uint64_t total;
+
+    x->cost = (uint64_t)w * h * CTX_PICS;
+    for (;;) {
+        StreamCtx *old = NULL;
+        unsigned i;
+
+        total = 0;
+        for (i = 0; i < MAX_STREAMS; i++) {
+            StreamCtx *y = &c->ctx[i];
+
+            total += y->cost;
+            if (y != x && y->cost && (!old || y->used < old->used)) {
+                old = y;
+            }
+        }
+        if (total <= CTX_BUDGET || !old) {
+            return;
+        }
+        ctx_drop(old);
     }
 }
 
@@ -358,7 +416,7 @@ static void learn_params(Vc8000dCodec *c, StreamCtx *x, const NalKind *k,
     while (nal_next(b, back, cur, &n)) {
         int p = n.data + k->hdr <= n.end ? k->param(k->type(b + n.data)) : -1;
 
-        if (p >= 0) {
+        if (p >= 0 && n.end - n.data <= PS_MAX) {
             g_byte_array_set_size(x->ps[p], 0);
             put_nal(x->ps[p], b, &n);
         }
@@ -662,7 +720,7 @@ static Vc8000dJob *picture_job(Vc8000dCodec *c, bool hevc)
         type = k->type(b + n.data);
         p = k->param(type);
         trace_ingenic_a1_vc8000d_nal(type, n.start, n.data, n.end);
-        if (p >= 0) {
+        if (p >= 0 && n.end - n.data <= PS_MAX) {
             g_byte_array_set_size(x->ps[p], 0);
             put_nal(x->ps[p], b, &n);
         }
@@ -723,6 +781,9 @@ static Vc8000dJob *picture_job(Vc8000dCodec *c, bool hevc)
     j->w = w;
     j->h = h;
     j->nslices = nslices;
+    if (nslices) {
+        ctx_budget(c, x, w, h);
+    }
     j->end = end;
     if (nslices) {
         j->pp = vc8000d_pp_plan(s, w, h);

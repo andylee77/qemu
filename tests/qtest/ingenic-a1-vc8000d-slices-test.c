@@ -570,6 +570,49 @@ static void test_empty_picture(void)
     qtest_quit(qts);
 }
 
+/* What the host holds for the decoders of 4096x4096 pictures is bounded */
+static long rss_kb(QTestState *qts)
+{
+    g_autofree char *path = g_strdup_printf("/proc/%d/status", qtest_pid(qts));
+    g_autofree char *buf = NULL;
+    const char *p;
+
+    if (!g_file_get_contents(path, &buf, NULL, NULL)) {
+        return -1;
+    }
+    p = strstr(buf, "VmRSS:");
+    return p ? atol(p + 6) : -1;
+}
+
+static void test_decoder_memory(void)
+{
+    QTestState *qts;
+    Strm s;
+    long rss;
+
+    if (!have_avcodec()) {
+        return;
+    }
+    qts = qtest_init("-machine ingenic-a1 -m 1024");
+    dec_setup(qts);
+    strm_init(&s, &clips[0], 0, false);
+    /* 40 pictures of their own, none of them a reference of another */
+    for (unsigned i = 0; i < 40; i++) {
+        job_regs(qts, &s, 0, 0);
+        wreg(qts, 20, (4096 / 4) << 16 | 4096 / 4);
+        wreg(qts, 4, (4096 / 8) << 19 | (4096 / 8) << 6 | 1);
+        wreg(qts, 65, RAM + 0x10000000 + i * 0x1000);
+        wreg(qts, 99, RAM + 0x10800000 + i * 0x1000);
+        qtest_writel(qts, DEC + 4, 1);
+        qtest_clock_step(qts, 1000000000);
+        qtest_writel(qts, DEC + 4, 0);
+    }
+    rss = rss_kb(qts);
+    /* 32 decoders of that size held 1.4 GB */
+    g_assert_cmpint(rss, <, 1000 * 1024);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -617,5 +660,7 @@ int main(int argc, char **argv)
                    test_sps_zeros);
     qtest_add_func("ingenic-a1-vc8000d-slices/hevc/empty-picture",
                    test_empty_picture);
+    qtest_add_func("ingenic-a1-vc8000d-slices/h264/memory",
+                   test_decoder_memory);
     return g_test_run();
 }
