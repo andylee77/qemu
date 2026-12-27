@@ -2097,6 +2097,63 @@ device tree must leave it free: a `spidev` child there takes the chip
 select first (thingino's `qemu_t32nq` and `qemu_t41nq` images leave it
 free).
 
+`ms419xx` takes a `variant`: `ms41929` (the default) is the two-motor part
+above; `ms41939` follows RuiMeng's MS41939 sheet (V2.7, 2024.07.04): one
+stepper, the beta motor (C and D, registers 0x27 to 0x2a), the 0x0b, 0x20,
+0x21 and 0x2c of the larger part, and no 0x22 to 0x25 (a write is dropped
+and a read gives 0, motor AB never moves). The IR-cut bridge is register
+0x2c as written (`ircut`). The MS41908 of Panasonic's AN41908A (what the
+Vanhua Z55D's lens driver is named after) has no sheet in the tree: the
+part on that board is an MS41929, and the driver's writes that the
+MS41929 sheet lacks (the iris registers from 0x00, written only when the
+lens table has an iris) are dropped.
+
+| Property | Meaning |
+|---|---|
+| `range-ab`, `range-cd` | a stop of one motor, in 256ths of a cycle (-1: `range`) |
+| `pi-ab-pin`, `pi-cd-pin` | a home sensor on this pad of the SoC's GPIO controller |
+| `pi-ab-pos`, `pi-cd-pos`, `pi-ab-level`, `pi-cd-level` | the pad reads `pi-*-level` while the motor is below `pi-*-pos`, the other level from there up |
+| `pi-led` | the sensor reads its upper level while D11 (LEDB, the photo interrupter's LED) of the motor's drive register is clear: assumed, the sheets give the bit its name only |
+| `steps-ab`, `steps-cd` | the positions in PSUM units (8 of the 256ths) |
+| `position-ab`, `position-cd` | read, and `qom-set` to put a lens away from its stop |
+| `out-lead` | a read's first data byte is the low byte of the register already for the command byte's exchange, for `ingenic-gpio-spi` |
+
+`ingenic-gpio-spi` is a bit-banged SPI bus on pads of the GPIO controller,
+the counterpart of `ingenic-gpio-i2c`, for a driver that wiggles plain GPIOs:
+
+| Property | Meaning |
+|---|---|
+| `clk`, `mosi` | the GPIO numbers |
+| `miso`, `cs` | the same, or left out; MISO is driven only while the chip is selected |
+| `mode` | SPI mode 0 to 3 (CPOL << 1 \| CPHA), 0 by default |
+| `cs-high` | chip select is active high (default low) |
+| `cs-invert` | the devices get the opposite of the pad's level |
+| `lsb-first` | bytes are assembled LSB first (default MSB first) |
+| `id` | the bus's name for `bus=`; `gpio-spi<clk>` without one |
+
+A byte is exchanged when its eighth bit is in and the reply is shifted out
+from the next bit, one on each sampling edge. For the lens drivers' chips,
+which put D0 on SOUT while the last command bit is clocked, that is right
+with `out-lead=on`.
+
+A Vanhua Z55D (T31X, GC4653, a zoom lens on an MS41929; the stock firmware's
+`ants_spi_ms41908` takes its pads as `PIN_* = pad * 100`: CLK PB29, MOSI
+PB27, MISO PB28, CS PB30, VD_FZ PB31, zoom PI PB22, focus PI PB19). Zoom is
+motor AB (register 0x24) and focus motor CD (0x29): the stock driver finds
+each home sensor, with the flag at 219 steps for the zoom and 309 for the
+focus (a step is 64 units; the stops 401 and 1201 steps are taken from the
+lens table, the sensors' places are assumed). Two pads of the SoC read as
+pressed buttons unless held low: PA9, PA14 and PA16 here (`in-pa`), or the
+app's factory reset key goes off every 5 seconds.
+
+```bash
+-device image-sensor,model=gc4653,bus=i2c0 \
+-device ingenic-gpio-spi,id=lens-spi,clk=61,mosi=59,miso=60,cs=62,cs-high=on,mode=3 \
+-device ms419xx,id=lens,bus=lens-spi,cs=0,vd-pin=63,out-lead=on,range-ab=25664,range-cd=76864,pi-ab-pin=54,pi-ab-pos=14016,pi-ab-level=1,pi-cd-pin=51,pi-cd-pos=19776,pi-cd-level=1 \
+-global ingenic-gpio.in-pa=0xfffebdff
+qom-get /machine/peripheral/lens steps-ab
+```
+
 **I2C driver.** `ms32006` (`sample_motor_i2c`, T23 and T32) is a two-channel
 stepper driver at 0x10 on the sample's bus, `/dev/i2c-1` on the T23 and
 `/dev/i2c-2` on the T32: `-device ms32006,bus=i2c1,id=mot` (`bus=i2c2` on
