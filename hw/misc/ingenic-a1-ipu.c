@@ -105,8 +105,10 @@
  * over 4096 is not known, here the job fails
  */
 #define IPU_MAX_DIM     4096
-/* The pixels a chain may go through, some 64 pictures of 3840x2160 */
-#define CHAIN_MAX_WORK  (1ull << 31)
+/* The pixels a chain may go through, some 32 pictures of 3840x2160 */
+#define CHAIN_MAX_WORK  (1ull << 30)
+/* How long the BQL is held for a chain's descriptors before it is let go */
+#define CHAIN_SLICE_US  4000
 #define CHAIN_NEVER     (INT64_MAX / 2)
 
 #define DMA_SIZE        0
@@ -1031,21 +1033,92 @@ static void ipu_due_bh(void *opaque)
     }
 }
 
+static void ipu_finish(IngenicA1IpuState *s);
+
 static void ipu_vm_change(void *opaque, bool running, RunState state)
 {
     if (!running) {
+        ipu_finish(opaque);
         /* a snapshot has no timer that came */
         ipu_due_done(opaque);
     }
 }
 
+/* The chain's end: its time is up as the jobs' times add, or never */
+static void ipu_chain_end(IngenicA1IpuState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (s->host_delay_ms) {
+        g_usleep(s->host_delay_ms * 1000);
+    }
+    s->pending = false;
+    s->nodes = NODES_HIGH;
+    s->nodes_due = s->chain_n;
+    /* a timer all the same: running without one means a job just done */
+    timer_mod(s->timer, s->chain_endless ? CHAIN_NEVER :
+              MAX(now, s->chain_t0 + s->busy_ns));
+    if (s->chain_held) {
+        s->chain_held = false;
+        ingenic_hold_release();
+    }
+}
+
+/*
+ * Go on with the chain; with slice, give the BQL back after the descriptor
+ * that took more than a slice of the host's time and go on from a bottom half
+ */
+static void ipu_chain_run(IngenicA1IpuState *s, bool slice)
+{
+    uint32_t slice_us = s->slice_us ? s->slice_us :
+                        s->hold ? CHAIN_SLICE_US : 0;
+    int64_t t0 = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    uint32_t addr = s->chain_at;
+
+    while (addr != DESC_NONE && addr) {
+        addr = ipu_run_desc(s, addr);
+        /* a loop meets the mark, which moves on by powers of two (Brent) */
+        if (addr == s->chain_mark || ++s->chain_n == CHAIN_MAX ||
+            s->work > CHAIN_MAX_WORK) {
+            s->chain_endless = true;
+            qemu_log_mask(LOG_GUEST_ERROR, "ingenic-a1-ipu: endless chain at "
+                          "0x%08x\n", s->chain);
+            break;
+        }
+        if (s->chain_n == s->chain_lap) {
+            s->chain_mark = addr;
+            s->chain_lap *= 2;
+        }
+        if (slice && slice_us && addr != DESC_NONE && addr &&
+            qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - t0 > slice_us * 1000ll) {
+            s->chain_at = addr;
+            qemu_bh_schedule(s->step_bh);
+            return;
+        }
+    }
+    ipu_chain_end(s);
+}
+
+static void ipu_step(void *opaque)
+{
+    IngenicA1IpuState *s = opaque;
+
+    if (s->pending) {
+        ipu_chain_run(s, true);
+    }
+}
+
+/* A chain still in pieces is done now: a snapshot has no half of one */
+static void ipu_finish(IngenicA1IpuState *s)
+{
+    if (s->pending) {
+        qemu_bh_cancel(s->step_bh);
+        ipu_chain_run(s, false);
+    }
+}
+
 static void ipu_go(IngenicA1IpuState *s)
 {
-    uint32_t addr = s->chain, mark = addr;
-    unsigned n = 0, lap = 1;
-    bool endless = false;
-    int64_t end;
-
     /*
      * The host takes longer over a big picture than the part (60 ms for a
      * 4K scale's 14), here in the guest's write: that takes no guest time,
@@ -1054,35 +1127,19 @@ static void ipu_go(IngenicA1IpuState *s)
     if (s->hold) {
         ingenic_hold_cpu_waits();
         ingenic_hold();
+        s->chain_held = true;
     }
     s->busy_ns = 1000;
     s->work = 0;
-    while (addr != DESC_NONE && addr) {
-        addr = ipu_run_desc(s, addr);
-        /* a loop meets the mark, which moves on by powers of two (Brent) */
-        if (addr == mark || ++n == CHAIN_MAX || s->work > CHAIN_MAX_WORK) {
-            endless = true;
-            qemu_log_mask(LOG_GUEST_ERROR, "ingenic-a1-ipu: endless chain at "
-                          "0x%08x\n", s->chain);
-            break;
-        }
-        if (n == lap) {
-            mark = addr;
-            lap *= 2;
-        }
-    }
-    if (s->host_delay_ms) {
-        g_usleep(s->host_delay_ms * 1000);
-    }
     s->running = true;
     s->nodes = NODES_HIGH;
-    s->nodes_due = n;
-    end = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->busy_ns;
-    /* a timer all the same: running without one means a job just done */
-    timer_mod(s->timer, endless ? CHAIN_NEVER : end);
-    if (s->hold) {
-        ingenic_hold_release();
-    }
+    s->pending = true;
+    s->chain_at = s->chain_mark = s->chain;
+    s->chain_n = 0;
+    s->chain_lap = 1;
+    s->chain_endless = false;
+    s->chain_t0 = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    ipu_chain_run(s, true);
 }
 
 static void ipu_reset_regs(IngenicA1IpuState *s)
@@ -1093,6 +1150,14 @@ static void ipu_reset_regs(IngenicA1IpuState *s)
     s->iip_mask = 0;
     s->running = false;
     s->nodes = 0;
+    if (s->pending) {
+        qemu_bh_cancel(s->step_bh);
+        s->pending = false;
+    }
+    if (s->chain_held) {
+        s->chain_held = false;
+        ingenic_hold_release();
+    }
     timer_del(s->timer);
     ipu_update_irq(s);
 }
@@ -1184,7 +1249,9 @@ static void ipu_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         return;
     case REG_KICK:
         if (val & 1) {
-            s->work = 0;
+            if (!s->pending) {
+                s->work = 0;
+            }
             ipu_run_job(s, &(Job){ 0 });
         }
         return;
@@ -1201,6 +1268,7 @@ static const Property ipu_props[] = {
     DEFINE_PROP_LINK("cpm", IngenicA1IpuState, cpm, TYPE_INGENIC_A1_CPM,
                      IngenicA1CpmState *),
     DEFINE_PROP_UINT32("x-host-delay-ms", IngenicA1IpuState, host_delay_ms, 0),
+    DEFINE_PROP_UINT32("x-slice-us", IngenicA1IpuState, slice_us, 0),
 };
 
 static const MemoryRegionOps ipu_ops = {
@@ -1226,6 +1294,8 @@ static void ipu_realize(DeviceState *dev, Error **errp)
     AioContext *ctx;
 
     s->hold = !qtest_enabled() && !icount_enabled();
+    s->step_bh = qemu_bh_new(ipu_step, s);
+    qdev_add_vm_change_state_handler(dev, ipu_vm_change, NULL, s);
     if (!s->hold) {
         s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ipu_done, s);
         return;
@@ -1236,7 +1306,6 @@ static void ipu_realize(DeviceState *dev, Error **errp)
     }
     s->timer = aio_timer_new(ctx, QEMU_CLOCK_VIRTUAL, SCALE_NS, ipu_due, s);
     s->due_bh = aio_bh_new(ctx, ipu_due_bh, s);
-    qdev_add_vm_change_state_handler(dev, ipu_vm_change, NULL, s);
 }
 
 static void ipu_init(Object *obj)
@@ -1247,6 +1316,12 @@ static void ipu_init(Object *obj)
                           INGENIC_A1_IPU_IOSIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+}
+
+static int ipu_pre_save(void *opaque)
+{
+    ipu_finish(opaque);
+    return 0;
 }
 
 static int ipu_post_load(void *opaque, int version_id)
@@ -1264,6 +1339,7 @@ static const VMStateDescription vmstate_ipu = {
     .name = "ingenic-a1-ipu",
     .version_id = 2,
     .minimum_version_id = 1,
+    .pre_save = ipu_pre_save,
     .post_load = ipu_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, IngenicA1IpuState, INGENIC_A1_IPU_NREGS),

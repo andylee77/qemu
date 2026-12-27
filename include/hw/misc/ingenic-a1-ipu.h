@@ -39,6 +39,15 @@ struct IngenicA1IpuState {
     int64_t busy_ns;            /* how long the descriptor in flight takes */
     uint64_t work;              /* pixels the chain went through so far */
     bool running;
+    /* a chain run in pieces: where it stands (never in a snapshot) */
+    bool pending;
+    bool chain_held;            /* the clock waits for it */
+    uint32_t chain_at, chain_mark;
+    unsigned chain_n, chain_lap;
+    bool chain_endless;
+    int64_t chain_t0;           /* virtual time of its GO */
+    QEMUBH *step_bh;
+    uint32_t slice_us;          /* 0: 4000 with the clock on the host's */
     bool hold;                  /* the guest's clock waits for the host */
     QEMUBH *due_bh;
     bool held;                  /* due_bh is to let the clock go */

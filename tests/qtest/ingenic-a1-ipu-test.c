@@ -454,6 +454,106 @@ static void test_mirror_narrow(void)
     qtest_quit(qts);
 }
 
+/*
+ * A chain of 40 copies is run in pieces of a microsecond of the host's time:
+ * the BQL is let go between descriptors. Nothing the guest sees differs:
+ * running until the chain's time is up, a second GO and a stop in the middle
+ * change nothing, a reset drops it
+ */
+enum { CH_N = 40, CH_W = 64, CH_H = 64, CH_STEP = 0x4000 };
+
+static QTestState *chain_init(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-a1 "
+                                 "-global ingenic-a1-ipu.x-slice-us=1");
+    uint8_t px[CH_W * CH_H * 4];
+
+    qtest_writel(qts, CPM_CLKGR0, qtest_readl(qts, CPM_CLKGR0) & ~GATE_IPU);
+    qtest_writel(qts, IPU + STATUS_MASK, 0);
+    for (unsigned i = 0; i < sizeof(px); i++) {
+        px[i] = i * 7 + 3;
+    }
+    qtest_memwrite(qts, SRC, px, sizeof(px));
+    for (unsigned k = 0; k < CH_N; k++) {
+        Desc d;
+        uint32_t fg[7] = { CH_W << 16 | CH_H, SRC, 0, CH_W * 4,
+                           INFO(T_ARGB8888, 0), PIXEL_ALPHA, 0 };
+        uint32_t ot[5] = { CH_W << 16 | CH_H, DST + k * CH_STEP, 0, CH_W * 4,
+                           INFO(T_ARGB8888, 0) | ALPHA_LIMIT };
+
+        desc_begin(&d, 2);
+        desc_regs(&d, REG_FG, 7, fg);
+        desc_regs(&d, REG_OT, 5, ot);
+        desc_kick(&d);
+        d.words[1] = k + 1 < CH_N ? DESC + (k + 1) * 0x400 : 0xffffffff;
+        desc_put(&d, qts, DESC + k * 0x400);
+    }
+    return qts;
+}
+
+static void chain_check(QTestState *qts)
+{
+    uint8_t want[CH_W * CH_H * 4], got[CH_W * CH_H * 4];
+
+    qtest_memread(qts, SRC, want, sizeof(want));
+    for (unsigned k = 0; k < CH_N; k++) {
+        qtest_memread(qts, DST + k * CH_STEP, got, sizeof(got));
+        g_assert(!memcmp(got, want, sizeof(got)));
+    }
+}
+
+static void chain_wait(QTestState *qts)
+{
+    for (int i = 0; i < 100 && qtest_readl(qts, IPU + STATUS) != 3; i++) {
+        qtest_clock_step(qts, 10000000);
+    }
+    g_assert_cmphex(qtest_readl(qts, IPU + STATUS), ==, 3);
+    g_assert_cmphex(qtest_readl(qts, IPU + IDLE), ==, 0x000d0000 | CH_N);
+}
+
+static void test_chain_pieces(void)
+{
+    QTestState *qts = chain_init();
+
+    ipu_go(qts, DESC);
+    /* running, and a second GO with another chain does not start it */
+    g_assert_cmphex(qtest_readl(qts, IPU + IDLE), ==, 0x000d0000);
+    ipu_go(qts, DESC + 5 * 0x400);
+    chain_wait(qts);
+    chain_check(qts);
+    qtest_quit(qts);
+}
+
+static void test_chain_stop(void)
+{
+    QTestState *qts = chain_init();
+
+    ipu_go(qts, DESC);
+    qtest_qmp_assert_success(qts, "{'execute': 'stop'}");
+    /* the whole chain is in memory before a snapshot could be taken */
+    chain_check(qts);
+    qtest_qmp_assert_success(qts, "{'execute': 'cont'}");
+    chain_wait(qts);
+    qtest_quit(qts);
+}
+
+static void test_chain_reset(void)
+{
+    QTestState *qts = chain_init();
+
+    ipu_go(qts, DESC);
+    qtest_writel(qts, IPU + RESET, 1);
+    g_assert_cmphex(qtest_readl(qts, IPU + IDLE), ==, 0);
+    for (int i = 0; i < 20; i++) {
+        qtest_clock_step(qts, 10000000);
+    }
+    g_assert_cmphex(qtest_readl(qts, IPU + STATUS), ==, 0);
+    /* and the block takes a chain again */
+    ipu_go(qts, DESC);
+    chain_wait(qts);
+    qtest_quit(qts);
+}
+
 /* CLIP: INFO bit 0 keeps the box, clear keeps all but it */
 static void clip_case(bool inside)
 {
@@ -2007,6 +2107,9 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic/a1-ipu/copy-nv12", test_copy_nv12);
     qtest_add_func("ingenic/a1-ipu/fill", test_fill);
     qtest_add_func("ingenic/a1-ipu/mirror", test_mirror);
+    qtest_add_func("ingenic/a1-ipu/chain-pieces", test_chain_pieces);
+    qtest_add_func("ingenic/a1-ipu/chain-stop", test_chain_stop);
+    qtest_add_func("ingenic/a1-ipu/chain-reset", test_chain_reset);
     qtest_add_func("ingenic/a1-ipu/mirror-narrow", test_mirror_narrow);
     qtest_add_func("ingenic/a1-ipu/clip-inside", test_clip_inside);
     qtest_add_func("ingenic/a1-ipu/clip-outside", test_clip_outside);
