@@ -1170,6 +1170,8 @@ typedef struct ImageSensorLineTime {
     unsigned n;
 } ImageSensorLineTime;
 
+typedef struct ImageSensorFlipRow ImageSensorFlipRow;
+
 struct ImageSensorModel {
     const char *name;
     uint8_t addr;               /* the 7-bit I2C address it answers */
@@ -1206,9 +1208,83 @@ struct ImageSensorModel {
     const ImageSensorLineTime *line_time;
     ImageSensorBayer bayer;     /* the drivers' mbus_code, unflipped */
     uint8_t drv_bayer;          /* +1: what the driver says, if not that */
+    /*
+     * The media bus code the drivers give for the flip registers' values;
+     * one row for each driver that differs
+     */
+    const ImageSensorFlipRow *flip;
+    unsigned nflip;
+    bool flip_unknown;          /* its code moves with something the model */
+                                /* does not see */
 };
 
 #include "image-sensor-line.c.inc"
+
+/*
+ * A flip or mirror register's value and the media bus code the drivers give
+ * it (what their set_vflip, set_hvflip say, read from the 3.10 and 4.4
+ * sources): @reg (with the page in bits 15:8) under @mask has @val[i] where
+ * the driver says @code[i]. A part written through a pair of registers
+ * (the address, then the data) has them in @via.
+ */
+struct ImageSensorFlipRow {
+    uint16_t reg;
+    uint8_t mask;
+    uint8_t via[2];
+    uint8_t n;
+    uint8_t val[4];
+    ImageSensorBayer code[4];
+};
+
+#define B_RGGB IMAGE_SENSOR_RGGB
+#define B_BGGR IMAGE_SENSOR_BGGR
+#define B_GRBG IMAGE_SENSOR_GRBG
+#define B_GBRG IMAGE_SENSOR_GBRG
+
+/*
+ * jxf37 (T31, T41) and jxh62 (T23, T31): the vertical flip is bit 4 of 0x12,
+ * written through the group registers. (A T41's jxf37 says BGGR for a
+ * flip and mirror both, which writes the same bit: not told apart here.)
+ */
+static const ImageSensorFlipRow image_sensor_flip_jxf37[] = {
+    { 0x12, 0x10, { 0xc0, 0xc1 }, 2, { 0x00, 0x10 }, { B_BGGR, B_GRBG } },
+};
+static const ImageSensorFlipRow image_sensor_flip_jxh62[] = {
+    { 0x12, 0x10, { 0xc4, 0xc5 }, 2, { 0x00, 0x10 }, { B_BGGR, B_GRBG } },
+};
+
+/*
+ * os02g10 (T23, T31) and os03b10 (T31): bits 1:0 of 0x3f on page 1. The 3.10
+ * drivers of the os02g10 and the 4.4 ones name the same values differently.
+ */
+static const ImageSensorFlipRow image_sensor_flip_os02g10[] = {
+    /* 3.10: 1 BGGR, 0 GBRG, 3 GRBG, 2 RGGB */
+    { 0x13f, 0x03, { 0 }, 4, { 1, 0, 3, 2 },
+      { B_BGGR, B_GBRG, B_GRBG, B_RGGB } },
+    /* 4.4: 1 GBRG, 0 BGGR, 3 RGGB, 2 GRBG */
+    { 0x13f, 0x03, { 0 }, 4, { 1, 0, 3, 2 },
+      { B_GBRG, B_BGGR, B_RGGB, B_GRBG } },
+};
+static const ImageSensorFlipRow image_sensor_flip_os03b10[] = {
+    { 0x13f, 0x03, { 0 }, 4, { 1, 0, 3, 2 },
+      { B_GBRG, B_BGGR, B_RGGB, B_GRBG } },
+};
+
+/* os02n10 (T23): bits 1:0 of 0x12 on page 1 */
+static const ImageSensorFlipRow image_sensor_flip_os02n10[] = {
+    { 0x112, 0x03, { 0 }, 4, { 0, 2, 1, 3 },
+      { B_BGGR, B_GBRG, B_RGGB, B_GRBG } },
+};
+
+/* cv2003 (T41) bits 1:0 of 0x3028; cv8001 (T41) of 0x3034 */
+static const ImageSensorFlipRow image_sensor_flip_cv2003[] = {
+    { 0x3028, 0x03, { 0 }, 4, { 0, 1, 2, 3 },
+      { B_RGGB, B_GRBG, B_GBRG, B_BGGR } },
+};
+static const ImageSensorFlipRow image_sensor_flip_cv8001[] = {
+    { 0x3034, 0x03, { 0 }, 4, { 0, 1, 2, 3 },
+      { B_RGGB, B_GRBG, B_GBRG, B_BGGR } },
+};
 
 static const ImageSensorModel image_sensor_models[] = {
     { "jxh42",   0x30, 1, 0,     { { 0x0a, 0xa0 }, { 0x0b, 0x42 },
@@ -1245,7 +1321,9 @@ static const ImageSensorModel image_sensor_models[] = {
     /* the T41 driver reads 0x3003 and 0x3002, the T32 one 0x3011 and 0x3138 */
     { "cv2003",  0x35, 2, 0,     { { 0x3002, 0x04 }, { 0x3003, 0x20 },
                                    { 0x3011, 0x20 }, { 0x3138, 0x03 } },
-      0x3000, 0x01, true, .exposure = &image_sensor_cv2003_exposure },
+      0x3000, 0x01, true, .exposure = &image_sensor_cv2003_exposure,
+      .flip = image_sensor_flip_cv2003,
+      .nflip = ARRAY_SIZE(image_sensor_flip_cv2003) },
     /* the T33 SDK's driver reads 0x3003, then 0x3002 */
     { "cv2005",  0x35, 2, 0,     { { 0x3003, 0x20 }, { 0x3002, 0x05 } },
       0x3000, 0x01, true, .exposure = &image_sensor_cv2005_exposure,
@@ -1254,7 +1332,9 @@ static const ImageSensorModel image_sensor_models[] = {
     /* 0x3003 is the high byte: the T32, T40 and T41 drivers agree */
     { "cv8001",  0x35, 2, 0,     { { 0x3002, 0x01 }, { 0x3003, 0x80 } },
       0x3000, 0x01, true,
-      .line_time = &image_sensor_cv8001_line },
+      .line_time = &image_sensor_cv8001_line,
+      .flip = image_sensor_flip_cv8001,
+      .nflip = ARRAY_SIZE(image_sensor_flip_cv8001) },
     { "imx307",  0x1a, 2, 0,     { { 0x3008, 0xa0 }, { 0x301e, 0xb2 } },
       0x3000, 0x01, true,
       .lines = 1125, .lines_fps = 30,
@@ -1308,7 +1388,8 @@ static const ImageSensorModel image_sensor_models[] = {
       .wdr = &image_sensor_gc_wdr,
       .t41 = { 1750, 30 },
       .line_time = &image_sensor_gc5603_line,
-      .bayer = IMAGE_SENSOR_GRBG },
+      .bayer = IMAGE_SENSOR_GRBG,
+      .flip_unknown = true },
     /*
      * 0x3008 reads its reset value, as an imx307 does: older sinfo tables
      * see one
@@ -1328,12 +1409,16 @@ static const ImageSensorModel image_sensor_models[] = {
       .exposure = &image_sensor_soi_exposure,
       .lines = 1350, .lines_fps = 25,
       .bayer = IMAGE_SENSOR_BGGR,
-      .line_time = &image_sensor_jxf37_line },
+      .line_time = &image_sensor_jxf37_line,
+      .flip = image_sensor_flip_jxf37,
+      .nflip = ARRAY_SIZE(image_sensor_flip_jxf37) },
     { "jxh62",   0x30, 1, 0,     { { 0x0a, 0xa0 }, { 0x0b, 0x62 } },
       0x12, 0x40, true,
       .lines = 900, .lines_fps = 25,
       .exposure = &image_sensor_jxh62_exposure,
-      .bayer = IMAGE_SENSOR_BGGR },
+      .bayer = IMAGE_SENSOR_BGGR,
+      .flip = image_sensor_flip_jxh62,
+      .nflip = ARRAY_SIZE(image_sensor_flip_jxh62) },
     { "jxh63p",  0x40, 1, 0,     { { 0x0a, 0x08 }, { 0x0b, 0x48 } },
       .exposure = &image_sensor_jxh63p_exposure,
       .line_time = &image_sensor_jxh63p_line,
@@ -1370,16 +1455,22 @@ static const ImageSensorModel image_sensor_models[] = {
                                    { 0x04, 0x47 } },
       .exposure = &image_sensor_os02g10_exposure,
       .lines = 1330, .lines_fps = 25,
-      .bayer = IMAGE_SENSOR_BGGR },
+      .bayer = IMAGE_SENSOR_BGGR,
+      .flip = image_sensor_flip_os02g10,
+      .nflip = ARRAY_SIZE(image_sensor_flip_os02g10) },
     { "os02n10", 0x3c, 1, 0xfd,  { { 0x02, 0x53 }, { 0x03, 0x02 },
                                    { 0x04, 0x4e }, { 0x05, 0x10 } },
       .t23 = { 1109, 30 },
-      .bayer = IMAGE_SENSOR_BGGR },
+      .bayer = IMAGE_SENSOR_BGGR,
+      .flip = image_sensor_flip_os02n10,
+      .nflip = ARRAY_SIZE(image_sensor_flip_os02n10) },
     { "os03b10", 0x3c, 1, 0xfd,  { { 0x02, 0x53 }, { 0x03, 0x03 },
                                    { 0x04, 0x42 } },
       .exposure = &image_sensor_os03b10_exposure,
       .lines = 1590, .lines_fps = 25,
-      .bayer = IMAGE_SENSOR_BGGR },
+      .bayer = IMAGE_SENSOR_BGGR,
+      .flip = image_sensor_flip_os03b10,
+      .nflip = ARRAY_SIZE(image_sensor_flip_os03b10) },
     { "os04d10", 0x3c, 1, 0xfd,  { { 0x02, 0x53 }, { 0x03, 0x04 },
                                    { 0x04, 0x44 }, { 0x05, 0x10 } },
       .bayer = IMAGE_SENSOR_BGGR },
@@ -1787,11 +1878,21 @@ static void image_sensor_store(ImageSensorState *s, uint16_t reg, uint8_t data,
 static void image_sensor_indirect(ImageSensorState *s, uint16_t reg,
                                   uint8_t data)
 {
-    const ImageSensorLineTime *lt = s->model->line_time;
+    const ImageSensorModel *m = s->model;
+    const ImageSensorLineTime *lt = m->line_time;
 
     for (unsigned i = 0; lt && i < ARRAY_SIZE(lt->via); i++) {
         if (lt->via[i][1] && lt->via[i][1] == reg) {
             image_sensor_store(s, s->regs[lt->via[i][0]], data, false);
+        }
+    }
+    /* the flip register, written through the address and data registers */
+    for (unsigned i = 0; i < m->nflip; i++) {
+        const ImageSensorFlipRow *r = &m->flip[i];
+
+        if (r->via[1] && r->via[1] == reg &&
+            s->regs[r->via[0]] == (r->reg & 0xff)) {
+            s->regs[r->reg] = data;
         }
     }
 }
@@ -3929,17 +4030,52 @@ void image_sensor_render_planes(ImageSensorState *s, uint64_t frame,
                                 uint8_t *uv)
 {
     image_sensor_draw(s, frame, w, h, luma, uv, true);
-    if (s->isp_order >= 0 && s->isp_order != s->bayer) {
-        image_sensor_demosaic_as(s->bayer, s->isp_order, w, h, luma, uv);
+    if (s->isp_order >= 0) {
+        ImageSensorBayer from = image_sensor_driver_bayer(s);
+
+        if (s->isp_order != from) {
+            image_sensor_demosaic_as(from, s->isp_order, w, h, luma, uv);
+        }
     }
+}
+
+/* The orders the drivers give for the flip registers as they stand */
+static unsigned image_sensor_driver_orders(const ImageSensorState *s)
+{
+    const ImageSensorModel *m = s->model;
+    unsigned orders = 0;
+
+    for (unsigned i = 0; !s->bayer_name && i < m->nflip; i++) {
+        const ImageSensorFlipRow *r = &m->flip[i];
+
+        for (unsigned k = 0; k < r->n; k++) {
+            if ((s->regs[r->reg] & r->mask) == r->val[k]) {
+                orders |= BIT(r->code[k]);
+            }
+        }
+    }
+    if (!orders) {
+        orders = BIT(!s->bayer_name && m->drv_bayer ? m->drv_bayer - 1 :
+                     s->bayer);
+    }
+    return orders;
 }
 
 ImageSensorBayer image_sensor_driver_bayer(const ImageSensorState *s)
 {
-    if (!s->bayer_name && s->model->drv_bayer) {
-        return s->model->drv_bayer - 1;
-    }
-    return s->bayer;
+    unsigned orders = image_sensor_driver_orders(s);
+
+    return orders & BIT(s->bayer) ? s->bayer : ctz32(orders);
+}
+
+bool image_sensor_driver_says(const ImageSensorState *s, ImageSensorBayer order)
+{
+    return image_sensor_driver_orders(s) & BIT(order);
+}
+
+bool image_sensor_flip_known(const ImageSensorState *s)
+{
+    return !s->model->flip_unknown;
 }
 
 void image_sensor_set_demosaic(ImageSensorState *s, int order)

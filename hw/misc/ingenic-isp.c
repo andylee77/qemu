@@ -6240,9 +6240,8 @@ static void isp_bayer_write(IngenicIspState *s, uint32_t v)
                       "effect\n", code);
     }
     /*
-     * A driver that flips its sensor switches the media bus code with it,
-     * where the model's raw frame stays put: an order that changes while
-     * frames run is taken as that, and the guest's orders no longer count
+     * A part whose code moves with something the model does not see (its
+     * mode) can only be told by the order changing as frames run
      */
     if (s->bayer_set && s->vic_running && code != s->bayer_code) {
         s->bayer_flip = true;
@@ -6253,8 +6252,10 @@ static void isp_bayer_write(IngenicIspState *s, uint32_t v)
 
 /*
  * The order the core demosaics @sensor's frames of VIC @vn in, or -1: the
- * sensor's own, while the guest has not written its order, has changed it
- * while streaming, or writes the one its sensor's driver says
+ * sensor's own, while the guest has not written its order or writes the one
+ * its sensor's driver says for the flip registers as they stand. A part
+ * whose driver's code the model cannot follow (flip_unknown) is also left
+ * alone once the order has changed while streaming.
  */
 static int isp_bayer_order(IngenicIspState *s, const ImageSensorState *sensor,
                            unsigned vn)
@@ -6262,12 +6263,12 @@ static int isp_bayer_order(IngenicIspState *s, const ImageSensorState *sensor,
     const IngenicIspLayout *l = isp_layout(s);
     uint32_t code;
 
-    if (!l->bayer_reg || vn || !s->bayer_set || s->bayer_flip) {
+    if (!l->bayer_reg || vn || !s->bayer_set ||
+        (s->bayer_flip && !image_sensor_flip_known(sensor))) {
         return -1;
     }
     code = R(l->bayer_reg) & 0x1f;
-    if (code > 3 ||
-        isp_bayer_codes[code] == image_sensor_driver_bayer(sensor)) {
+    if (code > 3 || image_sensor_driver_says(sensor, isp_bayer_codes[code])) {
         return -1;
     }
     return isp_bayer_codes[code];
@@ -6286,7 +6287,7 @@ static ImageSensorBayer isp_raw_order(IngenicIspState *s)
         return IMAGE_SENSOR_RGGB;
     }
     order = isp_bayer_order(s, sensor, 0);
-    return order >= 0 ? order : sensor->bayer;
+    return order >= 0 ? order : image_sensor_driver_bayer(sensor);
 }
 
 /* The picture a raw frame in memory makes, planes w x h */

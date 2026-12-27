@@ -318,10 +318,22 @@ void image_sensor_render_planes(ImageSensorState *s, uint64_t frame,
                                 uint8_t *uv);
 
 /*
- * The order the guest's driver declares for @s's readout: the order of its
- * raw samples, but where a driver starts the sensor flipped
+ * The order the guest's driver declares for @s's readout, for the flip
+ * registers as they stand: the sensor's order, but where its driver starts
+ * it flipped or switches the code with the flip. A model whose drivers give
+ * more than one for the same registers (the 3.10 and 4.4 ones differ) has
+ * image_sensor_driver_says() for each; image_sensor_driver_bayer() is the
+ * order the raw frame is taken to be in.
  */
 ImageSensorBayer image_sensor_driver_bayer(const ImageSensorState *s);
+bool image_sensor_driver_says(const ImageSensorState *s,
+                              ImageSensorBayer order);
+
+/*
+ * Whether the model knows what its drivers' code follows: false for a part
+ * whose code also goes with its mode
+ */
+bool image_sensor_flip_known(const ImageSensorState *s);
 
 /*
  * The ISP demosaics @s's frames in @order (-1: the sensor's own): its
