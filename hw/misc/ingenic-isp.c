@@ -1730,6 +1730,7 @@ struct IngenicIspLayout {
                                     /* next frame, once "all done" is served */
     hwaddr vic_sub;                 /* which of the two a frame came from */
     bool vic_turns;                 /* several sensors: see isp_core_turn() */
+    hwaddr bayer_reg;               /* the core's Bayer order, in bits 4:0 */
     hwaddr core_kick;               /* a write lets the core take a frame */
     uint32_t core_kick_bits;        /* with these bits; 0: bit 0 */
     hwaddr core_next;               /* bits 11:8: the input it takes next */
@@ -1904,9 +1905,13 @@ struct IngenicIspLayout {
     bool par_unlocked;              /* the passes run without the BQL */
 };
 
-/* 15 bits a gain: bit 15 of each half reads 0 */
-/* A T31X keeps 0x030's bits 30:28 clear as well, as it reads it under Linux */
+/*
+ * 15 bits a gain: bit 15 of each half reads 0
+ * A T31X keeps 0x030's bits 30:28 clear as well, as it reads it under Linux,
+ * and the Bayer order's 0x008 to its low 5 bits (measured on a T31X)
+ */
 static const IngenicIspMask ingenic_t31_isp_masks[] = {
+    { 0x008, 1, 0x0000001f },
     { 0x030, 1, 0x8fffffff },
     { 0x1030, 2, 0x7fff7fff },
 };
@@ -2003,6 +2008,7 @@ static const IngenicIspStep ingenic_t31_isp_steps[] = {
 };
 
 static const IngenicIspLayout ingenic_t31_isp_layout = {
+    .bayer_reg = 0x008,
     .reset = ingenic_t31_isp_reset,
     .resets = ARRAY_SIZE(ingenic_t31_isp_reset),
     .desc = "Ingenic T31 ISP and VIC",
@@ -2225,6 +2231,7 @@ static const IngenicIspStep ingenic_t23_isp_steps[] = {
 };
 
 static const IngenicIspLayout ingenic_t23_isp_layout = {
+    .bayer_reg = 0x008,
     .reset = ingenic_t23_isp_reset,
     .resets = ARRAY_SIZE(ingenic_t23_isp_reset),
     .coef = &ingenic_t23_isp_coef,
@@ -2711,6 +2718,7 @@ static const IngenicIspStep ingenic_t41_isp_steps[] = {
 };
 
 static const IngenicIspLayout ingenic_t41_isp_layout = {
+    .bayer_reg = 0x088,
     .coef = &ingenic_t41_isp_coef,
     .desc = "Ingenic T41 ISP and VIC",
     .mdns = &ingenic_t41_isp_mdns,
@@ -6212,15 +6220,73 @@ static void isp_raw_yuv(const uint8_t *v8, uint32_t fw, uint32_t fh,
 }
 
 /*
- * The Bayer order of the raw frames the core reads in: the sensor's, which
- * the guest's raw loop wrote back (the core's own order register is not
- * modelled)
+ * The core's Bayer order register (a T31's and T23's 0x008, a T41's 0x088,
+ * in bits 4:0): 0 RGGB, 1 BGGR, 2 GRBG, 3 GBRG, as the drivers' table from
+ * the media bus code gives them. The demosaic follows it while streaming
+ * and with no other write (measured on a T31X and a T41NQ; the T41's 0x008
+ * is not it). Codes of 4 and up (RGB-IR and the like) are not modelled.
+ */
+static const ImageSensorBayer isp_bayer_codes[4] = {
+    IMAGE_SENSOR_RGGB, IMAGE_SENSOR_BGGR, IMAGE_SENSOR_GRBG,
+    IMAGE_SENSOR_GBRG,
+};
+
+static void isp_bayer_write(IngenicIspState *s, uint32_t v)
+{
+    uint8_t code = v & 0x1f;
+
+    if (code > 3) {
+        qemu_log_mask(LOG_UNIMP, "ingenic-isp: Bayer order code %u has no "
+                      "effect\n", code);
+    }
+    /*
+     * A driver that flips its sensor switches the media bus code with it,
+     * where the model's raw frame stays put: an order that changes while
+     * frames run is taken as that, and the guest's orders no longer count
+     */
+    if (s->bayer_set && s->vic_running && code != s->bayer_code) {
+        s->bayer_flip = true;
+    }
+    s->bayer_set = true;
+    s->bayer_code = code;
+}
+
+/*
+ * The order the core demosaics @sensor's frames of VIC @vn in, or -1: the
+ * sensor's own, while the guest has not written its order, has changed it
+ * while streaming, or writes the one its sensor's driver says
+ */
+static int isp_bayer_order(IngenicIspState *s, const ImageSensorState *sensor,
+                           unsigned vn)
+{
+    const IngenicIspLayout *l = isp_layout(s);
+    uint32_t code;
+
+    if (!l->bayer_reg || vn || !s->bayer_set || s->bayer_flip) {
+        return -1;
+    }
+    code = R(l->bayer_reg) & 0x1f;
+    if (code > 3 ||
+        isp_bayer_codes[code] == image_sensor_driver_bayer(sensor)) {
+        return -1;
+    }
+    return isp_bayer_codes[code];
+}
+
+/*
+ * The Bayer order of the raw frames the core reads in: the one the register
+ * gives, else the sensor's, which the guest's raw loop wrote back
  */
 static ImageSensorBayer isp_raw_order(IngenicIspState *s)
 {
     ImageSensorState *sensor = isp_vic_sensor(s, 0);
+    int order;
 
-    return sensor ? sensor->bayer : IMAGE_SENSOR_RGGB;
+    if (!sensor) {
+        return IMAGE_SENSOR_RGGB;
+    }
+    order = isp_bayer_order(s, sensor, 0);
+    return order >= 0 ? order : sensor->bayer;
 }
 
 /* The picture a raw frame in memory makes, planes w x h */
@@ -14390,6 +14456,7 @@ static void isp_core_frame(IngenicIspState *s, ImageSensorState *sensor,
         return;
     }
     s->pic_scope = true;
+    image_sensor_set_demosaic(sensor, isp_bayer_order(s, sensor, vn));
     if (!p) {
         isp_mdns_frame(s, sensor, frame);
     }
@@ -16526,6 +16593,9 @@ static void isp_reg_write(IngenicIspState *s, hwaddr off, uint32_t v)
         v = (R(off) & ~m) | (v & m);
     }
     R(off) = v;
+    if (l->bayer_reg && off == l->bayer_reg) {
+        isp_bayer_write(s, v);
+    }
     for (unsigned i = 0; i < ARRAY_SIZE(l->busy); i++) {
         if (l->busy[i].bits && off == l->busy[i].off) {
             R(off) &= ~l->busy[i].bits;
@@ -16669,6 +16739,9 @@ static void ingenic_isp_reset_hold(Object *obj, ResetType type)
     const IngenicIspLayout *l = isp_layout(s);
 
     isp_quiesce(s);
+    s->bayer_set = false;
+    s->bayer_flip = false;
+    s->bayer_code = 0;
     s->due = 0;
     for (unsigned v = 0; v < INGENIC_ISP_VICS; v++) {
         timer_del(s->vic[v].timer);
@@ -17726,6 +17799,24 @@ static const VMStateDescription vmstate_ingenic_isp_push_late_sub = {
     }
 };
 
+static bool isp_bayer_needed(void *opaque)
+{
+    return INGENIC_ISP(opaque)->bayer_set;
+}
+
+static const VMStateDescription vmstate_ingenic_isp_bayer_sub = {
+    .name = TYPE_INGENIC_ISP "/bayer",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = isp_bayer_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(bayer_set, IngenicIspState),
+        VMSTATE_BOOL(bayer_flip, IngenicIspState),
+        VMSTATE_UINT8(bayer_code, IngenicIspState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_ingenic_isp = {
     .name = TYPE_INGENIC_ISP,
     .version_id = 9,
@@ -17770,6 +17861,7 @@ static const VMStateDescription vmstate_ingenic_isp = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_ingenic_isp_hldc_sub,
+        &vmstate_ingenic_isp_bayer_sub,
         &vmstate_ingenic_isp_ldc_sub,
         &vmstate_ingenic_isp_ldc_job,
         &vmstate_ingenic_isp_latch_sub,

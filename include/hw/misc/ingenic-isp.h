@@ -224,6 +224,9 @@ struct IngenicIspState {
     uint8_t push_late[INGENIC_ISP_PIPES];
     /* T31: each mask's position and size written, for the next load */
     uint32_t mask_next[INGENIC_ISP_CHANS][INGENIC_ISP_MASKS * 2];
+    bool bayer_set;                     /* the guest wrote the Bayer order */
+    bool bayer_flip;                    /* and changed it while streaming */
+    uint8_t bayer_code;                 /* its last */
     bool csi_reset;                     /* its CSI receiver is held */
     bool csi_up;                        /* and has been let go since reset */
     bool mclk_stopped;                  /* the sensor has no clock */
