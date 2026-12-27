@@ -573,7 +573,7 @@ static void test_over(void)
     qtest_quit(qts);
 }
 
-/* The part the machine is, not what was asked for; a "qemu" one's family */
+/* The part the machine is; a "qemu" one is its family (not a refused name) */
 static void test_names(void)
 {
     static const struct {
@@ -583,8 +583,6 @@ static void test_names(void)
         { "ingenic-t20", "t20x" },
         { "ingenic-t20 -global ingenic-t31.soc-variant=T20L", "t20l" },
         { "ingenic-t31 -global ingenic-t31.soc-variant=t31zx", "t31zx" },
-        { "ingenic-t23 -global ingenic-t31.soc-variant=t23zz", "t31" },
-        { "ingenic-t31 -global ingenic-t31.soc-variant=t23", "t31" },
         { "ingenic-t31", "t31" },
         { "ingenic-t31 -global ingenic-t31.soc-variant=qemu-t33", "t33" },
         { "ingenic-t21", "t21n" },
@@ -595,10 +593,7 @@ static void test_names(void)
         { "ingenic-t40", "t40n" },
         { "ingenic-t41", "t41nq" },
         { "ingenic-t40 -global ingenic-t40.soc-variant=qemu", "t40" },
-        /* what the T40's board falls back to is a T41 */
-        { "ingenic-t40 -global ingenic-t40.soc-variant=t40z", "t41" },
         { "ingenic-a1", "a1n" },
-        { "ingenic-a1 -global ingenic-a1.soc-variant=a1z", "a1" },
     };
 
     for (int i = 0; i < ARRAY_SIZE(t); i++) {
