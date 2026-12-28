@@ -1067,9 +1067,17 @@ sensor's order moves with its own mirror and flip, which the model does
 not follow.
 
 The ISP core's own order register sets the order its demosaic works in,
-and the pictures follow it, as measured on a T31X and a T41NQ: a T31's
-and T23's 0x008 and a T41's 0x088, bits 4:0, code 0 RGGB, 1 BGGR, 2
-GRBG, 3 GBRG (the T41's 0x008 is not it and reads 0). An order that is
+and the pictures follow it, as measured on a T31X, a T41NQ and a T40XP: a
+T31's and T23's 0x008 and a T41's and T40's 0x088, bits 4:0, code 0 RGGB,
+1 BGGR, 2 GRBG, 3 GBRG (a T41's and T40's 0x008 is not it and reads 0; a
+T40's 0x078 reads 0 too). A T21's 0x008 and a T32's and T33's 0x078 are
+that register on the drivers' word and by the values and masks a T21N and a
+T32LQ read back (0x008 keeps 5 bits; 0x078 and 0x088 keep bits 4:0, 8, 9,
+12, 16 and 20), but their sensors' test patterns (a grey ramp) show no
+order, so the effect there is assumed, as is the T33's. A T33's driver
+writes it to 0x08 instead in its IPC mode, which is not modelled. A T40's
+2 and 3 are not told apart on silicon (its sensor is RGGB, and both turn it
+magenta). An order that is
 not the one the sensor's driver says gives what a demosaic in it makes of
 the frame: red and blue swapped when the greens stay where they are, a
 magenta cast when they move. The NV12 channels, the statistics and the
@@ -1078,15 +1086,22 @@ are accepted and do nothing (`-d unimp`). The order counts once the guest
 has written the register; a guest that never does gets the sensor's.
 
 The driver's order is the model's for most parts. For those whose drivers
-switch the media bus code with the flip (jxf37, jxh62, os02g10, os02n10,
-os03b10, cv2003, cv8001) it follows the flip registers the guest has
+switch the media bus code with the flip (jxf37, jxh62, jxf22, os02g10,
+os02n10, os03b10, ov2735b, gc2023, cv2003, cv8001) it follows the flip registers the guest has
 written, as the drivers' set_vflip say, the 3.10 and 4.4 ones both where
 they differ, so a sensor flipped before streaming or as it runs keeps its
 colours and an order written as frames run shows, as it does on silicon.
 The gc5603's code also goes with its mode (GRBG, but BGGR in the T41's
 2960x1666 and 40 fps modes), which the model does not tell: both count as
-what its driver says. The T21, T30, T32, T33, T40 and A1 do not use the register, as
-the T10's and T20's 0x80018 only describes the sensor
+what its driver says. A sensor's `bayer=` that its guest's driver does not
+say now shows on the parts that follow the register (the driver's order is
+the table's, not the property's).
+
+The T10's, T20's and T30's 0x80018 (the Apical core's order: 0 RGGB, 1
+GRBG, 2 GBRG, 3 BGGR; a T30X's driver writes the same, and a T30X also
+reads 1 in 0x008) keeps its low two bits (measured on a T20X and a T30X) and
+moves no picture: the SC4236's and JXF23's test patterns are grey or not
+found, so what the demosaic does with it is unmeasured. The A1 has no ISP
 (`ingenic-isp-bayer-test`).
 
 ### Text over the picture
