@@ -1361,12 +1361,16 @@ static const ImageSensorModel image_sensor_models[] = {
       .t41 = { 1875, 20 },
       .exposure = &image_sensor_gc4023_exposure,
       .line_time = &image_sensor_gc4023_line },
-    /* BGGR: the T41 driver starts it flipped (shvflip 1) and says GRBG */
+    /*
+     * BGGR: the T41 driver starts it flipped (shvflip 1) and says GRBG, the
+     * T32's and T33's say BGGR
+     */
     { "gc5613",  0x31, 2, 0,     { { 0x03f0, 0x56 }, { 0x03f1, 0x03 } },
       0x0100, 0x01,
       .t41 = { 1750, 30 },
       .line_time = &image_sensor_gc5613_line,
-      .bayer = IMAGE_SENSOR_BGGR, .drv_bayer = IMAGE_SENSOR_GRBG + 1 },
+      .bayer = IMAGE_SENSOR_BGGR, .drv_bayer = IMAGE_SENSOR_GRBG + 1,
+      .alt_bayer = IMAGE_SENSOR_BGGR + 1 },
     /* gc2063 and gc4663 answer as gc2053 and gc4653 do */
     { "gc2023",  0x37, 1, 0xfe,  { { 0xf0, 0x20 }, { 0xf1, 0x23 } },
       0xf2, 0x0f,
@@ -1690,7 +1694,8 @@ static const ImageSensorModel image_sensor_models[] = {
       .exposure = &image_sensor_gc13b0_exposure,
       .lines = 3340, .lines_fps = 15,
       .line_time = &image_sensor_gc13b0_line,
-      .bayer = IMAGE_SENSOR_GBRG },
+      /* the CW080's is GBRG, its 3.10 and 4.4 T32 drivers say GRBG */
+      .bayer = IMAGE_SENSOR_GBRG, .alt_bayer = IMAGE_SENSOR_GRBG + 1 },
     /* 0x10 is the 0x20 of the driver's header, as Sony writes it */
     { "imx681",  0x10, 2, 0,     { { 0x0016, 0x06 }, { 0x0017, 0x81 } },
       0x0100, 0x01,
