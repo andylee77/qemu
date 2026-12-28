@@ -2301,6 +2301,54 @@ the tilt up and back; `t_tool 2562 MOTOR <0 pan, 1 tilt> <angle> <0|1> <speed 1.
 from a shell moves them, `t_tool 2562 RTC 0` reads the clock the app
 takes its time from.
 
+A 360 AP6PCM03 (a T31X, a GC4653, an ATBM6031 on `msc1`, Ethernet, a pan and
+tilt of two steppers) boots its stock firmware to the app with:
+
+```bash
+-M ingenic-t31 -m 128M -global ingenic-t31.soc-variant=t31x \
+-device image-sensor,id=cam,model=gc4653,bus=i2c0,ircut=59,,60,irled=14 \
+-netdev user,id=n0,restrict=on -netdev user,id=w0,restrict=on \
+-device atbm6031,bus=msc1,netdev=w0,ssid=lab,psk=passphrase1,legacy-config=on \
+-device gpio-stepper,id=ptz,phase0=49,phase1=50,phase2=57,phase3=58
+```
+
+Three things keep the app from its video without them. Its sinfo module
+finds the sensor (at 0x29, after a miss at 0x30) only when the model is on
+`bus=i2c0`; without it the encoder channels fail to add and the app loops
+on setting the IR cut. The app reads wlan0's MAC for its SDK: with no Wi-Fi
+chip that string is empty, the SDK refuses it (`sdk init failed. ec=-1006`),
+the app exits and its watchdog starts it again every 31 s. And the chip's
+2021 driver (SVN 1997) takes the low 16 bits of the startup indication's
+config word as the station count and stops on more than 14, which the
+default word (0x0808) is: `legacy-config=on` gives it 8. With the
+three, the app starts three encoder channels (2560x1440, 640x360 and a
+2304x1296 JPEG) and waits for a phone to scan its QR code
+(`recv bind request qrcode info`); the cloud is out of reach. A flash whose
+`mtd` partition was erased boots the app's first-run files again and probes
+the sensor right after `modprobe sinfo`, which can come before mdev has made
+`/dev/sinfo`: `sample_sinfo /system_rw/sensor_name` by hand then settles it.
+
+The IR cut is two pads of a bridge, the IR LED a third: PB27 (59) pulsed high
+300 ms puts the filter in (day), PB28 (60) pulsed 300 ms takes it out
+(night), and PA14 (14) goes low 100 ms after the day pulse and high 100 ms
+after the night one. All three are low otherwise; the app sets them low
+when it starts and pulses 59 twice, 2.4 s apart. `ircut=59,,60` and
+`irled=14` on the sensor follow them. Day and night are the app's own
+(`software_ir_process` of its video library, once a second) from the ISP's
+EV and white balance gains, not the SADC: night is an EV of 684801 or more,
+or 235500 with a blue gain under 123, three checks in a row. The model's EV
+with the bars is 1414 at `light` 100, 5746 at 20, 20101 at 5, 94102 at 1
+and 370623 at 0, so the bars never get there; a dark `scene=` (flat Y 10,
+U 200, V 110) gives 726344 and then night, a bright one (Y 235) 281 and
+day. The LED lights the scene in the model, so a dark scene drops out of
+night now and then and comes back.
+
+The pan and tilt share four pads, PB17 PB18 PB25 PB26 (49, 50, 57, 58) in
+the half-step table's order, and PB30 (62) picks the axis: low for the pan,
+high for the tilt. The app homes both some 10 s after it starts, the pan
+first (about 3000 pad changes), then the tilt (700). One `gpio-stepper`
+sees the two axes as one rotor.
+
 **I2C driver.** `ms32006` (`sample_motor_i2c`, T23 and T32) is a two-channel
 stepper driver at 0x10 on the sample's bus, `/dev/i2c-1` on the T23 and
 `/dev/i2c-2` on the T32: `-device ms32006,bus=i2c1,id=mot` (`bus=i2c2` on
