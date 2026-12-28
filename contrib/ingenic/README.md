@@ -968,7 +968,9 @@ A T30 has both devices: the channels come from the multi-scaler
   the sensor's frame rate. A channel an IVDC takes straight to the encoder
   (direct mode: T23, T32, T33, T41) writes no buffer, but its picture is
   drawn for the tap all the same. A T10 or T20's channels are its FR, DS1
-  and DS2 writers, 0 to 2.
+  and DS2 writers, 0 to 2. An ISP with one pipeline (all but the T40)
+  takes several sensors' frames in turn through it, so `<pipe>` is the
+  sensor's input there: `isp-1-0.y4m` is the second sensor's main channel.
 * `raw-<n>-<W>x<H>-<pixfmt>.raw`: the frame VIC `<n>` takes from the
   sensor, as 16-bit little-endian samples, frames back to back, the
   sensor's bits (the VIC's 8, 10 or 12) left justified in 16 with the low

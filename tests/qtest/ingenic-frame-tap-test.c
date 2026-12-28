@@ -5,9 +5,10 @@
  * stream and the raw frame of each VIC as 16-bit Bayer samples. The test
  * checks the files against what the guest reads from its own buffers: a T20's
  * NV12 writers and its raw writer, a T23's channel and the same channel
- * taken over IVDC (no buffer, the picture only in the tap), a T40's raw
- * capture; that a FIFO made beforehand gets the stream; and that with the
- * tap off no file is made and the guest's buffers are the same.
+ * taken over IVDC (no buffer, the picture only in the tap), a T23's two
+ * sensors, one stream each, a T40's raw capture; that a FIFO made
+ * beforehand gets the stream; and that with the tap off no file is made
+ * and the guest's buffers are the same.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -25,6 +26,7 @@
 #define SENSOR          "-device image-sensor,model=jxq03,bus=i2c0,fps=25," \
                         "motion=off"
 #define CPM_CLKGR0      0x10000020
+#define CPM_CLKGR1      0x10000028
 #define CPM_CIMCDR      0x10000090
 #define YUV             (W * H * 3 / 2)
 #define Y4M_HDR         "YUV4MPEG2 W64 H32 F25:1 Ip A1:1 C420mpeg2\n"
@@ -246,6 +248,79 @@ static void test_t23(void)
     rmdir_files(dir2);
 }
 
+/*
+ * A T23 with two sensors takes their frames in turn through its one
+ * pipeline: the tap names each input's pictures by it, the second's
+ * mirrored, instead of mixing both in one stream
+ */
+#define SW_W            64
+#define SW_YUV          (SW_W * SW_W * 3 / 2)
+#define SW_HDR          "YUV4MPEG2 W64 H64 F25:1 Ip A1:1 C420mpeg2\n"
+#define SW_VIC_SWITCH   (ISP + T23_VIC + 0x200)
+#define SW_CH0          (ISP + T23_CH)
+
+static void sw_serve(QTestState *qts)
+{
+    /* the frame's done entry, read */
+    if (!(qtest_readl(qts, SW_CH0 + 0x3c) & 1)) {
+        qtest_readl(qts, SW_CH0 + 0x38);
+    }
+    qtest_writel(qts, ISP + T23_VIC + 0x1f0, 0xffffffff);
+    qtest_writel(qts, SW_CH0 + 0x04, SW_W << 16 | SW_W);
+    qtest_writel(qts, SW_CH0 + 0x40, SW_W);
+    qtest_writel(qts, SW_CH0 + 0x60, SW_W);
+    qtest_writel(qts, SW_CH0 + 0x30, BUF);
+    qtest_writel(qts, SW_CH0 + 0x50, BUF + 0x2000);
+    for (int n = 0; n < 3; n++) {
+        qtest_writel(qts, SW_CH0 + n * 0x100 + 0x44, 0);
+    }
+}
+
+static void test_t23_two_sensors(void)
+{
+    g_autofree char *dir = tmpdir();
+    size_t len[2], hdr = strlen(SW_HDR), per = 6 + SW_YUV;
+    uint8_t *y4m[2];
+    QTestState *qts = qtest_initf("-machine ingenic-t23 "
+                                  "-device image-sensor,model=jxq03,"
+                                  "bus=i2c0,fps=25,motion=off "
+                                  "-device image-sensor,model=jxq03,"
+                                  "bus=i2c0,address=0x32,input=1,fps=25,"
+                                  "motion=off "
+                                  "-global ingenic-isp.x-frame-tap=%s", dir);
+
+    qtest_writel(qts, CPM_CLKGR0, 0);
+    qtest_writel(qts, CPM_CLKGR1, 0);
+    qtest_writel(qts, SW_VIC_SWITCH, 0x80010001);
+    qtest_writel(qts, ISP + T23_CH_EN, 1);
+    sw_serve(qts);
+    qtest_writel(qts, ISP + T23_VIC, 1);
+    /* a picture's time on the host holds the tap off the next frames */
+    for (int i = 0; i < 8; i++) {
+        qtest_clock_step(qts, FRAME_NS + 2000000);
+        sw_serve(qts);
+        g_usleep(60000);
+    }
+    qtest_quit(qts);
+
+    for (int i = 0; i < 2; i++) {
+        g_autofree char *name = g_strdup_printf("isp-%d-0.y4m", i);
+
+        y4m[i] = slurp(dir, name, &len[i]);
+        g_assert_cmpuint(len[i], >=, hdr + per);
+        g_assert_cmpmem(y4m[i], hdr, SW_HDR, hdr);
+    }
+    /* the second input's picture is the first's mirrored: the bars' edges */
+    for (int x = 7; x < SW_W; x += 8) {
+        g_assert_cmpuint(y4m[0][hdr + 6 + x], ==,
+                         y4m[1][hdr + 6 + SW_W - 1 - x]);
+    }
+    g_assert_cmpuint(y4m[0][hdr + 6 + 7], !=, y4m[1][hdr + 6 + 7]);
+    g_free(y4m[0]);
+    g_free(y4m[1]);
+    rmdir_files(dir);
+}
+
 /* The T40's raw frame, as its VIC's capture writes it, in the JXQ03's BGGR */
 static void test_t40_raw(void)
 {
@@ -322,6 +397,8 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/ingenic-frame-tap/t20", test_t20);
     qtest_add_func("/ingenic-frame-tap/t23", test_t23);
+    qtest_add_func("/ingenic-frame-tap/t23-two-sensors",
+                   test_t23_two_sensors);
     qtest_add_func("/ingenic-frame-tap/t40-raw", test_t40_raw);
 #ifndef _WIN32
     qtest_add_func("/ingenic-frame-tap/fifo", test_fifo);

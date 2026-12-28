@@ -9044,16 +9044,28 @@ static bool isp_core_keeps(IngenicIspState *s, ImageSensorState *sensor,
     return true;
 }
 
+/*
+ * The pipe number the frame tap names a picture by. An ISP with one
+ * pipeline takes its sensors' frames in turn through it, so each input
+ * gets a pipe of its own there: one stream would show the sensors'
+ * pictures one frame each.
+ */
+static unsigned isp_tap_pipe(IngenicIspState *s, unsigned p,
+                             ImageSensorState *sensor)
+{
+    return isp_layout(s)->pipes > 1 ? p : sensor->input;
+}
+
 /* Whether the frame tap takes channel @n of pipeline @p's @w x @h picture */
 static bool isp_tap_want(IngenicIspState *s, unsigned p, unsigned n,
-                         uint32_t w, uint32_t h)
+                         ImageSensorState *sensor, uint32_t w, uint32_t h)
 {
     g_autofree char *name = NULL;
 
     if (!ingenic_frame_tap_on(&s->tap)) {
         return false;
     }
-    name = g_strdup_printf("isp-%u-%u", p, n);
+    name = g_strdup_printf("isp-%u-%u", isp_tap_pipe(s, p, sensor), n);
     return ingenic_frame_tap_ready(&s->tap, name, w, h, NULL);
 }
 
@@ -9068,7 +9080,7 @@ static void isp_tap_chan(IngenicIspState *s, unsigned p, unsigned n,
     if (!ingenic_frame_tap_on(&s->tap) || s->mem_pic) {
         return;
     }
-    name = g_strdup_printf("isp-%u-%u", p, n);
+    name = g_strdup_printf("isp-%u-%u", isp_tap_pipe(s, p, sensor), n);
     ingenic_frame_tap_nv12(&s->tap, name,
                            image_sensor_fps(sensor, isp_layout(s)->raw_part),
                            nv12, w, h, cx, cy, cw, ch_h);
@@ -9203,7 +9215,7 @@ static bool isp_chan_frame(IngenicIspState *s, ImageSensorState *sensor,
     if (y & ISP_IVDC_ADDR) {
         trace_ingenic_isp_ivdc(p, n, frame, extract32(y, 25, 2),
                                sensor->input);
-        if (isp_tap_want(s, p, n, cw, ch_h)) {
+        if (isp_tap_want(s, p, n, sensor, cw, ch_h)) {
             /* no frame is written, but the encoder takes this one */
             nv12 = g_malloc(w * h * 3 / 2);
             isp_chan_scene(s, p, n, sensor, frame, w, h, nv12, nv12 + w * h);

@@ -19,7 +19,8 @@
  *                           out (NV12 in the guest's buffer, I420 in a
  *                           YUV4MPEG2 stream); a channel an IVDC takes
  *                           straight to the encoder has its picture
- *                           drawn the same way
+ *                           drawn the same way. With one pipeline and
+ *                           several sensors, <pipe> is the sensor's input
  *   raw-<n>-<W>x<H>-<pixfmt>.raw
  *                           the raw frame as VIC <n> takes it: the Bayer
  *                           samples at the sensor's bits, left justified in
