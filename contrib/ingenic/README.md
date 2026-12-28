@@ -2125,6 +2125,7 @@ a driver sets its four pins one at a time.
 | `range`, `start` | the rotor runs 0 to `range` (0: no stop) from `start`; a step into a stop is lost and counted in `stalls` |
 | `min-pin`, `max-pin` | limit switches on pads of the same controller, closed (level `limit-level`, 0) within `limit-margin` steps of an end |
 | `position` | read (and `qom-set`, to place the rotor) the position in half steps; `moved`, `stalls` and `glitches` count |
+| `lens`, `lens-axis`, `lens-step` | the position in steps of `lens-step` is the `focus` or the `zoom` (`lens-axis`) of the image sensor named by `lens`, as for the `ms419xx` |
 
 A pad takes one device, so each motor has pads of its own. The position
 is traced as `gpio_stepper_move` (`-trace 'gpio_stepper_*'`). The sample

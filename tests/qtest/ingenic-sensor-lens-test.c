@@ -594,6 +594,24 @@ static void test_two_chips(void)
     qtest_quit(qts);
 }
 
+/* A GPIO stepper's rotor, in steps of "lens-step", is the lens' place */
+static void test_stepper(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-t31 "
+                                 "-device image-sensor,model=jxf28,"
+                                 "bus=i2c0,id=cam "
+                                 "-device gpio-stepper,id=gs,phase0=54,"
+                                 "phase1=53,phase2=52,phase3=51,range=900,"
+                                 "lens=cam,lens-axis=focus,lens-step=4");
+
+    g_assert_cmpint(get(qts, "/machine/peripheral/cam", "lens"), ==, 1);
+    set(qts, "/machine/peripheral/gs", "position", 4 * 30 + 3);
+    g_assert_cmpint(get(qts, "/machine/peripheral/cam", "focus"), ==, 30);
+    set(qts, "/machine/peripheral/gs", "position", 0);
+    g_assert_cmpint(get(qts, "/machine/peripheral/cam", "focus"), ==, 0);
+    qtest_quit(qts);
+}
+
 /*
  * Pictures of every tiny size, and values of the lens that no one sets in
  * earnest: nothing breaks (run under the sanitizers to see)
@@ -730,6 +748,7 @@ int main(int argc, char **argv)
     qtest_add_func("sensor-lens/extremes", test_extremes);
     qtest_add_func("sensor-lens/motor", test_motor);
     qtest_add_func("sensor-lens/two-chips", test_two_chips);
+    qtest_add_func("sensor-lens/stepper", test_stepper);
     qtest_add_func("sensor-lens/migrate", test_migrate);
     qtest_add_func("sensor-lens/migrate-link", test_migrate_link);
     return g_test_run();

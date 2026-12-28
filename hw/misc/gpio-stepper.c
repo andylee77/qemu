@@ -39,6 +39,10 @@
  * different pads. The position is read (and set, to place the rotor) on
  * the "position" property and traced as gpio_stepper_move.
  *
+ * "lens" links the rotor to an image sensor's lens: its position in
+ * "lens-step" steps is the sensor's "lens-axis" ("focus" or "zoom"), and the
+ * sensor's own "lens" is turned on.
+ *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -72,6 +76,9 @@ struct GpioStepperState {
     int32_t range, start, margin;
     uint32_t settle_us;
     uint32_t limit_level;
+    DeviceState *lens;
+    char *lens_axis;
+    uint32_t lens_step;
 
     unsigned nphases;
     uint32_t pads;          /* the level each coil's pad drives, bit 0 first */
@@ -123,6 +130,16 @@ static void gs_switches(GpioStepperState *s)
     s->max_on = hi;
 }
 
+/* The rotor moved: the limit switches, and the sensor's lens */
+static void gs_moved(GpioStepperState *s)
+{
+    gs_switches(s);
+    if (s->lens) {
+        object_property_set_uint(OBJECT(s->lens), s->lens_axis,
+                                 MAX(s->pos, 0) / s->lens_step, &error_abort);
+    }
+}
+
 static void gs_settle(void *opaque)
 {
     GpioStepperState *s = opaque;
@@ -165,7 +182,7 @@ static void gs_settle(void *opaque)
     s->pos = target;
     s->moved += abs(step);
     trace_gpio_stepper_move(DEVICE(s)->id ?: "", s->pos, idx, step);
-    gs_switches(s);
+    gs_moved(s);
 }
 
 static void gs_pad(void *opaque, int line, int level)
@@ -199,7 +216,7 @@ static void gs_set_pos(Object *obj, Visitor *v, const char *name,
         return;
     }
     s->pos = pos;
-    gs_switches(s);
+    gs_moved(s);
 }
 
 #define GS_COUNTER(fn, field)                                                \
@@ -230,7 +247,7 @@ static void gs_reset_hold(Object *obj, ResetType type)
     if (s->max_pull) {
         qemu_set_irq(s->max_pull, !s->limit_level);
     }
-    gs_switches(s);
+    gs_moved(s);
 }
 
 static void gs_realize(DeviceState *dev, Error **errp)
@@ -296,6 +313,16 @@ static void gs_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "limit-level is 0 or 1");
         return;
     }
+    if (s->lens) {
+        if (!s->lens_axis || !s->lens_step ||
+            (strcmp(s->lens_axis, "focus") && strcmp(s->lens_axis, "zoom"))) {
+            error_setg(errp, "lens-axis is focus or zoom, lens-step not 0");
+            return;
+        }
+        if (!object_property_set_bool(OBJECT(s->lens), "lens", true, errp)) {
+            return;
+        }
+    }
 
     s->timer = timer_new_us(QEMU_CLOCK_VIRTUAL, gs_settle, s);
     qdev_init_gpio_in_named(dev, gs_pad, "pads", s->nphases);
@@ -341,6 +368,10 @@ static const Property gs_props[] = {
     DEFINE_PROP_INT32("range", GpioStepperState, range, 0),
     DEFINE_PROP_INT32("start", GpioStepperState, start, 0),
     DEFINE_PROP_UINT32("settle-us", GpioStepperState, settle_us, 20),
+    DEFINE_PROP_LINK("lens", GpioStepperState, lens, TYPE_DEVICE,
+                     DeviceState *),
+    DEFINE_PROP_STRING("lens-axis", GpioStepperState, lens_axis),
+    DEFINE_PROP_UINT32("lens-step", GpioStepperState, lens_step, 1),
 };
 
 static const VMStateDescription vmstate_gs = {
