@@ -453,28 +453,33 @@ typedef struct FlipCase {
     unsigned unflipped, flipped, wrong;     /* codes of the register */
     int alt;                    /* a second code a driver says, or -1 */
     Reg on;                     /* what starts the sensor, if it has to */
+    unsigned wrong_f;           /* a code no driver says of the flipped one */
 } FlipCase;
 
 static const FlipCase flip_jxf37 = {
     &t31, "jxf37", 0x40, { { 0xc0, 0x12 }, { 0xc1, 0x10 } }, 2,
     BGGR, GRBG, 1, 2, 0, -1,
+    .wrong_f = 0,
 };
 
 static const FlipCase flip_cv2003 = {
     &t41, "cv2003", 0x35, { { 0x3028, 0x03 } }, 1,
     RGGB, BGGR, 0, 1, 2, -1,
+    .wrong_f = 2,
 };
 
 /* cv8001: 0x3034 bits 1:0, 1 is GRBG */
 static const FlipCase flip_cv8001 = {
     &t41, "cv8001", 0x35, { { 0x3034, 0x01 } }, 1,
     RGGB, GRBG, 0, 2, 1, -1,
+    .wrong_f = 1,
 };
 
 /* jxh62: the same bit as the jxf37's, through 0xc4 and 0xc5 */
 static const FlipCase flip_jxh62 = {
     &t31, "jxh62", 0x30, { { 0xc4, 0x12 }, { 0xc5, 0x10 } }, 2,
     BGGR, GRBG, 1, 2, 0, -1,
+    .wrong_f = 0,
 };
 
 /*
@@ -485,34 +490,68 @@ static const FlipCase flip_jxh62 = {
 static const FlipCase flip_os03b10 = {
     &t31, "os03b10", 0x3c, { { 0xfd, 0x01 }, { 0x3f, 0x03 } }, 2,
     BGGR, RGGB, 1, 0, 2, -1,
+    .wrong_f = 2,
 };
 
 static const FlipCase flip_os02g10 = {
     &t31, "os02g10", 0x3c, { { 0xfd, 0x01 }, { 0x3f, 0x03 } }, 2,
     BGGR, RGGB, 1, 0, 0, 2,
+    .wrong_f = 3,
 };
 
 /* os02n10 (a T23's): 0x12 bits 1:0 of page 1, 1 is RGGB */
 static const FlipCase flip_os02n10 = {
     &t23, "os02n10", 0x3c, { { 0xfd, 0x01 }, { 0x12, 0x01 } }, 2,
     BGGR, RGGB, 1, 0, 2, -1,
+    .wrong_f = 2,
 };
 
 /* ov2735b (a T21's and T30's): 0x3f bit 1 of page 1 */
 static const FlipCase flip_ov2735b = {
     &t21, "ov2735b", 0x3c, { { 0xfd, 0x01 }, { 0x3f, 0x02 } }, 2,
     BGGR, GRBG, 1, 2, 0, -1,
+    .wrong_f = 0,
 };
 
 /* gc2023 and jxf22 (T30's drivers), as the table has them */
 static const FlipCase flip_gc2023 = {
     &t21, "gc2023", 0x37, { { 0xfe, 0x00 }, { 0x17, 0x02 } }, 2,
     RGGB, GBRG, 0, 3, 1, -1, { 0xf2, 0x0f },
+    .wrong_f = 1,
+};
+
+static const FlipCase flip_jxf23 = {
+    &t21, "jxf23", 0x40, { { 0x12, 0x10 } }, 1,
+    BGGR, GRBG, 1, 2, 0, -1, .wrong_f = 0,
 };
 
 static const FlipCase flip_jxf22 = {
     &t21, "jxf22", 0x40, { { 0x12, 0x10 } }, 1,
     BGGR, GRBG, 1, 2, 0, -1,
+    .wrong_f = 0,
+};
+
+/*
+ * The jxf37p (T23, T31; also pas0, pas1) flips by 0x12 bit 4 written
+ * straight and keeps BGGR, which a jxf37 wired for it must accept
+ */
+static const FlipCase flip_jxf37p = {
+    &t31, "jxf37", 0x40, { { 0x12, 0x10 } }, 1,
+    BGGR, GRBG, 1, 1, 0, -1, .wrong_f = 0,
+};
+
+static const FlipCase flip_jxf37p_t23 = {
+    &t23, "jxf37", 0x40, { { 0x12, 0x10 } }, 1,
+    BGGR, GRBG, 1, 1, 0, -1, .wrong_f = 0,
+};
+
+/*
+ * The os02n10s0 and s1 (the QC5's two sensors) have no flip and say BGGR;
+ * their init writes 0x12 on page 3
+ */
+static const FlipCase flip_os02n10s1 = {
+    &t23, "os02n10", 0x3c, { { 0xfd, 0x03 }, { 0x12, 0x41 } }, 2,
+    BGGR, BGGR, 1, 1, 2, -1, .wrong_f = 2,
 };
 
 static void test_flip(const void *data)
@@ -551,16 +590,22 @@ static void test_flip(const void *data)
         run_with(p, &early, c->alt, NONE, NONE, got, NULL, NULL);
         g_assert_cmpint(same(ref, got), ==, 0);
     }
-    /* flipped, with the unflipped code: a wrong order */
+    /* flipped, with the unflipped code: it counts as well */
     run_with(p, &early, c->unflipped, NONE, NONE, got, NULL, NULL);
+    g_assert_cmpint(same(ref, got), ==, 0);
+    /* flipped, with a code of no driver's: a wrong order */
+    run_with(p, &early, c->wrong_f, NONE, NONE, got, NULL, NULL);
     g_assert_cmpint(same(ref, got), !=, 0);
-    expect(ref, c->flipped_order, c->model_order, want);
+    expect(ref, c->model_order, code_order[c->wrong_f], want);
     g_assert_cmpint(near_to(want, got, p->tol), ==, 0);
-    check_colours(ref, got, c->flipped_order, c->model_order);
+    check_colours(ref, got, c->model_order, code_order[c->wrong_f]);
 
     if (p->requeue) {
         /* the flip and its code as the frames run */
         run_with(p, &live, c->unflipped, NONE, c->flipped, got, NULL, NULL);
+        g_assert_cmpint(same(ref, got), ==, 0);
+        /* or the flip with the unflipped code kept */
+        run_with(p, &live, c->unflipped, NONE, c->unflipped, got, NULL, NULL);
         g_assert_cmpint(same(ref, got), ==, 0);
 
         /* an order the driver does not say, as the frames run, shows */
@@ -623,6 +668,8 @@ typedef struct TwoCase {
 static const Reg stream_on = { 0x0100, 0x01 };
 static const TwoCase two_gc13b0 = { &t32, "gc13b0", 0x4a, 3, 2, 0 };
 static const TwoCase two_gc5613 = { &t32, "gc5613", 0x31, 1, 2, 0 };
+/* the os05a10's T30 driver says GRBG on a flip */
+static const TwoCase two_os05a10 = { &t21, "os05a10", 0x36, 1, 2, 0 };
 
 static void test_two(const void *data)
 {
@@ -787,12 +834,22 @@ int main(int argc, char **argv)
                         test_flip);
     qtest_add_data_func("/ingenic-isp-bayer/t21/flip-gc2023", &flip_gc2023,
                         test_flip);
+    qtest_add_data_func("/ingenic-isp-bayer/t31/flip-jxf37p", &flip_jxf37p,
+                        test_flip);
+    qtest_add_data_func("/ingenic-isp-bayer/t23/flip-jxf37p", &flip_jxf37p_t23,
+                        test_flip);
+    qtest_add_data_func("/ingenic-isp-bayer/t23/flip-os02n10s1",
+                        &flip_os02n10s1, test_flip);
+    qtest_add_data_func("/ingenic-isp-bayer/t21/flip-jxf23", &flip_jxf23,
+                        test_flip);
     qtest_add_data_func("/ingenic-isp-bayer/t21/flip-jxf22", &flip_jxf22,
                         test_flip);
     qtest_add_func("/ingenic-isp-bayer/t31/unknown", test_unknown);
     qtest_add_data_func("/ingenic-isp-bayer/t32/two-gc13b0", &two_gc13b0,
                         test_two);
     qtest_add_data_func("/ingenic-isp-bayer/t32/two-gc5613", &two_gc5613,
+                        test_two);
+    qtest_add_data_func("/ingenic-isp-bayer/t21/two-os05a10", &two_os05a10,
                         test_two);
     qtest_add_func("/ingenic-isp-bayer/t31/raw", test_raw);
     qtest_add_data_func("/ingenic-isp-bayer/t31/mask", &mask_t31, test_mask);

@@ -1276,9 +1276,9 @@ static const ImageSensorFlipRow image_sensor_flip_os02n10[] = {
 };
 
 /*
- * jxf22 (T30): the vertical flip is bit 4 of 0x12 (the T20 and T21 drivers
- * leave the code alone); ov2735b (T21, T30): bit 1 of 0x3f on page 1;
- * gc2023 (T30): bit 1 of 0x17 on page 0
+ * jxf22 (T30) and jxf23 (the 7.x T30 driver): the vertical flip is bit 4 of
+ * 0x12 (the other trees' drivers leave the code alone); ov2735b (T21, T30):
+ * bit 1 of 0x3f on page 1; gc2023 (T30): bit 1 of 0x17 on page 0
  */
 static const ImageSensorFlipRow image_sensor_flip_jxf22[] = {
     { 0x12, 0x10, { 0 }, 2, { 0x00, 0x10 }, { B_BGGR, B_GRBG } },
@@ -1424,7 +1424,9 @@ static const ImageSensorModel image_sensor_models[] = {
       .exposure = &image_sensor_soi_exposure,
       .lines = 1350, .lines_fps = 25,
       .line_time = &image_sensor_jxf23_line,
-      .bayer = IMAGE_SENSOR_BGGR },
+      .bayer = IMAGE_SENSOR_BGGR,
+      .flip = image_sensor_flip_jxf22,
+      .nflip = ARRAY_SIZE(image_sensor_flip_jxf22) },
     { "jxf28",   0x40, 1, 0,     { { 0x0a, 0x0f }, { 0x0b, 0x28 } },
       .bayer = IMAGE_SENSOR_BGGR },
     { "jxf37",   0x40, 1, 0,     { { 0x0a, 0x0f }, { 0x0b, 0x37 } },
@@ -1500,7 +1502,8 @@ static const ImageSensorModel image_sensor_models[] = {
                                    { 0x300c, 0x41 } },
       0x0100, 0x01,
       .line_time = &image_sensor_os05a10_line,
-      .bayer = IMAGE_SENSOR_BGGR },
+      /* the T30 driver's vertical flip says GRBG whatever the flip */
+      .bayer = IMAGE_SENSOR_BGGR, .alt_bayer = IMAGE_SENSOR_GRBG + 1 },
     { "os08a10", 0x36, 2, 0,     { { 0x300a, 0x53 }, { 0x300b, 0x08 },
                                    { 0x300c, 0x41 } },
       0x0100, 0x01,
@@ -4087,7 +4090,14 @@ static unsigned image_sensor_driver_orders(const ImageSensorState *s)
             }
         }
     }
-    if (!orders) {
+    if (orders) {
+        /*
+         * Some drivers of a sensor flip it and keep the unflipped code
+         * (the jxf37p's and os02n10's, the jxf23's and jxf22's in some
+         * trees), so that one always counts as well
+         */
+        orders |= BIT(s->bayer);
+    } else {
         orders = BIT(!s->bayer_name && m->drv_bayer ? m->drv_bayer - 1 :
                      s->bayer);
         if (!s->bayer_name && m->alt_bayer) {

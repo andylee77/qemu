@@ -1091,6 +1091,8 @@ os02n10, os03b10, ov2735b, gc2023, cv2003, cv8001) it follows the flip registers
 written, as the drivers' set_vflip say, the 3.10 and 4.4 ones both where
 they differ, so a sensor flipped before streaming or as it runs keeps its
 colours and an order written as frames run shows, as it does on silicon.
+The unflipped order counts as well on a flipped sensor, as some drivers of
+the same sensor (the jxf37p's, the jxf23's 3.10 one) flip and keep it.
 The gc5603's code also goes with its mode (GRBG, but BGGR in the T41's
 2960x1666 and 40 fps modes), which the model does not tell: both count as
 what its driver says. A sensor's `bayer=` that its guest's driver does not
