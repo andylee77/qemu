@@ -1000,8 +1000,16 @@ static const IngenicIspResetVal ingenic_t32_isp_reset[] = {
     { 0xf0374, 0x80008080 },
 };
 
-/* The words of those two windows a write changes: the rest read as they did */
+/*
+ * The words of those two windows a write changes: the rest read as they did.
+ * The Bayer order, 0x078 (the driver's tisp_top_init writes the order and the
+ * sample depth there) and 0x088 (the depth), keep bits 4:0, 8, 9, 12, 16 and
+ * 20, and 0x008 reads 0 (measured on a T32LQ). A T33 takes them on the
+ * driver's word: the same front end.
+ */
 static const IngenicIspMask ingenic_t32_isp_masks[] = {
+    { 0x008, 1, 0x00000000 }, { 0x078, 1, 0x0011131f },
+    { 0x088, 1, 0x0011131f },
     { 0x20000, 21, 0x00000000 }, { 0x20054,  1, 0x070700ff },
     { 0x20058,  3, 0xffffffff }, { 0x20064,  1, 0x00000001 },
     { 0x20068, 20, 0x00000000 }, { 0x21000, 18, 0x00000000 },
@@ -1927,13 +1935,22 @@ static const IngenicIspMask ingenic_t23_isp_masks[] = {
     { 0x1030, 2, 0x7fff7fff },
 };
 
-/* A T40XP and a T40NN keep 0x040's bit 31 and 0x048's bits 30:28 clear */
+/*
+ * A T40XP and a T40NN keep 0x040's bit 31 and 0x048's bits 30:28 clear. The
+ * Bayer order is 0x088's bits 4:0, which keeps 8, 9, 12 and 16 too (measured
+ * on a T40XP); 0x008 and 0x078 read 0 and hold nothing
+ */
 static const IngenicIspMask ingenic_t40_isp_masks[] = {
+    { 0x008, 1, 0x00000000 },
     { 0x040, 1, 0x7fffffff },
     { 0x048, 1, 0x8fffffff },
+    { 0x078, 1, 0x00000000 },
+    { 0x088, 1, 0x0001131f },
 };
 
+/* a T21N's Bayer order, 0x008, keeps its low 5 bits as a T31's does */
 static const IngenicIspMask ingenic_t21_isp_masks[] = {
+    { 0x008, 1, 0x0000001f },
     { 0x408, 2, 0x7fff7fff },
 };
 
@@ -2154,6 +2171,7 @@ static const IngenicIspLayout ingenic_t21_isp_layout = {
     .dg = 0x408,
     .masks = ingenic_t21_isp_masks,
     .nmasks = ARRAY_SIZE(ingenic_t21_isp_masks),
+    .bayer_reg = 0x008,
     .raw_part = IMAGE_SENSOR_PART_T21,
     .ispcdr = 0x80,
     .clk_cdr = { 0x80 }, .clk_max_khz = { 125000 },
@@ -2452,6 +2470,7 @@ static const IngenicIspLayout ingenic_t32_isp_layout = {
     .dma = { 0x300b0, 0x300b8, 0x300b4, 0, 0, false },
     .masks = ingenic_t32_isp_masks,
     .nmasks = ARRAY_SIZE(ingenic_t32_isp_masks),
+    .bayer_reg = 0x078,
     .ivdc_no_scale = true,
 };
 
@@ -2499,6 +2518,7 @@ static const IngenicIspLayout ingenic_t33_isp_layout = {
     .dma = { 0x300b0, 0x300b8, 0x300b4, 0, 0, false },
     .masks = ingenic_t32_isp_masks,
     .nmasks = ARRAY_SIZE(ingenic_t32_isp_masks),
+    .bayer_reg = 0x078,
     .ivdc_serve = true,
 };
 
@@ -2649,6 +2669,7 @@ static const IngenicIspLayout ingenic_t40_isp_layout = {
     .osd = &ingenic_t40_isp_osd,
     .masks = ingenic_t40_isp_masks,
     .nmasks = ARRAY_SIZE(ingenic_t40_isp_masks),
+    .bayer_reg = 0x088,
     .mdns = &ingenic_t40_isp_mdns,
     .reset = ingenic_t40_isp_reset,
     .resets = ARRAY_SIZE(ingenic_t40_isp_reset),
@@ -6220,11 +6241,15 @@ static void isp_raw_yuv(const uint8_t *v8, uint32_t fw, uint32_t fh,
 }
 
 /*
- * The core's Bayer order register (a T31's and T23's 0x008, a T41's 0x088,
- * in bits 4:0): 0 RGGB, 1 BGGR, 2 GRBG, 3 GBRG, as the drivers' table from
- * the media bus code gives them. The demosaic follows it while streaming
- * and with no other write (measured on a T31X and a T41NQ; the T41's 0x008
- * is not it). Codes of 4 and up (RGB-IR and the like) are not modelled.
+ * The core's Bayer order register (a T31's, T23's and T21's 0x008, a T41's
+ * and T40's 0x088, a T32's and T33's 0x078, in bits 4:0): 0 RGGB, 1 BGGR,
+ * 2 GRBG, 3 GBRG, as the drivers' table from the media bus code gives them.
+ * The demosaic follows it while streaming and with no other write (measured
+ * on a T31X, a T41NQ and a T40XP; the T41's and T40's 0x008 is not it). A
+ * T21's, T32's and T33's follow the drivers' source and their registers'
+ * values and masks on a T21N and a T32LQ, whose sensors' test patterns are
+ * grey and so show no order: assumed. Codes of 4 and up (RGB-IR and the
+ * like) are not modelled.
  */
 static const ImageSensorBayer isp_bayer_codes[4] = {
     IMAGE_SENSOR_RGGB, IMAGE_SENSOR_BGGR, IMAGE_SENSOR_GRBG,

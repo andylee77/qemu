@@ -2634,6 +2634,10 @@ static void ingenic_t20_isp_write(void *opaque, hwaddr off, uint64_t value,
         R(off) = v;
         t20_isp_update(s);
         return;
+    case CORE_BAYER:
+        /* two bits (measured on a T20X and a T30X) */
+        R(off) = v & 3;
+        return;
     case CORE_INT_CLR:
         old = R(off);
         R(off) = v;
