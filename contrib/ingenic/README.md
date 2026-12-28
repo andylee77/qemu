@@ -3020,6 +3020,94 @@ filter (+0x4) behaves alike is assumed; no other register does it here.
 A MAC that missed only the speed bit would stay at 10 Mbit/s on a 100 Mbit/s
 link; on the board that may be some of the 13, while here frames still pass.
 
+## The Ethernet PHY as a chip of its own
+
+The GMAC model carries the PHY on its MDIO bus (address 0). Its state is a
+chip's: by default a SoC reset restores it, a pad of the SoC can hold it in
+reset, and it can be the one that gives the MAC its clock. Nothing here
+changes a guest that boots, reboots and brings its link up again today; each
+switch below is for testing a driver against a board wired otherwise.
+
+| property (`-global ingenic-gmac.`) | default | meaning |
+|---|---|---|
+| `phy` | on | a PHY answers at MDIO address 0; off: no PHY, reads give all ones and SWR never finishes |
+| `phy-id` | `0x00000128` | registers 2 and 3; `0x001cc816` selects the RTL8201F model below |
+| `phy-keep` | off | the PHY keeps its registers across a SoC reset (a board with no reset line from the SoC); off: a SoC reset restores them |
+| `phy-reset-pad` | none | the SoC's GPIO pad (port * 32 + bit, PB28 is 60) that drives the PHY's reset line; T31 and T40 family SoCs only; an error if it names no pad; the pad must serve nothing else |
+| `phy-reset-level` | 0 | the level on that pad that holds the PHY in reset (0: active low). Going to it resets the PHY; while held the PHY answers MDIO with all ones and ignores writes |
+| `phy-clock` | off | the PHY gives the MAC's clock: a software reset (DMA bus mode SWR) written while the PHY is powered down (BMCR bit 11) or held in reset resets the MAC and leaves SWR set until the PHY is back; off: it completes at once |
+
+A PHY in power-down (BMCR bit 11) or held in reset drops the link (BMSR bit
+2) and the MAC receives nothing, as on both bench boards.
+
+Measured on the bench (12-27, thingino images, no flash written):
+
+| | T31X, Vanhua Z55I | T41LQ, Vanhua T55A |
+|---|---|---|
+| PHY ID at address 0 | `0x00000128` (not identified) | `0x2000a140`, a DP83825I |
+| BMCR bit 11 set, then SWR | stays set, `0x00020101`; clears at once with the PHY up | clears at once, `0x00020100` |
+| so the PHY gives the MAC's clock | yes: `phy-clock=on` | no |
+| BMCR at ifdown (Linux 3.10 / 7.4) | `0x0000`, no power-down | stays `0x3100`, no power-down |
+| PHY registers after `reboot -f`, read at U-Boot's prompt | defaults (BMCR `0x1000`, ANAR `0x11e1`; had been `0x1800`, `0x1da1`) | defaults (BMCR `0x3100`, ANAR `0x01e1`; had been `0x3900`, `0x0da1`) |
+| also after U-Boot's `reset` | defaults | not run |
+| a reset GPIO in the kernel | none (`CONFIG_JZGPIO_PHY_RESET` unset in thingino's 3.10) | none (no reset-gpios in the devicetree) |
+
+So on both boards a restart brings the PHY back to its defaults, which is
+the default here. It is not known whether the PHY's reset line is the SoC's
+reset or U-Boot pulses a pad: the ISVP devicetree of the lab's U-Boot tree
+names PB28 (active low) for the T31, and PB28 is a GPIO output driven high on
+the Z55I, but pulling it low from Linux for a few milliseconds did not change a
+PHY register there, so it is not shown to be the PHY's reset on that board.
+In thingino's profiles the T41 Ethernet boards' devicetrees (4.4) carry the
+`ingenic,rst-gpio` line commented out, with the MAC giving the PHY a 50 MHz
+clock; only the `qemu_*` test profiles name a reset pad (PB26 on the T32 and
+T33, PC7 on the T40). The T31 3.10 builds have no reset pad either. A PHY that
+survives a restart, or a driver that leaves it powered down, is
+not on the bench: `phy-keep` and `phy-clock` model them for the driver
+tests. A board a driver powers the PHY down on, where the PHY gives the
+clock and keeps its state, would lose its link after a reboot that way (SWR
+left set while the PHY is down); none of the thingino profiles measured does.
+
+### PHY IDs
+
+| ID | chip | model |
+|---|---|---|
+| `0x001cc816` | Realtek RTL8201F/FL/FN (also the T21's own PHY and the EZVIZ CS-MY3's) | paged, below |
+| `0x2000a140` | TI DP83825I (a T41LQ, measured) | its registers store what is written; none of its own |
+| `0x00000128` | what the Z55I's PHY reads; the model's default | stores what is written |
+| `0x02430c54` | IC Plus IP101A/G (the ISVP boards' PHY, by the ID Linux's driver lists) | stores what is written |
+
+SR8201F and other Realtek-compatible parts: no public datasheet with an ID
+was found, so none is listed.
+
+### RTL8201F
+
+Selected by `phy-id=0x001cc816`, from the public datasheet rev 1.4. Register
+31 selects a page (bits 7:0); registers 16 to 31 are per page, 0 to 15 are
+common. Page 0 and the pages the datasheet gives have their reset values; the
+other pages store what is written and read 0 at first (the EZVIZ's kernel
+writes page 1 register 17, "MDI amplitude").
+
+| page, register | content | reset |
+|---|---|---|
+| 0:0 BMCR | a write of bit 15 resets it, the page 4 and 7 registers below too | `0x3100` |
+| 0:1 BMSR, 0:2, 0:3, 0:5, 0:6 | read only | ID `0x001c`, `0xc816` |
+| 0:4 ANAR | bits 15, 13, 11, 10 and 8 to 5 are writable, 4:0 read 00001 | `0x01e1` |
+| 0:24 PSMR | power saving, stored | `0x8000` |
+| 0:28 | fibre mode, auto MDIX, stored | `0x0006` |
+| 0:30 | interrupt flags: link change (bit 11) is set when the link changes, read clears | 0 |
+| 4:16 | EEE capability enable, stored | `0x3300` |
+| 7:16 RMSR | RMII mode setting (bit 3 RMII, 12 clock direction, offsets), stored | `0x0ff2` |
+| 7:17 | customised LEDs, stored | 0 |
+| 7:18 | EEE LEDs, stored | 0 |
+| 7:19 | interrupt masks, WoL enable (bit 10), LED select, stored | `0x0030` |
+| 7:20, 7:24 | MII TX isolate, spread spectrum, stored | 0 |
+
+Registers are storage only: the LEDs, the interrupt pin, WoL and the RMII
+timing do nothing. The Wake-on-LAN register map is in a separate Realtek
+application note, so none of it is modelled. The T21's own PHY keeps its
+vendor register 0x18 power bit on page 0.
+
 ## The A1 as a network and SMP guest
 
 The A1's XGMAC (0x130b0000, dwxgmac2) takes a received frame only while
