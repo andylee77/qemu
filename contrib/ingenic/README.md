@@ -1162,9 +1162,11 @@ Z55D's stock firmware drives its focus motor along the zoom. The field of
 view does not change with the zoom (that would need the picture resampled
 every frame), nor does the light. With a still scene (`motion=off`) a
 blurred picture is kept, for each of four sizes it is drawn at, until
-something changes, which costs about half a millisecond a frame at
-1920x1080 (a thingino guest draws two sizes a frame, the statistics' and
-the AE's); a moving one is blurred every frame, about 4 ms.
+something changes; a moving one is blurred every frame. With `texture=40` a
+T31X guest at 1920x1080 needed about 20 ms a frame for the ISP's work with a
+still scene and 30 ms with a moving one, against 11 ms without the lens:
+its main stream fell from 28 to about 19 and 13 frames a second on a 4 CPU
+host. Without `lens` nothing is lost.
 
 `ms419xx` takes `lens=<the sensor's id>` with `lens-zoom=` and `lens-focus=`
 naming the motor (0 for A and B, 1 for C and D) that moves each: its
