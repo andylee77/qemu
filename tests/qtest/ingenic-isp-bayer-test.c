@@ -1,11 +1,11 @@
 /*
- * QTest testcase for the ISP core's Bayer order register: a T31's and
- * T23's 0x008 and a T41's 0x088 (low 5 bits: 0 RGGB, 1 BGGR, 2 GRBG, 3
- * GBRG). The demosaic follows it while streaming: an order that differs
- * from the sensor's puts out what a demosaic in that order makes of the
- * sensor's frame (red and blue swapped, or magenta with the green taken
- * from red and blue samples), and one that agrees leaves the picture as it
- * is. The raw frame before the ISP stays the sensor's.
+ * QTest testcase for the ISP core's Bayer order register: a T31's, T23's
+ * and T21's 0x008, a T41's and T40's 0x088, a T32's 0x078 (low 5 bits: 0
+ * RGGB, 1 BGGR, 2 GRBG, 3 GBRG). The demosaic follows it while streaming:
+ * an order that differs from the sensor's puts out what a demosaic in that
+ * order makes of the sensor's frame (red and blue swapped, or magenta with
+ * the green taken from red and blue samples), and one that agrees leaves
+ * the picture as it is. The raw frame before the ISP stays the sensor's.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -31,6 +31,8 @@ typedef struct Part {
     uint32_t fsize, ch_en, ch, size, y, uv, y_stride, uv_stride, vic_start;
     uint32_t trig, reg, other;          /* the order's, and one that is not */
     uint32_t base;                      /* the register's bits above its 5 */
+    uint32_t en;                        /* what enables the channel; 0: 1 */
+    uint32_t other2;                    /* another that holds nothing */
     uint32_t first_ms;
     bool requeue;                       /* a channel takes a buffer given */
                                         /* while frames run */
@@ -57,6 +59,31 @@ static const Part t41 = {
     .ch_en = 0xf0008, .ch = 0xf0100, .size = 0x00, .y = 0x6c, .uv = 0x84,
     .y_stride = 0x80, .uv_stride = 0x98, .vic_start = 0x80000,
     .trig = 0xf0010, .reg = 0x088, .other = 0x008, .base = 0x100,
+    .first_ms = 135, .requeue = true, .tol = -1,
+};
+
+static const Part t21 = {
+    .machine = "ingenic-t21", .model = "gc2053", .fsize = 0x04,
+    .ch_en = 0x2304, .ch = 0x2400, .size = 0x00, .y = 0x6c, .uv = 0x84,
+    .y_stride = 0x80, .uv_stride = 0x98, .vic_start = 0x10000,
+    .reg = 0x008, .other = 0, .first_ms = 135,
+};
+
+/* a T32's order is 0x078, with the sample depth's bit 8 over it */
+static const Part t32 = {
+    .machine = "ingenic-t32", .model = "gc4023", .fsize = 0x80,
+    .ch_en = 0xf0040, .ch = 0xf0100, .size = 0x04, .y = 0x30, .uv = 0x50,
+    .y_stride = 0x40, .uv_stride = 0x60, .vic_start = 0x80010,
+    .reg = 0x078, .other = 0x008, .base = 0x100,
+    .first_ms = 135, .requeue = true, .tol = -1,
+};
+
+/* a T40's is 0x088, the 12-bit sensor's class over it; 0x008, 0x078 are not */
+static const Part t40 = {
+    .machine = "ingenic-t40", .model = "gc4023", .ch_en = 0x16008,
+    .ch = 0x16200, .en = BIT(1), .size = 0x00, .y = 0x6c, .uv = 0x84,
+    .y_stride = 0x80, .uv_stride = 0x98, .vic_start = 0x80000,
+    .reg = 0x088, .other = 0x008, .other2 = 0x078, .base = 0x200,
     .first_ms = 135, .requeue = true, .tol = -1,
 };
 
@@ -109,8 +136,10 @@ static void run_with(const Part *p, const Opts *o, uint32_t pre, uint32_t pre2,
     uint32_t chan = ISP + p->ch;
 
     qtest_writel(qts, CPM_CLKGR0, 0);
-    qtest_writel(qts, ISP + p->fsize, FW << 16 | FH);
-    qtest_writel(qts, ISP + p->ch_en, BIT(0));
+    if (p->fsize) {
+        qtest_writel(qts, ISP + p->fsize, FW << 16 | FH);
+    }
+    qtest_writel(qts, ISP + p->ch_en, p->en ?: BIT(0));
     qtest_writel(qts, chan + p->size, FW << 16 | FH);
     qtest_writel(qts, chan + p->y_stride, FW);
     qtest_writel(qts, chan + p->uv_stride, FW);
@@ -422,16 +451,68 @@ typedef struct FlipCase {
     unsigned model_order;       /* the sensor's, unflipped */
     unsigned flipped_order;     /* the driver's with the flip */
     unsigned unflipped, flipped, wrong;     /* codes of the register */
+    int alt;                    /* a second code a driver says, or -1 */
+    Reg on;                     /* what starts the sensor, if it has to */
 } FlipCase;
 
 static const FlipCase flip_jxf37 = {
     &t31, "jxf37", 0x40, { { 0xc0, 0x12 }, { 0xc1, 0x10 } }, 2,
-    BGGR, GRBG, 1, 2, 0,
+    BGGR, GRBG, 1, 2, 0, -1,
 };
 
 static const FlipCase flip_cv2003 = {
     &t41, "cv2003", 0x35, { { 0x3028, 0x03 } }, 1,
-    RGGB, BGGR, 0, 1, 2,
+    RGGB, BGGR, 0, 1, 2, -1,
+};
+
+/* cv8001: 0x3034 bits 1:0, 1 is GRBG */
+static const FlipCase flip_cv8001 = {
+    &t41, "cv8001", 0x35, { { 0x3034, 0x01 } }, 1,
+    RGGB, GRBG, 0, 2, 1, -1,
+};
+
+/* jxh62: the same bit as the jxf37's, through 0xc4 and 0xc5 */
+static const FlipCase flip_jxh62 = {
+    &t31, "jxh62", 0x30, { { 0xc4, 0x12 }, { 0xc5, 0x10 } }, 2,
+    BGGR, GRBG, 1, 2, 0, -1,
+};
+
+/*
+ * os03b10: 0x3f bits 1:0 of page 1, 3 is RGGB; os02g10: the 3.10 driver says
+ * GRBG for 3 and the 4.4 one RGGB, and with both in the set the lower, RGGB,
+ * is what the picture comes in
+ */
+static const FlipCase flip_os03b10 = {
+    &t31, "os03b10", 0x3c, { { 0xfd, 0x01 }, { 0x3f, 0x03 } }, 2,
+    BGGR, RGGB, 1, 0, 2, -1,
+};
+
+static const FlipCase flip_os02g10 = {
+    &t31, "os02g10", 0x3c, { { 0xfd, 0x01 }, { 0x3f, 0x03 } }, 2,
+    BGGR, RGGB, 1, 0, 0, 2,
+};
+
+/* os02n10 (a T23's): 0x12 bits 1:0 of page 1, 1 is RGGB */
+static const FlipCase flip_os02n10 = {
+    &t23, "os02n10", 0x3c, { { 0xfd, 0x01 }, { 0x12, 0x01 } }, 2,
+    BGGR, RGGB, 1, 0, 2, -1,
+};
+
+/* ov2735b (a T21's and T30's): 0x3f bit 1 of page 1 */
+static const FlipCase flip_ov2735b = {
+    &t21, "ov2735b", 0x3c, { { 0xfd, 0x01 }, { 0x3f, 0x02 } }, 2,
+    BGGR, GRBG, 1, 2, 0, -1,
+};
+
+/* gc2023 and jxf22 (T30's drivers), as the table has them */
+static const FlipCase flip_gc2023 = {
+    &t21, "gc2023", 0x37, { { 0xfe, 0x00 }, { 0x17, 0x02 } }, 2,
+    RGGB, GBRG, 0, 3, 1, -1, { 0xf2, 0x0f },
+};
+
+static const FlipCase flip_jxf22 = {
+    &t21, "jxf22", 0x40, { { 0x12, 0x10 } }, 1,
+    BGGR, GRBG, 1, 2, 0, -1,
 };
 
 static void test_flip(const void *data)
@@ -442,9 +523,21 @@ static void test_flip(const void *data)
     Opts early = base, live = base;
     uint8_t *ref = g_malloc(FW * FH * 3 / 2), *got = g_malloc(FW * FH * 3 / 2);
     uint8_t *want = g_malloc(FW * FH * 3 / 2);
+    Reg early_regs[3];
+    unsigned n = 0;
 
-    early.pre = live.post = c->regs;
-    early.npre = live.npost = c->nregs;
+    if (c->on.reg) {
+        early_regs[n++] = c->on;
+        base.pre = live.pre = &c->on;
+        base.npre = live.npre = 1;
+    }
+    for (unsigned i = 0; i < c->nregs; i++) {
+        early_regs[n++] = c->regs[i];
+    }
+    early.pre = early_regs;
+    early.npre = n;
+    live.post = c->regs;
+    live.npost = c->nregs;
 
     run_with(p, &base, NONE, NONE, NONE, ref, NULL, NULL);
     run_with(p, &base, c->unflipped, NONE, NONE, got, NULL, NULL);
@@ -453,6 +546,11 @@ static void test_flip(const void *data)
     /* flipped before the frames, the driver's flipped code: as it is */
     run_with(p, &early, c->flipped, NONE, NONE, got, NULL, NULL);
     g_assert_cmpint(same(ref, got), ==, 0);
+    if (c->alt >= 0) {
+        /* the other driver's code for it counts as well */
+        run_with(p, &early, c->alt, NONE, NONE, got, NULL, NULL);
+        g_assert_cmpint(same(ref, got), ==, 0);
+    }
     /* flipped, with the unflipped code: a wrong order */
     run_with(p, &early, c->unflipped, NONE, NONE, got, NULL, NULL);
     g_assert_cmpint(same(ref, got), !=, 0);
@@ -460,16 +558,24 @@ static void test_flip(const void *data)
     g_assert_cmpint(near_to(want, got, p->tol), ==, 0);
     check_colours(ref, got, c->flipped_order, c->model_order);
 
-    /* the flip and its code as the frames run */
-    run_with(p, &live, c->unflipped, NONE, c->flipped, got, NULL, NULL);
-    g_assert_cmpint(same(ref, got), ==, 0);
+    if (p->requeue) {
+        /* the flip and its code as the frames run */
+        run_with(p, &live, c->unflipped, NONE, c->flipped, got, NULL, NULL);
+        g_assert_cmpint(same(ref, got), ==, 0);
 
-    /* an order the driver does not say, as the frames run, shows */
-    run_with(p, &base, c->unflipped, NONE, c->wrong, got, NULL, NULL);
-    g_assert_cmpint(same(ref, got), !=, 0);
-    expect(ref, c->model_order, code_order[c->wrong], want);
-    g_assert_cmpint(near_to(want, got, p->tol), ==, 0);
-    check_colours(ref, got, c->model_order, code_order[c->wrong]);
+        /* an order the driver does not say, as the frames run, shows */
+        run_with(p, &base, c->unflipped, NONE, c->wrong, got, NULL, NULL);
+        g_assert_cmpint(same(ref, got), !=, 0);
+        expect(ref, c->model_order, code_order[c->wrong], want);
+        g_assert_cmpint(near_to(want, got, p->tol), ==, 0);
+        check_colours(ref, got, c->model_order, code_order[c->wrong]);
+    } else {
+        /* an order the driver does not say, written before the frames */
+        run_with(p, &base, c->wrong, NONE, NONE, got, NULL, NULL);
+        g_assert_cmpint(same(ref, got), !=, 0);
+        expect(ref, c->model_order, code_order[c->wrong], want);
+        g_assert_cmpint(near_to(want, got, p->tol), ==, 0);
+    }
     g_free(ref);
     g_free(got);
     g_free(want);
@@ -500,6 +606,43 @@ static void test_unknown(void)
     g_free(got);
 }
 
+/*
+ * A part whose drivers of different families say two orders (a gc13b0's T32
+ * drivers say GRBG, the CW080's own is GBRG; a gc5613's T32 and T33 drivers
+ * say BGGR, its T41's GRBG): either code is the driver's and leaves the
+ * picture as it is, another shows
+ */
+typedef struct TwoCase {
+    const Part *p;
+    const char *model;
+    uint32_t addr;
+    unsigned a, b, wrong;       /* codes of the register */
+} TwoCase;
+
+/* both sensors wait for 0x0100 to stream */
+static const Reg stream_on = { 0x0100, 0x01 };
+static const TwoCase two_gc13b0 = { &t32, "gc13b0", 0x4a, 3, 2, 0 };
+static const TwoCase two_gc5613 = { &t32, "gc5613", 0x31, 1, 2, 0 };
+
+static void test_two(const void *data)
+{
+    const TwoCase *c = data;
+    Opts o = { .model = c->model, .addr = c->addr, .pre = &stream_on,
+               .npre = 1 };
+    uint8_t *ref = g_malloc(FW * FH * 3 / 2), *got = g_malloc(FW * FH * 3 / 2);
+
+    run_with(c->p, &o, NONE, NONE, NONE, ref, NULL, NULL);
+    g_assert_cmpint(ref[0], !=, 0);
+    run_with(c->p, &o, c->a, NONE, NONE, got, NULL, NULL);
+    g_assert_cmpint(same(ref, got), ==, 0);
+    run_with(c->p, &o, c->b, NONE, NONE, got, NULL, NULL);
+    g_assert_cmpint(same(ref, got), ==, 0);
+    run_with(c->p, &o, c->wrong, NONE, NONE, got, NULL, NULL);
+    g_assert_cmpint(same(ref, got), !=, 0);
+    g_free(ref);
+    g_free(got);
+}
+
 /* A T31's raw capture, before the ISP, is the sensor's whatever the order */
 static void test_raw(void)
 {
@@ -517,33 +660,76 @@ static void test_raw(void)
     g_free(rb);
 }
 
-/* A T41's 0x008 is not the order, and reads 0 */
-static void test_t41_not_here(void)
+/* A register that is not the order reads 0 and changes nothing */
+static void test_not_here(const void *data)
 {
+    const Part *p = data;
     uint8_t *ref = g_malloc(FW * FH * 3 / 2), *got = g_malloc(FW * FH * 3 / 2);
-    uint32_t v = 3;
+    uint32_t regs[2] = { p->other, p->other2 };
 
-    run(&t41, "rggb", NONE, NONE, NONE, ref, NULL, NULL);
-    run(&t41, "rggb", NONE, NONE, NONE, got, NULL, &v);
-    g_assert_cmphex(v, ==, 0);
-    g_assert_cmpint(same(ref, got), ==, 0);
+    run(p, "rggb", NONE, NONE, NONE, ref, NULL, NULL);
+    for (unsigned i = 0; i < 2 && regs[i]; i++) {
+        Part q = *p;
+        uint32_t v = 3;
+
+        q.other = regs[i];
+        run(&q, "rggb", NONE, NONE, NONE, got, NULL, &v);
+        g_assert_cmphex(v, ==, 0);
+        g_assert_cmpint(same(ref, got), ==, 0);
+    }
     g_free(ref);
     g_free(got);
 }
 
-/* The T31X's 0x008 keeps 5 bits; codes of 4 and up have no effect */
-static void test_t31_mask(void)
+/* What a register of the core keeps of 0xffffffff, and of codes of 4 and up */
+typedef struct MaskCase {
+    const char *machine;
+    uint32_t reg, mask;
+} MaskCase;
+
+static const MaskCase mask_t31 = { "ingenic-t31", 0x008, 0x1f };
+static const MaskCase mask_t21 = { "ingenic-t21", 0x008, 0x1f };
+static const MaskCase mask_t32 = { "ingenic-t32", 0x078, 0x0011131f };
+static const MaskCase mask_t32_88 = { "ingenic-t32", 0x088, 0x0011131f };
+static const MaskCase mask_t32_08 = { "ingenic-t32", 0x008, 0 };
+static const MaskCase mask_t33 = {
+    "ingenic-t32 -global ingenic-t31.soc-variant=t33n", 0x078, 0x0011131f,
+};
+static const MaskCase mask_t40 = { "ingenic-t40", 0x088, 0x0001131f };
+static const MaskCase mask_t40_08 = { "ingenic-t40", 0x008, 0 };
+static const MaskCase mask_t40_78 = { "ingenic-t40", 0x078, 0 };
+
+/* A T10's, T20's and T30's 0x80018 keeps its low 2 bits; it moves no picture */
+static void test_apical(const void *data)
 {
-    QTestState *qts = qtest_initf("-machine ingenic-t31 -device image-sensor,"
-                                  "model=gc2053,bus=i2c0,fps=30");
+    QTestState *qts = qtest_initf("-machine %s -device image-sensor,"
+                                  "model=jxf22,bus=i2c0,fps=25", (char *)data);
 
     qtest_writel(qts, CPM_CLKGR0, 0);
-    qtest_writel(qts, ISP + 0x008, 0xffffffff);
-    g_assert_cmphex(qtest_readl(qts, ISP + 0x008), ==, 0x1f);
-    qtest_writel(qts, ISP + 0x008, 0x100);
-    g_assert_cmphex(qtest_readl(qts, ISP + 0x008), ==, 0);
-    qtest_writel(qts, ISP + 0x008, 4);
-    g_assert_cmphex(qtest_readl(qts, ISP + 0x008), ==, 4);
+    qtest_writel(qts, ISP + 0x80018, 0xffffffff);
+    g_assert_cmphex(qtest_readl(qts, ISP + 0x80018), ==, 3);
+    qtest_writel(qts, ISP + 0x80018, 0x100);
+    g_assert_cmphex(qtest_readl(qts, ISP + 0x80018), ==, 0);
+    qtest_writel(qts, ISP + 0x80018, 2);
+    g_assert_cmphex(qtest_readl(qts, ISP + 0x80018), ==, 2);
+    qtest_quit(qts);
+}
+
+static void test_mask(const void *data)
+{
+    const MaskCase *c = data;
+    QTestState *qts = qtest_initf("-machine %s -device image-sensor,"
+                                  "model=gc2053,bus=i2c0,fps=30", c->machine);
+
+    qtest_writel(qts, CPM_CLKGR0, 0);
+    qtest_writel(qts, ISP + c->reg, 0xffffffff);
+    g_assert_cmphex(qtest_readl(qts, ISP + c->reg), ==, c->mask);
+    qtest_writel(qts, ISP + c->reg, 0x200);
+    g_assert_cmphex(qtest_readl(qts, ISP + c->reg), ==, c->mask & 0x200);
+    qtest_writel(qts, ISP + c->reg, 0x10003);
+    g_assert_cmphex(qtest_readl(qts, ISP + c->reg), ==, c->mask & 0x10003);
+    qtest_writel(qts, ISP + c->reg, 4);
+    g_assert_cmphex(qtest_readl(qts, ISP + c->reg), ==, c->mask & 4);
     qtest_quit(qts);
 }
 
@@ -582,12 +768,53 @@ int main(int argc, char **argv)
     qtest_add_data_func("/ingenic-isp-bayer/t31/orders", &t31, test_orders);
     qtest_add_data_func("/ingenic-isp-bayer/t23/orders", &t23, test_orders);
     qtest_add_data_func("/ingenic-isp-bayer/t41/orders", &t41, test_orders);
+    qtest_add_data_func("/ingenic-isp-bayer/t21/orders", &t21, test_orders);
+    qtest_add_data_func("/ingenic-isp-bayer/t32/orders", &t32, test_orders);
+    qtest_add_data_func("/ingenic-isp-bayer/t40/orders", &t40, test_orders);
     qtest_add_data_func("/ingenic-isp-bayer/t31/flip", &flip_jxf37, test_flip);
     qtest_add_data_func("/ingenic-isp-bayer/t41/flip", &flip_cv2003, test_flip);
+    qtest_add_data_func("/ingenic-isp-bayer/t41/flip-cv8001", &flip_cv8001,
+                        test_flip);
+    qtest_add_data_func("/ingenic-isp-bayer/t31/flip-jxh62", &flip_jxh62,
+                        test_flip);
+    qtest_add_data_func("/ingenic-isp-bayer/t31/flip-os03b10", &flip_os03b10,
+                        test_flip);
+    qtest_add_data_func("/ingenic-isp-bayer/t31/flip-os02g10", &flip_os02g10,
+                        test_flip);
+    qtest_add_data_func("/ingenic-isp-bayer/t23/flip-os02n10", &flip_os02n10,
+                        test_flip);
+    qtest_add_data_func("/ingenic-isp-bayer/t21/flip-ov2735b", &flip_ov2735b,
+                        test_flip);
+    qtest_add_data_func("/ingenic-isp-bayer/t21/flip-gc2023", &flip_gc2023,
+                        test_flip);
+    qtest_add_data_func("/ingenic-isp-bayer/t21/flip-jxf22", &flip_jxf22,
+                        test_flip);
     qtest_add_func("/ingenic-isp-bayer/t31/unknown", test_unknown);
+    qtest_add_data_func("/ingenic-isp-bayer/t32/two-gc13b0", &two_gc13b0,
+                        test_two);
+    qtest_add_data_func("/ingenic-isp-bayer/t32/two-gc5613", &two_gc5613,
+                        test_two);
     qtest_add_func("/ingenic-isp-bayer/t31/raw", test_raw);
-    qtest_add_func("/ingenic-isp-bayer/t31/mask", test_t31_mask);
-    qtest_add_func("/ingenic-isp-bayer/t41/not-008", test_t41_not_here);
+    qtest_add_data_func("/ingenic-isp-bayer/t31/mask", &mask_t31, test_mask);
+    qtest_add_data_func("/ingenic-isp-bayer/t21/mask", &mask_t21, test_mask);
+    qtest_add_data_func("/ingenic-isp-bayer/t32/mask", &mask_t32, test_mask);
+    qtest_add_data_func("/ingenic-isp-bayer/t32/mask-088", &mask_t32_88,
+                        test_mask);
+    qtest_add_data_func("/ingenic-isp-bayer/t32/mask-008", &mask_t32_08,
+                        test_mask);
+    qtest_add_data_func("/ingenic-isp-bayer/t33/mask", &mask_t33, test_mask);
+    qtest_add_data_func("/ingenic-isp-bayer/t40/mask", &mask_t40, test_mask);
+    qtest_add_data_func("/ingenic-isp-bayer/t40/mask-008", &mask_t40_08,
+                        test_mask);
+    qtest_add_data_func("/ingenic-isp-bayer/t40/mask-078", &mask_t40_78,
+                        test_mask);
+    qtest_add_data_func("/ingenic-isp-bayer/t20/apical", "ingenic-t20",
+                        test_apical);
+    qtest_add_data_func("/ingenic-isp-bayer/t30/apical", "ingenic-t30",
+                        test_apical);
+    qtest_add_data_func("/ingenic-isp-bayer/t41/not-008", &t41, test_not_here);
+    qtest_add_data_func("/ingenic-isp-bayer/t40/not-here", &t40, test_not_here);
+    qtest_add_data_func("/ingenic-isp-bayer/t32/not-here", &t32, test_not_here);
     qtest_add_func("/ingenic-isp-bayer/t31/migrate", test_migrate);
     return g_test_run();
 }
