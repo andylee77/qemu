@@ -21,6 +21,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(IngenicGmacState, INGENIC_GMAC)
 #define INGENIC_GMAC_DMA_REGS   (0x1000 / 4)
 #define INGENIC_GMAC_PHY_REGS   32
 #define INGENIC_GMAC_SYNC_REGS  2       /* MAC_CONFIG, MAC_FRAME_FILTER */
+#define INGENIC_GMAC_NO_PAD     0xffffffffu
+#define INGENIC_GMAC_PHY_PAGES  256
+#define INGENIC_GMAC_PHY_PAGED  16      /* registers 16 to 31 are paged */
 
 struct IngenicGmacState {
     /*< private >*/
@@ -47,10 +50,19 @@ struct IngenicGmacState {
     bool rx_landed;             /* the frame on the wire has arrived */
     bool ephy;                  /* the PHY is the SoC's, gated by its CPM */
     bool ephy_up;               /* the CPM's "ephy-up" line */
+    bool phy_keep;              /* the PHY keeps its state over a SoC reset */
+    bool phy_clock;             /* the PHY gives the MAC's clock */
+    uint32_t phy_rst_pad;       /* the pad that drives the PHY's reset */
+    uint32_t phy_rst_level;     /* the level on it that holds the PHY reset */
+    bool phy_held;              /* the pad holds it so now */
+    bool phy_inited;            /* the PHY has had its power-on reset */
+    bool swr_stuck;             /* SWR waits for the PHY's clock */
 
     uint32_t mac_regs[INGENIC_GMAC_MAC_REGS];
     uint32_t dma_regs[INGENIC_GMAC_DMA_REGS];
     uint16_t phy_regs[INGENIC_GMAC_PHY_REGS];
+    /* an RTL8201F's registers 16 to 31 of pages 1 to 255; page 0 is phy_regs */
+    uint16_t phy_pages[INGENIC_GMAC_PHY_PAGES][INGENIC_GMAC_PHY_PAGED];
 
     uint32_t mac_config;        /* what the MAC took of these two registers */
     uint32_t mac_filter;
@@ -69,5 +81,9 @@ struct IngenicGmacState {
     void *ram_ptr;
     uint64_t ram_size;
 };
+
+/* Wire "phy-reset-pad" of @gmac to that pad of the SoC's GPIO block, if set */
+bool ingenic_gmac_wire_phy_reset(IngenicGmacState *gmac, DeviceState *gpio,
+                                 uint32_t pads, Error **errp);
 
 #endif /* HW_NET_INGENIC_GMAC_H */

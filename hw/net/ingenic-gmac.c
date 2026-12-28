@@ -304,21 +304,89 @@ static void gmac_raise(IngenicGmacState *s, uint32_t bits)
 #define EPHY_PWR_REG        0x18
 #define EPHY_PWR_UP         (1 << 1)
 
+/*
+ * An RTL8201F (ID 0x001cc816, as the T21's own PHY and the EZVIZ CS-MY3's
+ * report) pages its registers 16 to 31 through register 31. Page 0 keeps
+ * its registers in phy_regs, the others in phy_pages. The public datasheet
+ * (rev 1.4) documents pages 4 and 7, the rest of the pages store what is
+ * written. Registers 0 to 15 are the same on every page.
+ */
+#define RTL8201F_ID         0x001cc816
+#define PHY_PAGE_REG        31
+#define PHY_PAGE_MASK       0xff
+#define RTL_PSMR_REG        24
+#define RTL_FIBER_REG       28
+#define RTL_ISR_REG         30
+#define RTL_ISR_RC          0xe800      /* anerr, spdchg, duplexchg, linkchg */
+#define RTL_ISR_LINK        (1 << 11)
+#define RTL_BMCR_DEFAULT    0x3100
+#define RTL_ANAR_RW         0xafe0
+#define RTL_PAGE_EEE        4
+#define RTL_PAGE_RMII       7
+
+static bool gmac_phy_rtl(IngenicGmacState *s)
+{
+    return s->phy_id == RTL8201F_ID;
+}
+
+static uint8_t gmac_phy_page(IngenicGmacState *s)
+{
+    return gmac_phy_rtl(s) ? s->phy_regs[PHY_PAGE_REG] & PHY_PAGE_MASK : 0;
+}
+
+/* The datasheet's values; its RW/EFUS and RW/LI registers return on a reset */
+static void gmac_rtl_soft_reset(IngenicGmacState *s)
+{
+    s->phy_regs[MII_BMCR] = RTL_BMCR_DEFAULT;
+    s->phy_pages[RTL_PAGE_EEE][0] = 0x3300;
+    s->phy_pages[RTL_PAGE_RMII][0] = 0x0ff2;
+    s->phy_pages[RTL_PAGE_RMII][1] = 0;
+    s->phy_pages[RTL_PAGE_RMII][3] = 0x0030;
+}
+
+static bool gmac_phy_pdown(IngenicGmacState *s)
+{
+    return s->has_phy && (s->phy_regs[MII_BMCR] & MII_BMCR_PDOWN);
+}
+
 static bool gmac_phy_ready(IngenicGmacState *s)
 {
-    return !s->ephy ||
-           (s->ephy_up && (s->phy_regs[EPHY_PWR_REG] & EPHY_PWR_UP));
+    return !s->phy_held && !gmac_phy_pdown(s) &&
+           (!s->ephy ||
+            (s->ephy_up && (s->phy_regs[EPHY_PWR_REG] & EPHY_PWR_UP)));
+}
+
+/*
+ * Where the PHY gives the MAC's clock (measured on a T31X Z55I, not on a
+ * T41LQ), a powered-down or reset PHY leaves a software reset unfinished:
+ * the MAC's registers go, SWR stays set until the clock is back
+ */
+static bool gmac_phy_clock_ok(IngenicGmacState *s)
+{
+    return !s->phy_clock || (!s->phy_held && !gmac_phy_pdown(s));
+}
+
+static void gmac_phy_clock_changed(IngenicGmacState *s)
+{
+    if (s->swr_stuck && gmac_phy_clock_ok(s)) {
+        s->swr_stuck = false;
+        s->dma_regs[DMA_IDX(DMA_BUS_MODE)] &= ~DMA_BUS_MODE_SWR;
+    }
 }
 
 static void gmac_update_link(IngenicGmacState *s)
 {
     bool up = s->nic && !qemu_get_queue(s->nic)->link_down &&
               gmac_phy_ready(s);
+    bool was = s->phy_regs[MII_BMSR] & MII_BMSR_LINK_ST;
 
     if (up) {
         s->phy_regs[MII_BMSR] |= MII_BMSR_LINK_ST | MII_BMSR_AN_COMP;
     } else {
         s->phy_regs[MII_BMSR] &= ~(MII_BMSR_LINK_ST | MII_BMSR_AN_COMP);
+    }
+    if (up != was && gmac_phy_rtl(s)) {
+        s->phy_regs[RTL_ISR_REG] |= RTL_ISR_LINK;
     }
 }
 
@@ -369,14 +437,88 @@ static uint32_t gmac_desc_stride(IngenicGmacState *s)
     return hw_size + dsl * 4;
 }
 
+static uint16_t gmac_phy_read(IngenicGmacState *s, uint32_t reg)
+{
+    uint8_t page = gmac_phy_page(s);
+    uint16_t val;
+
+    if (!gmac_phy_rtl(s)) {
+        return s->phy_regs[reg];
+    }
+    if (reg == PHY_PAGE_REG) {
+        return page;
+    }
+    if (reg >= INGENIC_GMAC_PHY_PAGED && page) {
+        return s->phy_pages[page][reg - INGENIC_GMAC_PHY_PAGED];
+    }
+    val = s->phy_regs[reg];
+    if (reg == RTL_ISR_REG) {
+        s->phy_regs[reg] &= ~RTL_ISR_RC;
+    }
+    return val;
+}
+
+static void gmac_phy_write(IngenicGmacState *s, uint32_t reg, uint16_t val)
+{
+    uint8_t page = gmac_phy_page(s);
+
+    if (!gmac_phy_rtl(s)) {
+        /*
+         * BMCR_RESET (bit 15) and BMCR_ANRESTART (bit 9) are self-clearing
+         * on real PHYs - they tell the PHY to perform an action and clear
+         * once the action is done. Linux's jz_mac_open() polls BMCR_RESET
+         * waiting for the reset to complete; if we leave the bit set,
+         * eth0 up hangs forever in that loop. Clear them immediately to
+         * simulate instant completion.
+         */
+        if (reg == MII_BMCR) {
+            val &= ~(MII_BMCR_RESET | MII_BMCR_ANRESTART);
+        }
+        s->phy_regs[reg] = val;
+    } else if (reg == PHY_PAGE_REG) {
+        s->phy_regs[reg] = val & PHY_PAGE_MASK;
+    } else if (reg >= INGENIC_GMAC_PHY_PAGED && page) {
+        s->phy_pages[page][reg - INGENIC_GMAC_PHY_PAGED] = val;
+    } else {
+        switch (reg) {
+        case MII_BMCR:
+            if (val & MII_BMCR_RESET) {
+                gmac_rtl_soft_reset(s);
+            } else {
+                s->phy_regs[reg] = val & ~MII_BMCR_ANRESTART;
+            }
+            break;
+        case MII_BMSR:
+        case MII_PHYID1:
+        case MII_PHYID2:
+        case MII_ANLPAR:
+        case MII_ANER:
+        case RTL_ISR_REG:
+            break;
+        case MII_ANAR:
+            s->phy_regs[reg] = (val & RTL_ANAR_RW) | 1;
+            break;
+        default:
+            s->phy_regs[reg] = val;
+        }
+    }
+    if (reg == MII_BMCR) {
+        gmac_update_link(s);
+        gmac_phy_clock_changed(s);
+    } else if (reg == EPHY_PWR_REG && !page && s->nic) {
+        gmac_update_link(s);
+    }
+}
+
 static void ingenic_gmac_mdio_read(IngenicGmacState *s)
 {
     uint32_t addr = s->mac_regs[MAC_IDX(MAC_MII_ADDR)];
     uint32_t phy = (addr & MII_ADDR_PHY_MASK) >> MII_ADDR_PHY_SHIFT;
     uint32_t reg = (addr & MII_ADDR_REG_MASK) >> MII_ADDR_REG_SHIFT;
 
-    if (s->has_phy && phy == 0 && reg < INGENIC_GMAC_PHY_REGS) {
-        s->mac_regs[MAC_IDX(MAC_MII_DATA)] = s->phy_regs[reg];
+    if (s->has_phy && phy == 0 && reg < INGENIC_GMAC_PHY_REGS &&
+        !s->phy_held) {
+        s->mac_regs[MAC_IDX(MAC_MII_DATA)] = gmac_phy_read(s, reg);
     } else if (s->mdio_hold) {
         /* The last bit the MAC drove before turnaround, REGAD's lowest */
         s->mac_regs[MAC_IDX(MAC_MII_DATA)] = reg & 1 ? 0xFFFF : 0;
@@ -392,23 +534,9 @@ static void ingenic_gmac_mdio_write(IngenicGmacState *s)
     uint32_t phy = (addr & MII_ADDR_PHY_MASK) >> MII_ADDR_PHY_SHIFT;
     uint32_t reg = (addr & MII_ADDR_REG_MASK) >> MII_ADDR_REG_SHIFT;
 
-    if (s->has_phy && phy == 0 && reg < INGENIC_GMAC_PHY_REGS) {
-        uint16_t val = s->mac_regs[MAC_IDX(MAC_MII_DATA)] & 0xFFFF;
-        /*
-         * BMCR_RESET (bit 15) and BMCR_ANRESTART (bit 9) are self-clearing
-         * on real PHYs - they tell the PHY to perform an action and clear
-         * once the action is done. Linux's jz_mac_open() polls BMCR_RESET
-         * waiting for the reset to complete; if we leave the bit set,
-         * eth0 up hangs forever in that loop. Clear them immediately to
-         * simulate instant completion.
-         */
-        if (reg == MII_BMCR) {
-            val &= ~(MII_BMCR_RESET | MII_BMCR_ANRESTART);
-        }
-        s->phy_regs[reg] = val;
-        if (reg == EPHY_PWR_REG && s->nic) {
-            gmac_update_link(s);
-        }
+    if (s->has_phy && phy == 0 && reg < INGENIC_GMAC_PHY_REGS &&
+        !s->phy_held) {
+        gmac_phy_write(s, reg, s->mac_regs[MAC_IDX(MAC_MII_DATA)] & 0xFFFF);
     }
     s->mac_regs[MAC_IDX(MAC_MII_ADDR)] &= ~MII_ADDR_BUSY;
 }
@@ -1380,10 +1508,11 @@ static void ingenic_gmac_write(void *opaque, hwaddr offset,
             if (!v) {
                 v = DMA_BUS_MODE_RESET;
             }
-            if (!s->has_phy) {
+            s->swr_stuck = s->has_phy && !gmac_phy_clock_ok(s);
+            if (!s->has_phy || s->swr_stuck) {
                 v |= DMA_BUS_MODE_SWR;
             }
-        } else if (!s->has_phy) {
+        } else if (!s->has_phy || s->swr_stuck) {
             v |= s->dma_regs[idx] & DMA_BUS_MODE_SWR;
         }
         s->dma_regs[idx] = v;
@@ -1454,6 +1583,7 @@ static const MemoryRegionOps ingenic_gmac_ops = {
 static void ingenic_gmac_phy_reset(IngenicGmacState *s)
 {
     memset(s->phy_regs, 0, sizeof(s->phy_regs));
+    memset(s->phy_pages, 0, sizeof(s->phy_pages));
     s->phy_regs[MII_BMCR] = MII_BMCR_AUTOEN;
     s->phy_regs[MII_BMSR] = MII_BMSR_100TX_FD | MII_BMSR_100TX_HD |
                              MII_BMSR_10T_FD | MII_BMSR_10T_HD |
@@ -1466,18 +1596,50 @@ static void ingenic_gmac_phy_reset(IngenicGmacState *s)
     s->phy_regs[MII_ANLPAR] = MII_ANLPAR_ACK | MII_ANLPAR_TXFD |
                                MII_ANLPAR_TX | MII_ANLPAR_10FD |
                                MII_ANLPAR_10 | MII_ANLPAR_CSMACD;
+    if (gmac_phy_rtl(s)) {
+        gmac_rtl_soft_reset(s);
+        s->phy_regs[RTL_PSMR_REG] = 0x8000;
+        s->phy_regs[RTL_FIBER_REG] = 0x0006;
+    }
 }
 
+/*
+ * A SoC reset restores the PHY unless "phy-keep" says the board wires it
+ * so that it does not (no reset line from the SoC); the pad that holds it
+ * in reset comes back released with the GPIO block
+ */
 static void ingenic_gmac_reset_hold(Object *obj, ResetType type)
 {
     IngenicGmacState *s = INGENIC_GMAC(obj);
 
     s->phy_intf = 0;
     s->sync_rand = s->sync_seed;
+    s->swr_stuck = false;
     gmac_mac_reset(s);
     gmac_dma_reset(s);
-    ingenic_gmac_phy_reset(s);
+    if (!s->phy_keep || !s->phy_inited) {
+        ingenic_gmac_phy_reset(s);
+        s->phy_inited = true;
+    }
+    s->phy_held = false;
     gmac_update_link(s);
+}
+
+/* The pad that drives the PHY's reset holds it while at its level */
+static void gmac_phy_rst(void *opaque, int n, int level)
+{
+    IngenicGmacState *s = opaque;
+    bool held = level == s->phy_rst_level;
+
+    if (held == s->phy_held) {
+        return;
+    }
+    s->phy_held = held;
+    if (held) {
+        ingenic_gmac_phy_reset(s);
+    }
+    gmac_update_link(s);
+    gmac_phy_clock_changed(s);
 }
 
 static void ingenic_gmac_realize(DeviceState *dev, Error **errp)
@@ -1510,6 +1672,7 @@ static void ingenic_gmac_init(Object *obj)
     qdev_init_gpio_out_named(DEVICE(obj), &s->speed_100, "speed-100", 1);
     qdev_init_gpio_in_named(DEVICE(obj), gmac_ephy_up, "ephy-up", 1);
     qdev_init_gpio_in_named(DEVICE(obj), gmac_phy_intf, "phy-intf", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), gmac_phy_rst, "phy-rst", 1);
 }
 
 static int ingenic_gmac_post_load(void *opaque, int version_id)
@@ -1520,11 +1683,50 @@ static int ingenic_gmac_post_load(void *opaque, int version_id)
         /* saved before the MAC had copies of its own */
         gmac_sync_reset(s);
     }
+    s->phy_inited = true;
     if (s->nic) {
         gmac_update_link(s);
     }
     return 0;
 }
+
+static bool gmac_phy_state_needed(void *opaque)
+{
+    IngenicGmacState *s = opaque;
+
+    return s->phy_held || s->swr_stuck || gmac_phy_rtl(s);
+}
+
+bool ingenic_gmac_wire_phy_reset(IngenicGmacState *gmac, DeviceState *gpio,
+                                 uint32_t pads, Error **errp)
+{
+    if (gmac->phy_rst_pad == INGENIC_GMAC_NO_PAD) {
+        return true;
+    }
+    if (gmac->phy_rst_pad >= pads) {
+        error_setg(errp, "phy-reset-pad: no GPIO %u", gmac->phy_rst_pad);
+        return false;
+    }
+    qdev_connect_gpio_out_named(gpio, "pad", gmac->phy_rst_pad,
+                                qdev_get_gpio_in_named(DEVICE(gmac),
+                                                       "phy-rst", 0));
+    return true;
+}
+
+static const VMStateDescription vmstate_ingenic_gmac_phy = {
+    .name = "ingenic-gmac/phy",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = gmac_phy_state_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(phy_held, IngenicGmacState),
+        VMSTATE_BOOL(swr_stuck, IngenicGmacState),
+        VMSTATE_UINT16_2DARRAY(phy_pages, IngenicGmacState,
+                               INGENIC_GMAC_PHY_PAGES,
+                               INGENIC_GMAC_PHY_PAGED),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static const VMStateDescription vmstate_ingenic_gmac = {
     .name = TYPE_INGENIC_GMAC,
@@ -1552,6 +1754,10 @@ static const VMStateDescription vmstate_ingenic_gmac = {
                              INGENIC_GMAC_SYNC_REGS, 6),
         VMSTATE_UINT32_V(sync_rand, IngenicGmacState, 6),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_ingenic_gmac_phy,
+        NULL
     }
 };
 
@@ -1573,6 +1779,11 @@ static const Property ingenic_gmac_props[] = {
     DEFINE_PROP_UINT32("phy-id", IngenicGmacState, phy_id, 0x00000128),
     DEFINE_PROP_BOOL("mdio-hold", IngenicGmacState, mdio_hold, false),
     DEFINE_PROP_BOOL("ephy", IngenicGmacState, ephy, false),
+    DEFINE_PROP_BOOL("phy-keep", IngenicGmacState, phy_keep, false),
+    DEFINE_PROP_BOOL("phy-clock", IngenicGmacState, phy_clock, false),
+    DEFINE_PROP_UINT32("phy-reset-pad", IngenicGmacState, phy_rst_pad,
+                       INGENIC_GMAC_NO_PAD),
+    DEFINE_PROP_UINT32("phy-reset-level", IngenicGmacState, phy_rst_level, 0),
     DEFINE_PROP_BOOL("intf-cpm", IngenicGmacState, intf_cpm, false),
     DEFINE_PROP_UINT32("hw-feature", IngenicGmacState, hw_feature,
                        0x090d0935),

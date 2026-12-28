@@ -1405,6 +1405,10 @@ static void ingenic_t40_realize(DeviceState *dev, Error **errp)
                                 qdev_get_gpio_in_named(DEVICE(&s->i2c[0]),
                                                        "pads",
                                                        BITBANG_I2C_SCL));
+    if (!ingenic_gmac_wire_phy_reset(&s->gmac, DEVICE(&s->gpio),
+                                     s->gpio.nr_ports * 32, errp)) {
+        return;
+    }
     qdev_connect_gpio_out_named(DEVICE(&s->i2c[0]), "sda", 0,
                                 qdev_get_gpio_in_named(DEVICE(&s->gpio),
                                                        "pull", 12));
