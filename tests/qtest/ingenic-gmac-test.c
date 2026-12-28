@@ -34,6 +34,11 @@
 #define MII_BUSY        1
 #define MII_WRITE       2
 #define MII_PHYSID2     3
+#define MII_BMCR        0
+#define MII_BMSR        1
+#define MII_ANAR        4
+#define BMCR_PDOWN      (1 << 11)
+#define BMSR_LINK       (1 << 2)
 
 #define DMA             (GMAC + 0x1000)
 #define DMA_BUS_MODE    0x00
@@ -1549,6 +1554,195 @@ static void test_ephy(void)
     qtest_quit(qts);
 }
 
+/*
+ * The PHY is a chip of its own. By default a SoC reset restores it (a
+ * reboot of a T31X Z55I and of a T41LQ T55A, measured, left the power-down
+ * and the advertisement set before it at the U-Boot prompt as defaults);
+ * "phy-keep" lets it keep them, as a board with no reset line to it would.
+ */
+static void test_phy_reset(const void *data)
+{
+    bool keep = data != NULL;
+    QTestState *qts = qtest_initf("-machine ingenic-t31 -nic none %s",
+                                  keep ? "-global ingenic-gmac.phy-keep=on" :
+                                         "");
+
+    mdio_write(qts, MII_ANAR, 0x01a1);
+    mdio_write(qts, MII_BMCR, BMCR_PDOWN | 0x1000);
+    g_assert_cmphex(mdio_read(qts, MII_BMSR) & BMSR_LINK, ==, 0);
+    qtest_system_reset(qts);
+    g_assert_cmphex(mdio_read(qts, MII_ANAR), ==, keep ? 0x01a1 : 0x01e1);
+    g_assert_cmphex(mdio_read(qts, MII_BMCR), ==,
+                    keep ? (BMCR_PDOWN | 0x1000) : 0x1000);
+    g_assert_cmphex(mdio_read(qts, MII_BMSR) & BMSR_LINK, ==,
+                    keep ? 0 : BMSR_LINK);
+    mdio_write(qts, MII_BMCR, 0x1000);
+    g_assert_cmphex(mdio_read(qts, MII_BMSR) & BMSR_LINK, ==, BMSR_LINK);
+    qtest_quit(qts);
+}
+
+/*
+ * Where the PHY gives the MAC's clock (a T31X Z55I: SWR stayed set, 0x00020101,
+ * with its PHY powered down, and cleared with it up) a software reset waits
+ * for the PHY; where the MAC does (a T41LQ T55A with its DP83825I: SWR
+ * cleared at once, powered down) it does not.
+ */
+static void test_phy_clock(const void *data)
+{
+    bool clock = data != NULL;
+    QTestState *qts = qtest_initf("-machine ingenic-t31 -nic none %s",
+                                  clock ? "-global ingenic-gmac.phy-clock=on" :
+                                          "");
+
+    mdio_write(qts, MII_BMCR, BMCR_PDOWN | 0x1000);
+    qtest_writel(qts, GMAC + MAC_CONFIG, CFG_DM);
+    qtest_writel(qts, DMA + DMA_BUS_MODE, 1);
+    g_assert_cmphex(qtest_readl(qts, GMAC + MAC_CONFIG), ==, 0x8000);
+    g_assert_cmphex(qtest_readl(qts, DMA + DMA_BUS_MODE), ==,
+                    clock ? 0x00020101 : 0x00020100);
+    /* a second write does not finish it either */
+    qtest_writel(qts, DMA + DMA_BUS_MODE, 1);
+    g_assert_cmphex(qtest_readl(qts, DMA + DMA_BUS_MODE), ==,
+                    clock ? 0x00020101 : 0x00020100);
+    mdio_write(qts, MII_BMCR, 0x1000);
+    g_assert_cmphex(qtest_readl(qts, DMA + DMA_BUS_MODE), ==, 0x00020100);
+    qtest_writel(qts, DMA + DMA_BUS_MODE, 1);
+    g_assert_cmphex(qtest_readl(qts, DMA + DMA_BUS_MODE), ==, 0x00020100);
+    qtest_quit(qts);
+}
+
+/*
+ * A pad of the SoC that holds the PHY reset: PB28 (60), low as the ISVP
+ * board's U-Boot devicetree has it. While it is low the PHY
+ * answers nothing (all ones) and a reset clears it; with the clock on the
+ * PHY a software reset waits for it.
+ */
+#define GPIO_PB         0x10011000
+#define GPIO_INTC       0x18
+#define GPIO_MSKS       0x24
+#define GPIO_PAT1C      0x38
+#define GPIO_PAT0S      0x44
+#define GPIO_PAT0C      0x48
+
+static void test_phy_pad(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-t31 -nic none "
+                                 "-global ingenic-gmac.phy-reset-pad=60 "
+                                 "-global ingenic-gmac.phy-clock=on");
+
+    qtest_writel(qts, GPIO_PB + GPIO_INTC, 1 << 28);
+    qtest_writel(qts, GPIO_PB + GPIO_MSKS, 1 << 28);
+    qtest_writel(qts, GPIO_PB + GPIO_PAT0S, 1 << 28);
+    qtest_writel(qts, GPIO_PB + GPIO_PAT1C, 1 << 28);
+    mdio_write(qts, MII_ANAR, 0x01a1);
+    g_assert_cmphex(mdio_read(qts, MII_ANAR), ==, 0x01a1);
+    qtest_writel(qts, GPIO_PB + GPIO_PAT0C, 1 << 28);
+    g_assert_cmphex(mdio_read(qts, MII_PHYSID2), ==, 0xffff);
+    qtest_writel(qts, DMA + DMA_BUS_MODE, 1);
+    g_assert_cmphex(qtest_readl(qts, DMA + DMA_BUS_MODE), ==, 0x00020101);
+    mdio_write(qts, MII_ANAR, 0x0101);
+    qtest_writel(qts, GPIO_PB + GPIO_PAT0S, 1 << 28);
+    g_assert_cmphex(qtest_readl(qts, DMA + DMA_BUS_MODE), ==, 0x00020100);
+    g_assert_cmphex(mdio_read(qts, MII_ANAR), ==, 0x01e1);
+    qtest_quit(qts);
+
+    /* high holds it reset where the board says so */
+    qts = qtest_init("-machine ingenic-t31 -nic none "
+                     "-global ingenic-gmac.phy-reset-pad=60 "
+                     "-global ingenic-gmac.phy-reset-level=1");
+    qtest_writel(qts, GPIO_PB + GPIO_INTC, 1 << 28);
+    qtest_writel(qts, GPIO_PB + GPIO_MSKS, 1 << 28);
+    qtest_writel(qts, GPIO_PB + GPIO_PAT0C, 1 << 28);
+    qtest_writel(qts, GPIO_PB + GPIO_PAT1C, 1 << 28);
+    mdio_write(qts, MII_ANAR, 0x01a1);
+    g_assert_cmphex(mdio_read(qts, MII_ANAR), ==, 0x01a1);
+    qtest_writel(qts, GPIO_PB + GPIO_PAT0S, 1 << 28);
+    g_assert_cmphex(mdio_read(qts, MII_PHYSID2), ==, 0xffff);
+    qtest_writel(qts, GPIO_PB + GPIO_PAT0C, 1 << 28);
+    g_assert_cmphex(mdio_read(qts, MII_ANAR), ==, 0x01e1);
+    qtest_quit(qts);
+}
+
+/*
+ * An RTL8201F (rev 1.4 datasheet): registers 16 to 31 on pages through
+ * register 31, the defaults and the registers read only
+ */
+static void test_rtl8201f(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-t31 -nic none "
+                                 "-global ingenic-gmac.phy-id=0x001cc816");
+
+    g_assert_cmphex(mdio_read(qts, MII_BMCR), ==, 0x3100);
+    g_assert_cmphex(mdio_read(qts, MII_ANAR), ==, 0x01e1);
+    g_assert_cmphex(mdio_read(qts, 24), ==, 0x8000);
+    g_assert_cmphex(mdio_read(qts, 28), ==, 0x0006);
+    g_assert_cmphex(mdio_read(qts, 31), ==, 0);
+
+    /* the read-only ones keep their values; ANAR's low bits and bit 14 too */
+    mdio_write(qts, MII_PHYSID2, 0x1234);
+    mdio_write(qts, MII_BMSR, 0);
+    g_assert_cmphex(mdio_read(qts, MII_PHYSID2), ==, 0xc816);
+    mdio_write(qts, MII_ANAR, 0xffff);
+    g_assert_cmphex(mdio_read(qts, MII_ANAR), ==, 0xafe1);
+    mdio_write(qts, MII_ANAR, 0x01e1);
+
+    /* page 7: RMII mode, LEDs; page 4: EEE */
+    mdio_write(qts, 17, 0x0abc);
+    mdio_write(qts, 31, 7);
+    g_assert_cmphex(mdio_read(qts, 31), ==, 7);
+    g_assert_cmphex(mdio_read(qts, 16), ==, 0x0ff2);
+    g_assert_cmphex(mdio_read(qts, 17), ==, 0);
+    g_assert_cmphex(mdio_read(qts, 18), ==, 0);
+    g_assert_cmphex(mdio_read(qts, 19), ==, 0x0030);
+    g_assert_cmphex(mdio_read(qts, 24), ==, 0);
+    mdio_write(qts, 16, 0x7ffb);
+    mdio_write(qts, 17, 0x0123);
+    mdio_write(qts, 19, 0x2438);
+    mdio_write(qts, 31, 4);
+    g_assert_cmphex(mdio_read(qts, 16), ==, 0x3300);
+    mdio_write(qts, 31, 1);
+    g_assert_cmphex(mdio_read(qts, 17), ==, 0);
+    mdio_write(qts, 17, 0x5a5a);
+    mdio_write(qts, 31, 7);
+    g_assert_cmphex(mdio_read(qts, 16), ==, 0x7ffb);
+    g_assert_cmphex(mdio_read(qts, 17), ==, 0x0123);
+    g_assert_cmphex(mdio_read(qts, 19), ==, 0x2438);
+    /* registers 0 to 15 are the same on every page */
+    g_assert_cmphex(mdio_read(qts, MII_ANAR), ==, 0x01e1);
+    mdio_write(qts, 31, 1);
+    g_assert_cmphex(mdio_read(qts, 17), ==, 0x5a5a);
+    mdio_write(qts, 31, 0);
+    g_assert_cmphex(mdio_read(qts, 17), ==, 0x0abc);
+
+    /* the BMCR reset takes the RW/LI and RW/EFUS ones back to their values */
+    mdio_write(qts, MII_BMCR, BMCR_PDOWN | 0x1000);
+    mdio_write(qts, MII_BMCR, 0x8000);
+    g_assert_cmphex(mdio_read(qts, MII_BMCR), ==, 0x3100);
+    mdio_write(qts, 31, 7);
+    g_assert_cmphex(mdio_read(qts, 16), ==, 0x0ff2);
+    g_assert_cmphex(mdio_read(qts, 19), ==, 0x0030);
+
+    /* the link change flag, in register 30 of page 0, clears on read */
+    mdio_write(qts, 31, 0);
+    mdio_read(qts, 30);
+    g_assert_cmphex(mdio_read(qts, 30) & 0x0800, ==, 0);
+    mdio_write(qts, MII_BMCR, BMCR_PDOWN | 0x3100);
+    g_assert_cmphex(mdio_read(qts, 30) & 0x0800, ==, 0x0800);
+    g_assert_cmphex(mdio_read(qts, 30) & 0x0800, ==, 0);
+    qtest_quit(qts);
+
+    /* and the page and the pages' registers survive a reset with phy-keep */
+    qts = qtest_init("-machine ingenic-t31 -nic none "
+                     "-global ingenic-gmac.phy-id=0x001cc816 "
+                     "-global ingenic-gmac.phy-keep=on");
+    mdio_write(qts, 31, 7);
+    mdio_write(qts, 17, 0x0321);
+    qtest_system_reset(qts);
+    g_assert_cmphex(mdio_read(qts, 31), ==, 7);
+    g_assert_cmphex(mdio_read(qts, 17), ==, 0x0321);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1578,5 +1772,11 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-gmac/rx-wire", test_rx_wire);
     qtest_add_func("ingenic-gmac/nic-id", test_nic_id);
     qtest_add_func("ingenic-gmac/ephy", test_ephy);
+    qtest_add_data_func("ingenic-gmac/phy/reset", NULL, test_phy_reset);
+    qtest_add_data_func("ingenic-gmac/phy/keep", "", test_phy_reset);
+    qtest_add_data_func("ingenic-gmac/phy/clock-mac", NULL, test_phy_clock);
+    qtest_add_data_func("ingenic-gmac/phy/clock-phy", "", test_phy_clock);
+    qtest_add_func("ingenic-gmac/phy/pad", test_phy_pad);
+    qtest_add_func("ingenic-gmac/phy/rtl8201f", test_rtl8201f);
     return g_test_run();
 }
