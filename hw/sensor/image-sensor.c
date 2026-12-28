@@ -1275,6 +1275,21 @@ static const ImageSensorFlipRow image_sensor_flip_os02n10[] = {
       { B_BGGR, B_GBRG, B_RGGB, B_GRBG } },
 };
 
+/*
+ * jxf22 (T30): the vertical flip is bit 4 of 0x12 (the T20 and T21 drivers
+ * leave the code alone); ov2735b (T21, T30): bit 1 of 0x3f on page 1;
+ * gc2023 (T30): bit 1 of 0x17 on page 0
+ */
+static const ImageSensorFlipRow image_sensor_flip_jxf22[] = {
+    { 0x12, 0x10, { 0 }, 2, { 0x00, 0x10 }, { B_BGGR, B_GRBG } },
+};
+static const ImageSensorFlipRow image_sensor_flip_ov2735b[] = {
+    { 0x13f, 0x02, { 0 }, 2, { 0x00, 0x02 }, { B_BGGR, B_GRBG } },
+};
+static const ImageSensorFlipRow image_sensor_flip_gc2023[] = {
+    { 0x17, 0x02, { 0 }, 2, { 0x00, 0x02 }, { B_RGGB, B_GBRG } },
+};
+
 /* cv2003 (T41) bits 1:0 of 0x3028; cv8001 (T41) of 0x3034 */
 static const ImageSensorFlipRow image_sensor_flip_cv2003[] = {
     { 0x3028, 0x03, { 0 }, 4, { 0, 1, 2, 3 },
@@ -1294,7 +1309,9 @@ static const ImageSensorModel image_sensor_models[] = {
     { "jxf22",   0x40, 1, 0,     { { 0x0a, 0x0f }, { 0x0b, 0x22 } },
       .exposure = &image_sensor_soi_exposure,
       .line_time = &image_sensor_jxf22_line,
-      .bayer = IMAGE_SENSOR_BGGR },
+      .bayer = IMAGE_SENSOR_BGGR,
+      .flip = image_sensor_flip_jxf22,
+      .nflip = ARRAY_SIZE(image_sensor_flip_jxf22) },
     { "sc2232h", 0x30, 2, 0,     { { 0x3107, 0xcb }, { 0x3108, 0x07 },
                                    { 0x3109, 0x01 } },
       0x0100, 0x01,
@@ -1352,7 +1369,9 @@ static const ImageSensorModel image_sensor_models[] = {
       .bayer = IMAGE_SENSOR_BGGR, .drv_bayer = IMAGE_SENSOR_GRBG + 1 },
     /* gc2063 and gc4663 answer as gc2053 and gc4653 do */
     { "gc2023",  0x37, 1, 0xfe,  { { 0xf0, 0x20 }, { 0xf1, 0x23 } },
-      0xf2, 0x0f },
+      0xf2, 0x0f,
+      .flip = image_sensor_flip_gc2023,
+      .nflip = ARRAY_SIZE(image_sensor_flip_gc2023) },
     { "gc2063",  0x37, 1, 0xfe,  { { 0xf0, 0x20 }, { 0xf1, 0x53 } },
       .exposure = &image_sensor_gc2053_exposure,
       .lines = 1418, .lines_fps = 30 },
@@ -1495,7 +1514,9 @@ static const ImageSensorModel image_sensor_models[] = {
                                    { 0x04, 0x07 } },
       0x36, 0x01, true, .exposure = &image_sensor_ov2735b_exposure,
       .t21 = { 1595, 25 }, .line_time = &image_sensor_ov2735b_line,
-      .bayer = IMAGE_SENSOR_BGGR },
+      .bayer = IMAGE_SENSOR_BGGR,
+      .flip = image_sensor_flip_ov2735b,
+      .nflip = ARRAY_SIZE(image_sensor_flip_ov2735b) },
     { "ov9712",  0x30, 1, 0,     { { 0x0a, 0x97 }, { 0x0b, 0x11 } },
       0x09, 0x10, true, .line_time = &image_sensor_ov9712_line,
       .bayer = IMAGE_SENSOR_BGGR },
