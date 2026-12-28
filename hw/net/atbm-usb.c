@@ -188,7 +188,10 @@ static void atbm_usb_handle_reset(USBDevice *dev)
 
     s->out_len = 0;
     g_clear_pointer(&s->in, g_byte_array_unref);
-    atbm_core_hold(&s->core);
+    /* the USB side starts over; a chip on its own supply keeps its firmware */
+    if (!s->core.keep_state) {
+        atbm_core_hold(&s->core);
+    }
 }
 
 static void atbm_usb_handle_control(USBDevice *dev, USBPacket *p,
@@ -231,7 +234,7 @@ static void atbm_usb_handle_control(USBDevice *dev, USBPacket *p,
         }
         return;
     case VendorDeviceOutRequest | VENDOR_EP0_CMD:
-        /* the mailbox it rings is not in the startup indication */
+        atbm_core_doorbell(&s->core);
         return;
     }
     p->status = USB_RET_STALL;
@@ -346,6 +349,7 @@ static void atbm_usb_finalize(Object *obj)
 
 static const Property atbm_usb_props[] = {
     DEFINE_ATBM_PROPERTIES(AtbmUsbState, core),
+    DEFINE_PROP_BOOL("keep-state", AtbmUsbState, core.keep_state, false),
 };
 
 static int atbm_usb_post_load(void *opaque, int version_id)

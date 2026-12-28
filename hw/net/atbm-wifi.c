@@ -36,6 +36,16 @@
 #define CPU_HOLD                BIT(8)
 /* the firmware's count of host messages taken, which paces SDIO */
 #define XMITED_ADDR             0x09000100
+/*
+ * The shutdown handshake of the USB driver (atbm_usb_fw_sync): it writes
+ * 0x87690121 at the address the startup indication gives as its third
+ * config word, rings EP0 and waits for 0x87690122 four bytes on. Only the
+ * magic words are the driver's; the address is a guess in the firmware's
+ * SRAM, where the driver once tested for 0x090xxxxx.
+ */
+#define MBOX_ADDR               0x09000200
+#define MBOX_STOP               0x87690121
+#define MBOX_STOPPED            0x87690122
 /* ITCM and DTCM, where the firmware goes and nothing is read back */
 #define FIRMWARE_END            0x01000000
 
@@ -197,6 +207,9 @@ void atbm_core_write32(AtbmCore *c, uint32_t addr, uint32_t val)
     case EFUSE_INDEX_ADDR:
         c->efuse_byte = val >> 8;
         break;
+    case MBOX_ADDR:
+        g_hash_table_remove(c->mem, GUINT_TO_POINTER(MBOX_ADDR + 4));
+        break;
     case CPU_CTRL_ADDR:
         if (!(old & CPU_HOLD) && (val & CPU_HOLD)) {
             atbm_core_hold(c);
@@ -215,6 +228,8 @@ static void atbm_startup(void *opaque)
                    (c->wifi6 ? CAP_WIFI6_BLE : 0);
     uint8_t *p = ind;
 
+    g_hash_table_remove(c->mem, GUINT_TO_POINTER(MBOX_ADDR));
+    g_hash_table_remove(c->mem, GUINT_TO_POINTER(MBOX_ADDR + 4));
     c->iot = c->iot_only || (c->hera && !c->fw_written);
     /* the IoT drivers take the first four messages for a soft reset's debris */
     for (int i = 0; c->iot && i < IOT_JUNK_MSGS; i++) {
@@ -245,6 +260,9 @@ static void atbm_startup(void *opaque)
         stl_le_p(p, 8 | 2 << 16);
     } else {
         stl_le_p(p, 8 | 8 << 8 | 2 << 16 | (c->wifi6 ? 0 : 8u << 24));
+    }
+    if (c->keep_state) {
+        stl_le_p(p + 8, MBOX_ADDR);
     }
     stl_le_p(p + 12, XMITED_ADDR);
     p += 16;
@@ -306,6 +324,16 @@ void atbm_core_hold(AtbmCore *c)
 void atbm_core_run(AtbmCore *c)
 {
     timer_mod(c->boot, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 20);
+}
+
+void atbm_core_doorbell(AtbmCore *c)
+{
+    if (c->keep_state && atbm_core_read32(c, MBOX_ADDR) == MBOX_STOP) {
+        atbm_core_hold(c);
+        g_hash_table_insert(c->mem, GUINT_TO_POINTER(MBOX_ADDR + 4),
+                            GUINT_TO_POINTER(MBOX_STOPPED));
+        trace_atbm_mbox_stop();
+    }
 }
 
 void atbm_core_confirm(AtbmCore *c, uint16_t cnf, uint32_t status,

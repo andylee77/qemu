@@ -143,6 +143,12 @@ struct AtbmCore {
     uint32_t excap;
     /* struct efuse_headr's bytes before the MAC, as the efuse MIB gives them */
     uint8_t trims[9];
+    /*
+     * The chip has a supply of its own: a bus reset leaves its firmware
+     * running with what it had queued, and the startup indication names
+     * the mailbox of the shutdown handshake
+     */
+    bool keep_state;
     /* the Wi-Fi 6 drivers' dialect (atbm-606x branches) */
     bool wifi6;
     /* the die carries a Bluetooth LE controller the driver may start */
@@ -276,6 +282,8 @@ void atbm_core_finalize(AtbmCore *c);
 void atbm_core_hold(AtbmCore *c);
 /* The CPU let go: the firmware reports in shortly */
 void atbm_core_run(AtbmCore *c);
+/* The host rang the firmware's mailbox: a shutdown handshake stops it */
+void atbm_core_doorbell(AtbmCore *c);
 
 uint32_t atbm_core_read32(AtbmCore *c, uint32_t addr);
 void atbm_core_write32(AtbmCore *c, uint32_t addr, uint32_t val);

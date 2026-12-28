@@ -1689,6 +1689,24 @@ modelled.
 takes USB id 0x6162 in place of 0x6055 (the atbm6132cu package with its
 6162 option).
 
+The USB parts reset their firmware with the machine. A camera's chip has a
+supply of its own (the W7's enable pin is a GPIO of the SoC, which the
+reset leaves alone as far as is known), and on the Wansview W7 (T31L,
+ATBM6012B, kernel 7.4 or 3.10) a `reboot` with the module loaded hangs the
+board until it is power cycled, while after `rmmod` or with a `.shutdown`
+that does the driver's handshake it restarts. `keep-state=on` on a USB
+part leaves the firmware running over a bus reset, with what it had
+queued: the first read of bulk IN after the reboot returns the old startup
+indication, until the driver holds the CPU. It also puts the address of the
+shutdown mailbox into the startup indication (the driver does the handshake
+only when it is not zero): the host writes 0x87690121 there and rings
+EP0, the firmware stops, nothing more is queued and the answer 0x87690122
+is read four bytes on. The mailbox address is a guess (the words are the
+driver's). The model does not hang: where the board hangs, whether in the
+restart or in the next boot, is not known, and a guest with the property on
+reboots as it does without it. The default is the firmware reset with the
+machine.
+
 The ATBM6041 and ATBM6441 are AltoBeam's Hera parts, chip version 0x64.
 Their own firmware runs from flash, which is what their IoT drivers
 (eufy's atbm6041_wifi_sdio, thingino's atbm6441_wifi_sdio) take for
