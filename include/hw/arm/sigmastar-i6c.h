@@ -14,6 +14,7 @@
 #include "target/arm/cpu.h"
 #include "hw/intc/arm_gicv3.h"
 #include "hw/intc/sstar-intc.h"
+#include "hw/misc/sstar-riu.h"
 #include "qom/object.h"
 
 /* CPU physical map */
@@ -56,6 +57,7 @@ struct SigmaStarI6CMachineClass {
 
     const char *part;
     uint64_t dram_size;
+    uint32_t package;           /* 0: QFN88, 1: QFN128 */
 };
 
 struct SigmaStarI6CMachineState {
@@ -64,6 +66,7 @@ struct SigmaStarI6CMachineState {
     ARMCPU cpu;
     GICv3State gic;
     SStarIntcState intc;
+    SStarRiuState riu;
     MemoryRegion imi;
     struct arm_boot_info binfo;
 };
