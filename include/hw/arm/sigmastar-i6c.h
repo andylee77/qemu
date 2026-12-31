@@ -12,6 +12,7 @@
 #include "hw/core/boards.h"
 #include "hw/arm/boot.h"
 #include "target/arm/cpu.h"
+#include "hw/char/sstar-urdma.h"
 #include "hw/intc/arm_gicv3.h"
 #include "hw/intc/sstar-intc.h"
 #include "hw/misc/sstar-riu.h"
@@ -73,6 +74,7 @@ struct SigmaStarI6CMachineState {
     SStarTimerState timer;
     MemoryRegion imi;
     MemoryRegion uart_usr[I6C_NUM_UARTS];
+    SStarUrdmaState urdma[I6C_NUM_UARTS];
     struct arm_boot_info binfo;
 };
 
