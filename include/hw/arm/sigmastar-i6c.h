@@ -22,6 +22,7 @@
 #include "hw/misc/sstar-aesdma.h"
 #include "hw/misc/sstar-cmdq.h"
 #include "hw/misc/sstar-fsp.h"
+#include "hw/misc/sstar-ipu.h"
 #include "hw/misc/sstar-isp.h"
 #include "hw/misc/sstar-jpe.h"
 #include "hw/misc/sstar-miu-mmu.h"
@@ -41,6 +42,8 @@
 #define I6C_NOR_SIZE        0x02000000
 #define I6C_GICD_BASE       0x16000000
 #define I6C_GICR_BASE       0x16040000
+#define I6C_IPU_BASE        0x19000000
+#define I6C_IPU_SIZE        0x00390000
 #define I6C_RIU_BASE        0x1F000000
 #define I6C_RIU_SIZE        0x00400000
 #define I6C_DRAM_BASE       0x20000000
@@ -111,6 +114,7 @@ struct SigmaStarI6CMachineState {
     SStarVpuState vpu;
     SStarJpeState jpe;
     SStarBachState bach;
+    SStarIpuState ipu;
     OrIRQState miic_irq;
     MemoryRegion imi;
     MemoryRegion *dram_alias;
