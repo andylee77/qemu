@@ -352,7 +352,9 @@ qtests_aarch64 = \
   (config_all_devices.has_key('CONFIG_SIGMASTAR_I6C') ?
     ['sigmastar-i6c-regs-test', 'sigmastar-i6c-cpu-test',
      'sigmastar-i6c-flash-test', 'sigmastar-i6c-uart-test',
-     'sigmastar-i6c-sd-test',
+     'sigmastar-i6c-sd-test', 'sigmastar-i6c-rtc-test',
+     'sigmastar-i6c-crypto-test',
+     'sigmastar-i6c-usb-test',
      'sigmastar-i6c-gap-test',
      'sigmastar-i6c-boot-test'] : []) + \
   (config_all_devices.has_key('CONFIG_SIGMASTAR_I6C') and host_os != 'windows' ?
