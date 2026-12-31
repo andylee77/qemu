@@ -8,8 +8,9 @@
  * one without it, and the AE's histogram is the same either way. The box
  * stands still while the numbers change. The text reads the same over a white
  * picture, from a mirrored and an upside-down input (a T40's second and third
- * sensor) and from a machine saved and loaded. A long pause is not in the
- * frame rate, and a machine that is no known part names the family it is of.
+ * sensor), from one that is both (input 3, on a T23) and from a machine saved
+ * and loaded. A long pause is not in the frame rate, and a machine that is no
+ * known part names the family it is of.
  *
  * Copyright (c) 2026 andylee77 <andylee77@users.noreply.github.com>
  *
@@ -32,6 +33,7 @@
 #define T30_SCALER      0x130b0000
 #define T40_VIC(n)      (ISP + 0x80000 + (n) * 0x10000)
 #define T40_MDMA        0x300
+#define T23_VIC         (ISP + 0xe0000)
 #define BUF             0x00400000
 #define W               640
 #define H               360
@@ -646,18 +648,27 @@ static void test_mirror(void)
     qtest_quit(qts);
 }
 
-/* A @w x @h raw frame of a T40's third sensor, as VIC 2 stores it */
-static uint16_t *vic2_frame(int w, int h, bool on)
+/*
+ * A @w x @h raw frame of the sensor on @input, as a VIC stores it: a T40's
+ * VIC 2 for input 2, a T23's behind a MIPI switch for input 3
+ */
+static uint16_t *raw_frame(int input, int w, int h, bool on)
 {
-    const uint32_t v = T40_VIC(2), size = w * h * 2;
+    const bool sw = input == 3;
+    const uint32_t v = sw ? T23_VIC : T40_VIC(2), size = w * h * 2;
     uint16_t *raw = g_malloc(size);
-    QTestState *qts = qtest_initf("-machine ingenic-t40 "
+    QTestState *qts = qtest_initf("-machine %s "
                                   "-device image-sensor,mclk-gate=off,"
-                                  "bus=i2c0,fps=25,model=jxq03,input=2,"
+                                  "bus=i2c0,fps=25,model=jxq03,input=%d,"
                                   "motion=off,stamp=on,info=%s",
-                                  on ? "on" : "off");
+                                  sw ? "ingenic-t23 "
+                                  "-global ingenic-t31.mipi-switch=0" :
+                                  "ingenic-t40", input, on ? "on" : "off");
 
     qtest_writel(qts, CPM_CLKGR0, 0);
+    for (int i = 0; sw && i < 2; i++) {
+        qtest_set_irq_in(qts, "/machine/soc/isp", "mipi-switch", i, 1);
+    }
     qtest_writel(qts, v + 0x00c, 3);                    /* DVP */
     qtest_writel(qts, v + 0x010, 0x40000);              /* 12 bits */
     qtest_writel(qts, v + 0x004, w << 16 | h);
@@ -670,27 +681,34 @@ static uint16_t *vic2_frame(int w, int h, bool on)
     }
     qtest_writel(qts, v + T40_MDMA, 0x80010020);        /* a frame */
     qtest_writel(qts, v, 1);
+    if (sw) {
+        /* it waits ten frame times for channels, which are not set up here */
+        qtest_clock_step(qts, FRAME_NS * 12);
+    }
     qtest_memread(qts, BUF, raw, size);
     qtest_quit(qts);
     return raw;
 }
 
 /*
- * Input 2 sees it upside down, the ramp at the top: the box is there, centred
- * on the edge of the bars below it, or in a small picture right below the stamp
+ * Inputs 2 and 3 see it upside down, the ramp at the top: the box is there,
+ * centred on the edge of the bars below it, or in a small picture right below
+ * the stamp
  */
 static void test_flip(void)
 {
     static const struct {
-        int h, top;
+        int input, h, top;
+        const char *soc;
     } size[] = {
-        { H, H / 3 - BOX_H(3) / 2 }, { 180, 10 },
+        { 2, H, H / 3 - BOX_H(3) / 2, "T40N" }, { 2, 180, 10, "T40N" },
+        { 3, 140, 10, "T23N" },
     };
 
     for (int i = 0; i < ARRAY_SIZE(size); i++) {
         int h = size[i].h, top = size[i].top;
-        g_autofree uint16_t *off = vic2_frame(W, h, false);
-        g_autofree uint16_t *on = vic2_frame(W, h, true);
+        g_autofree uint16_t *off = raw_frame(size[i].input, W, h, false);
+        g_autofree uint16_t *on = raw_frame(size[i].input, W, h, true);
         g_autofree uint8_t *pic = g_malloc(W * h);
         g_autofree char *mode = g_strdup_printf("jxq03 640x%d 25 fps  ", h);
         unsigned n;
@@ -705,7 +723,7 @@ static void test_flip(void)
         for (int p = 0; p < W * h; p++) {
             pic[p] = on[p] ? 235 : 16;
         }
-        head_at(pic, top, "T40N", mode, &n);
+        head_at(pic, top, size[i].soc, mode, &n);
         g_assert_cmpuint(n, ==, 1);
     }
 }
