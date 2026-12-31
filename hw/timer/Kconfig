@@ -84,3 +84,6 @@ config INGENIC_SYSOST
 
 config INGENIC_TCU
     bool
+
+config SSTAR_TIMER
+    bool

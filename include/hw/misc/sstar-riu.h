@@ -40,6 +40,10 @@ static inline uint64_t sstar_riu_slot_read(uint16_t reg, hwaddr addr,
  * The new value of a register after a write. A 32-bit write takes bits
  * 15:0; its bits 31:16 (the vendor's bit-operation mask) are ignored, as
  * bits 15:0 already hold the complete value.
+ *
+ * A byte write takes the other byte from @reg. Where a written 1 clears a
+ * bit or starts something, pass 0 for it: the bits read as 1 in the byte
+ * not written would act too.
  */
 static inline uint16_t sstar_riu_slot_write(uint16_t reg, hwaddr addr,
                                             unsigned size, uint64_t value)
