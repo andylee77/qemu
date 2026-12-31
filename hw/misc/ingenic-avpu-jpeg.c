@@ -385,20 +385,27 @@ static void put_fill(Writer *w)
     }
 }
 
-/* The scan a block at a time, as the core does it: the reference */
+/*
+ * The scan a block at a time, as the core does it: the reference. With
+ * @h2v1 the MCU is 16x8, two luma blocks and one of each chroma (4:2:2),
+ * and @uv has a row for each luma row (NV16) instead of one for two.
+ */
 static uint32_t jpeg_scan_ref(const uint8_t *y, uint32_t ystride,
                               const uint8_t *uv, uint32_t cstride,
                               uint32_t width, uint32_t height, JpegDct *dct,
                               const uint32_t mul[2][64],
                               const uint8_t shift[2][64],
                               const IngenicAvpuJpegHuff huff[4],
-                              uint16_t restart, GByteArray *out)
+                              uint16_t restart, bool h2v1, GByteArray *out)
 {
     Writer w = { .out = out };
     int pred[3] = { 0 };
     uint32_t mcu = 0;
+    uint32_t mcu_h = h2v1 ? 8 : 16;
+    int luma_blocks = h2v1 ? 2 : 4;
+    uint32_t crows = h2v1 ? height : (height + 1) / 2;
 
-    for (uint32_t my = 0; my < height; my += 16) {
+    for (uint32_t my = 0; my < height; my += mcu_h) {
         for (uint32_t mx = 0; mx < width; mx += 16, mcu++) {
             int32_t px[64];
 
@@ -408,7 +415,7 @@ static uint32_t jpeg_scan_ref(const uint8_t *y, uint32_t ystride,
                 memset(pred, 0, sizeof(pred));
             }
 
-            for (int b = 0; b < 4; b++) {
+            for (int b = 0; b < luma_blocks; b++) {
                 if (mx + (b & 1) * 8 >= width || my + (b >> 1) * 8 >= height) {
                     put_code(&w, &huff[0], 0);
                     put_code(&w, &huff[1], 0x00);
@@ -428,7 +435,7 @@ static uint32_t jpeg_scan_ref(const uint8_t *y, uint32_t ystride,
             }
             for (int c = 0; c < 2; c++) {
                 for (int j = 0; j < 8; j++) {
-                    uint32_t yy = MIN(my / 2 + j, (height + 1) / 2 - 1);
+                    uint32_t yy = MIN((h2v1 ? my : my / 2) + j, crows - 1);
 
                     for (int i = 0; i < 8; i++) {
                         uint32_t xx = MIN(mx / 2 + i, (width + 1) / 2 - 1);
@@ -827,7 +834,7 @@ uint32_t ingenic_avpu_jpeg_job_finish(IngenicAvpuJpegJob *j, GByteArray *out)
         symbols = jpeg_scan_ref(j->y, j->ystride, j->uv, j->cstride,
                                 j->width, j->height,
                                 j->t32 ? dct_t32 : dct_el200, j->mul,
-                                j->shift, j->huff, j->restart, out);
+                                j->shift, j->huff, j->restart, false, out);
     } else if (j->bands == 1) {
         g_byte_array_append(out, j->out[0].buf, j->out[0].len);
         symbols = j->out[0].symbols;
@@ -904,6 +911,18 @@ uint32_t ingenic_avpu_jpeg_scan_t32(const uint8_t *y, uint32_t ystride,
 {
     return jpeg_scan(y, ystride, uv, cstride, width, height, true, mul,
                      shift, huff, restart, out);
+}
+
+uint32_t ingenic_avpu_jpeg_scan_422(const uint8_t *y, uint32_t ystride,
+                                    const uint8_t *uv, uint32_t cstride,
+                                    uint32_t width, uint32_t height,
+                                    const uint32_t mul[2][64],
+                                    const uint8_t shift[2][64],
+                                    const IngenicAvpuJpegHuff huff[4],
+                                    uint16_t restart, GByteArray *out)
+{
+    return jpeg_scan_ref(y, ystride, uv, cstride, width, height, dct_el200,
+                         mul, shift, huff, restart, true, out);
 }
 
 static void put_sof(GByteArray *out, uint32_t width, uint32_t height)
