@@ -14,10 +14,21 @@ apt-get install -y -qq --no-install-recommends \
 
 . /etc/os-release
 echo "== $PRETTY_NAME, $(uname -m), glibc $(ldd --version | sed -n '1s/.* //p')"
-for b in qemu-system-mipsel qemu-system-riscv32 qemu-system-nds32; do
+for b in qemu-system-mipsel qemu-system-riscv32 qemu-system-nds32 \
+         qemu-system-aarch64; do
   "/dist/$b" --version >/tmp/v
   echo "$b: $(head -n 1 /tmp/v)"
 done
 n=$(/dist/qemu-system-mipsel -machine help | grep -c ingenic)
 echo "ingenic machines: $n"
 [ "$n" -eq 11 ]
+# the SigmaStar machines and no other board
+# (configs/devices/aarch64-softmmu/sigmastar.mak)
+/dist/qemu-system-aarch64 -machine help | sed 1d > /tmp/m
+n=$(grep -c '^ssc37' /tmp/m)
+echo "sigmastar machines: $n"
+[ "$n" -eq 6 ]
+if grep -v -e '^ssc37' -e '^none ' /tmp/m; then
+  echo "qemu-system-aarch64 has machines beyond the SigmaStar ones"
+  exit 1
+fi
