@@ -776,6 +776,7 @@ config SIGMASTAR_I6C
     select SSTAR_RIU
     select SSTAR_RTCPWC
     select SSTAR_TIMER
+    select SSTAR_UHC
     select SSTAR_URDMA
     select UNIMP
 
