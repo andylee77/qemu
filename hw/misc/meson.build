@@ -179,6 +179,7 @@ system_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa_ec.c'))
 # SigmaStar devices
 system_ss.add(when: 'CONFIG_SSTAR_RIU', if_true: files('sstar-riu.c'))
 system_ss.add(when: 'CONFIG_SSTAR_FSP', if_true: files('sstar-fsp.c'))
+system_ss.add(when: 'CONFIG_SSTAR_MIU_MMU', if_true: files('sstar-miu-mmu.c'))
 system_ss.add(when: 'CONFIG_SSTAR_AESDMA', if_true: files('sstar-aesdma.c'))
 # the crypto engine's RSA; it has none without GMP
 system_ss.add(when: ['CONFIG_SSTAR_AESDMA', gmp], if_true: gmp)
