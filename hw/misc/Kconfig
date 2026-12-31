@@ -222,6 +222,9 @@ config SSTAR_RIU
 config SSTAR_FSP
     bool
 
+config SSTAR_AESDMA
+    bool
+
 config UNIMP
     bool
 

@@ -767,6 +767,7 @@ config SIGMASTAR_I6C
     select ARM_GIC
     select OR_IRQ
     select SERIAL_MM
+    select SSTAR_AESDMA
     select SSTAR_BDMA
     select SSTAR_EMAC
     select SSTAR_FCIE
