@@ -52,11 +52,13 @@
  *   isp0 0x57  bit 15 the DMA's done, latched
  *   isp1 0x57  bit 12 the ISP is idle, a level: no frame passes
  *
- * ISP0_GP_INT0 is the DMA's done: it comes only for a frame that went to
- * memory, with the source not masked. The other CMDQ sources come at every
- * frame's end. The rest of the set (0x50 to 0x57 of isp0, isp1 and isp2)
- * is storage. A frame whose VIF channel is turned off before its end leaves
- * the ISP busy, here, until a later frame ends.
+ * ISP0_GP_INT0 is the DMA's done: it comes for each frame at whose end
+ * block 0 is enabled, with the source not masked, and here also when nothing
+ * could be written (no address or no size, or over 8192 a side, a limit of
+ * this model's). The other CMDQ sources come at every frame's end. The rest
+ * of the set (0x50 to 0x57 of isp0, isp1 and isp2) is storage. A frame whose
+ * VIF channel is turned off before its end leaves the ISP busy, here, until
+ * a later frame ends.
  *
  * The groups' other sources are never raised, though the driver leaves many
  * of them unmasked: a camera takes 10 of these interrupts a frame, and a
