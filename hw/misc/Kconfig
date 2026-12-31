@@ -228,6 +228,9 @@ config SSTAR_AESDMA
 config SSTAR_MIU_MMU
     bool
 
+config SSTAR_CMDQ
+    bool
+
 config UNIMP
     bool
 
