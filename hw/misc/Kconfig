@@ -235,6 +235,10 @@ config SSTAR_VIF
     bool
     depends on IMAGE_SENSOR
 
+config SSTAR_ISP
+    bool
+    depends on IMAGE_SENSOR
+
 config SSTAR_SCL
     bool
     depends on IMAGE_SENSOR
