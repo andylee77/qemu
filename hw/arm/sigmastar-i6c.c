@@ -12,15 +12,18 @@
  * extension is absent and CRC32 present, as the silicon reports.
  *
  * Physical map:
+ *   0x00000000  not known (the boot ROM?): reads 0, ignores writes
  *   0x14000000  SPI NOR read window, 32 MiB
  *   0x16000000  GICv3: distributor, one redistributor at +0x40000
  *   0x1F000000  RIU, 4 MiB: banks 0x0000-0x0FFF (PM), 0x1000-0x1FFF;
  *               the UARTs are 16550s with their registers 8 bytes
  *               apart: UART0 (the console) at 0x1F221000, UART1 at
  *               0x1F221200 and the FUART at 0x1F220400
+ *   0x1F400000  not known: reads 0, ignores writes
  *   0x20000000  DRAM (MIU0), the part's in-package size, repeated up to
  *               0x50000000
  *   0xA0000000  IMI SRAM, 240 KiB
+ *   0xA003C000  not known: reads 0, ignores writes
  *
  * A -kernel boot enters the kernel in Secure SVC, as the vendor boot
  * chain does, after a stub in the IMI makes the Secure set-up the IPL
@@ -598,6 +601,25 @@ static void i6c_init(MachineState *machine)
     i6c_uart_init(s);
     i6c_fsp_init(s);
     i6c_bdma_init(s);
+    /*
+     * Below the flash window the bus answers: the vendor U-Boot reads
+     * address 0 (a NULL string) and goes on. What is there, the boot
+     * ROM or nothing, is not known; it reads 0 here.
+     */
+    create_unimplemented_device("sigmastar.low", 0, I6C_NOR_BASE);
+    /*
+     * Past the RIU window up to DRAM, and above the IMI, the bus
+     * completes a CPU access too: the vendor kernel loads below its ATAG
+     * list and stores to a link address with the MMU off, and boots.
+     * What answers there, an alias or nothing, is not known; it reads 0
+     * here and ignores writes.
+     */
+    /* not confirmed on silicon */
+    create_unimplemented_device("sigmastar.riu-gap",
+                                I6C_RIU_BASE + I6C_RIU_SIZE,
+                                I6C_DRAM_BASE - I6C_RIU_BASE - I6C_RIU_SIZE);
+    create_unimplemented_device("sigmastar.high", I6C_IMI_BASE + I6C_IMI_SIZE,
+                                4 * GiB - I6C_IMI_BASE - I6C_IMI_SIZE);
 
     s->binfo.loader_start = I6C_DRAM_BASE;
     s->binfo.ram_size = machine->ram_size;
