@@ -20,6 +20,7 @@
 #include "hw/core/cpu.h"
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
+#include "system/runstate.h"
 #include "hw/intc/ingenic-xburst2-ccu.h"
 
 /* Register offsets (XBurst2 Core PM, Table 8-1). */
@@ -103,13 +104,33 @@ static uint32_t ccu_cssr(IngenicXBurst2CcuState *s)
 
     for (unsigned i = 0; i < s->num_cpus; i++) {
         bool ss = (s->csrr >> i) & 1 ? s->slept[i]
-                                     : s->cpu[i] && s->cpu[i]->halted;
+                                     : s->cpu[i] && !s->releasing[i] &&
+                                       s->cpu[i]->halted;
 
         if (ss) {
             val |= 1u << i;
         }
     }
     return val;
+}
+
+/* On the released core's thread: nothing else may reset a vCPU */
+static void ccu_release_work(CPUState *cs, run_on_cpu_data data)
+{
+    IngenicXBurst2CcuState *s = data.host_ptr;
+
+    for (unsigned n = 0; n < s->num_cpus; n++) {
+        /* a hold or a system reset since the release cancels it */
+        if (s->cpu[n] != cs || !s->releasing[n]) {
+            continue;
+        }
+        s->releasing[n] = false;
+        cpu_reset(cs);
+        cpu_set_pc(cs, s->entry[n]);
+        cs->halted = 0;
+        /* the reset dropped what was raised since the release */
+        ccu_update_irqs(s);
+    }
 }
 
 static void ccu_release_core(IngenicXBurst2CcuState *s, unsigned n)
@@ -120,10 +141,9 @@ static void ccu_release_core(IngenicXBurst2CcuState *s, unsigned n)
         return;
     }
     s->slept[n] = false;
-    cpu_reset(cs);
-    cpu_set_pc(cs, s->rer);
-    cs->halted = 0;
-    qemu_cpu_kick(cs);
+    s->entry[n] = s->rer;
+    s->releasing[n] = true;
+    async_run_on_cpu(cs, ccu_release_work, RUN_ON_CPU_HOST_PTR(s));
 }
 
 static void ccu_hold_core(IngenicXBurst2CcuState *s, unsigned n)
@@ -133,9 +153,26 @@ static void ccu_hold_core(IngenicXBurst2CcuState *s, unsigned n)
     if (!cs) {
         return;
     }
-    s->slept[n] = cs->halted;
+    s->slept[n] = !s->releasing[n] && cs->halted;
+    s->releasing[n] = false;
     cs->halted = 1;
     qemu_cpu_kick(cs);
+}
+
+static void ccu_sync_work(CPUState *cs, run_on_cpu_data data)
+{
+}
+
+/* A stopped machine may be saved: let a queued release happen first */
+static void ccu_vm_state_change(void *opaque, bool running, RunState state)
+{
+    IngenicXBurst2CcuState *s = opaque;
+
+    for (unsigned n = 0; !running && n < s->num_cpus; n++) {
+        if (s->releasing[n]) {
+            run_on_cpu(s->cpu[n], ccu_sync_work, RUN_ON_CPU_NULL);
+        }
+    }
 }
 
 /*
@@ -375,6 +412,7 @@ static void ccu_reset_hold(Object *obj, ResetType type)
         ccu_hold_core(s, i);
     }
     memset(s->slept, 0, sizeof(s->slept));
+    memset(s->releasing, 0, sizeof(s->releasing));
 }
 
 static void ccu_realize(DeviceState *dev, Error **errp)
@@ -389,6 +427,7 @@ static void ccu_realize(DeviceState *dev, Error **errp)
     for (unsigned i = 0; i < s->num_cpus; i++) {
         s->cpu[i] = qemu_get_cpu(i);
     }
+    qemu_add_vm_change_state_handler(ccu_vm_state_change, s);
 }
 
 static void ccu_init(Object *obj)

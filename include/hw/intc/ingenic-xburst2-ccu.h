@@ -76,6 +76,9 @@ struct IngenicXBurst2CcuState {
     uint32_t bcer;      /* 0x1f00 bus exception control */
     uint32_t mbr[INGENIC_XBURST2_CCU_MAX_CORES]; /* 0x1000+N*4 mailbox */
     bool slept[INGENIC_XBURST2_CCU_MAX_CORES]; /* asleep when reset */
+    /* a release queued on the core's thread, and its RER; not migrated */
+    bool releasing[INGENIC_XBURST2_CCU_MAX_CORES];
+    uint32_t entry[INGENIC_XBURST2_CCU_MAX_CORES];
 };
 
 #endif /* HW_INTC_INGENIC_XBURST2_CCU_H */

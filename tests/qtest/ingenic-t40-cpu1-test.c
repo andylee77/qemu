@@ -12,6 +12,9 @@
  * probe; each stores Config1 and the Cause of the MXU3 instruction with
  * Status.CU2 set and clear.
  *
+ * The CCU's releases and holds take effect in the order CPU0 writes them,
+ * however fast they follow each other.
+ *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -37,8 +40,16 @@
 #define DONE_MAGIC      0x600d
 
 #define CCU_PA          0xb2200000
+#define CCU_CSSR        0x020
 #define CCU_CSRR        0x040
 #define CCU_RER         0xf00
+
+/* the release and hold test's words */
+#define MB_COUNT        0x200
+#define MB_HELD         0x204   /* CSSR after the last hold, then DONE */
+#define MB_GO           0x20c
+#define MB_FREE         0x210   /* CSSR right after the release, then DONE */
+#define ROUNDS          500
 
 #define CFG1_CPU0       0xbe6733dbu
 #define CFG1_NO_C2      0xbe67339bu
@@ -68,6 +79,11 @@ static uint32_t lw(int rt, int base, uint16_t off)
 static uint32_t beq(int rs, int rt, int16_t off)
 {
     return 0x10000000 | rs << 21 | rt << 16 | (uint16_t)off;
+}
+
+static uint32_t bne(int rs, int rt, int16_t off)
+{
+    return 0x14000000 | rs << 21 | rt << 16 | (uint16_t)off;
 }
 
 static uint32_t mfc0(int rt, int rd, int sel)
@@ -142,14 +158,33 @@ static unsigned emit_probe(uint32_t *code, unsigned k, int cpu)
     return k;
 }
 
-static char *image(void)
+static char *write_image(const uint32_t *code, unsigned k)
 {
     size_t size = 1024;
     g_autofree uint8_t *img = g_malloc0(64 + size);
-    uint32_t code[256];
-    unsigned k = 0, cpu1, i;
     char *path;
     int fd = g_file_open_tmp("ingenic-t40-cpu1-XXXXXX", &path, NULL);
+
+    g_assert(4 * k <= size);
+    for (unsigned i = 0; i < k; i++) {
+        stl_le_p(img + 64 + 4 * i, code[i]);
+    }
+    stl_be_p(img, 0x27051956);
+    stl_be_p(img + 12, size);
+    stl_be_p(img + 16, PROG_LOAD);
+    stl_be_p(img + 20, PROG_LOAD);
+    img[28] = 5;                        /* Linux */
+    img[29] = 5;                        /* MIPS */
+    img[30] = 2;                        /* kernel */
+    g_assert(write(fd, img, 64 + size) == 64 + size);
+    close(fd);
+    return path;
+}
+
+static char *image(void)
+{
+    uint32_t code[256];
+    unsigned k = 0, cpu1, i;
 
 #define I(x) (code[k++] = (x))
 #define LI(r, v) do {                           \
@@ -185,20 +220,100 @@ static char *image(void)
     }
 #undef LI
 #undef I
-    g_assert(4 * k <= size);
-    for (i = 0; i < k; i++) {
-        stl_le_p(img + 64 + 4 * i, code[i]);
+    return write_image(code, k);
+}
+
+/* CPU0 releases and holds CPU1, which counts, back to back */
+static char *order_image(void)
+{
+    uint32_t code[64];
+    unsigned k = 0, loop, cpu1;
+
+#define I(x) (code[k++] = (x))
+#define LI(r, v) do {                           \
+        I(lui(r, (v) >> 16));                   \
+        I(ori(r, r, (v) & 0xffff));             \
+    } while (0)
+    LI(S0, MB_VA);
+    LI(T2, CCU_PA);
+    /* RER, patched below */
+    cpu1 = k;
+    LI(T1, PROG_LOAD);
+    I(sw(T1, T2, CCU_RER));
+    I(addiu(T3, ZERO, 2));
+    I(addiu(T0, ZERO, ROUNDS));
+    loop = k;
+    I(sw(ZERO, T2, CCU_CSRR));
+    I(sw(T3, T2, CCU_CSRR));
+    I(addiu(T0, T0, -1));
+    code[k] = bne(T0, ZERO, loop - k - 1);
+    k++;
+    I(0);
+    I(lw(T1, T2, CCU_CSSR));
+    I(sw(T1, S0, MB_HELD));
+    LI(T1, DONE_MAGIC);
+    I(sw(T1, S0, MB_HELD + 4));
+    I(lw(T1, S0, MB_GO));
+    I(beq(T1, ZERO, -2));
+    I(0);
+    I(sw(ZERO, T2, CCU_CSRR));
+    I(lw(T1, T2, CCU_CSSR));
+    I(sw(T1, S0, MB_FREE));
+    LI(T1, DONE_MAGIC);
+    I(sw(T1, S0, MB_FREE + 4));
+    I(beq(ZERO, ZERO, -1));
+    I(0);
+    code[cpu1 + 1] = ori(T1, T1, (PROG_LOAD + 4 * k) & 0xffff);
+    LI(S0, MB_VA);
+    loop = k;
+    I(lw(T1, S0, MB_COUNT));
+    I(addiu(T1, T1, 1));
+    I(sw(T1, S0, MB_COUNT));
+    code[k] = beq(ZERO, ZERO, loop - k - 1);
+    k++;
+    I(0);
+#undef LI
+#undef I
+    g_assert(k <= ARRAY_SIZE(code));
+    return write_image(code, k);
+}
+
+static void wait_word(QTestState *qts, uint32_t off, uint32_t val)
+{
+    int t;
+
+    for (t = 0; t < 3000 && qtest_readl(qts, MB_PA + off) != val; t++) {
+        g_usleep(10 * 1000);
     }
-    stl_be_p(img, 0x27051956);
-    stl_be_p(img + 12, size);
-    stl_be_p(img + 16, PROG_LOAD);
-    stl_be_p(img + 20, PROG_LOAD);
-    img[28] = 5;                        /* Linux */
-    img[29] = 5;                        /* MIPS */
-    img[30] = 2;                        /* kernel */
-    g_assert(write(fd, img, 64 + size) == 64 + size);
-    close(fd);
-    return path;
+    g_assert_cmphex(qtest_readl(qts, MB_PA + off), ==, val);
+}
+
+static void test_order(const void *data)
+{
+    g_autofree char *img = order_image();
+    QTestState *qts = qtest_initf("-machine %s -smp 2 -m 128 -kernel %s "
+                                  "-accel tcg", (const char *)data, img);
+    uint32_t count;
+    int t;
+
+    /* the last write was a hold: CPU1 stands still */
+    wait_word(qts, MB_HELD + 4, DONE_MAGIC);
+    g_assert_cmphex(qtest_readl(qts, MB_PA + MB_HELD), ==, 0);
+    g_usleep(100 * 1000);
+    count = qtest_readl(qts, MB_PA + MB_COUNT);
+    g_usleep(200 * 1000);
+    g_assert_cmpuint(qtest_readl(qts, MB_PA + MB_COUNT), ==, count);
+
+    /* and released once more it runs, reading awake at once */
+    qtest_writel(qts, MB_PA + MB_GO, 1);
+    wait_word(qts, MB_FREE + 4, DONE_MAGIC);
+    g_assert_cmphex(qtest_readl(qts, MB_PA + MB_FREE), ==, 0);
+    for (t = 0; t < 3000 && qtest_readl(qts, MB_PA + MB_COUNT) == count; t++) {
+        g_usleep(10 * 1000);
+    }
+    g_assert_cmpuint(qtest_readl(qts, MB_PA + MB_COUNT), !=, count);
+    qtest_quit(qts);
+    unlink(img);
 }
 
 static uint32_t exc_code(uint32_t cause)
@@ -264,5 +379,9 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     qtest_add_data_func("ingenic-t40-cpu1/t40", "ingenic-t40", test_cpu1);
     qtest_add_data_func("ingenic-t40-cpu1/t41", "ingenic-t41", test_cpu1);
+    qtest_add_data_func("ingenic-t40-cpu1/t40-order", "ingenic-t40",
+                        test_order);
+    qtest_add_data_func("ingenic-t40-cpu1/t41-order", "ingenic-t41",
+                        test_order);
     return g_test_run();
 }
