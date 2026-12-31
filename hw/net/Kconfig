@@ -260,3 +260,6 @@ config WIFI_RSN
 
 config INGENIC_A1_XGMAC
     bool
+
+config SSTAR_EMAC
+    bool
