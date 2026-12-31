@@ -29,6 +29,10 @@
 #define I6C_RIU_BASE        0x1F000000
 #define I6C_RIU_SIZE        0x00400000
 #define I6C_DRAM_BASE       0x20000000
+#define I6C_DRAM_WINDOW     0x80000000
+#define I6C_MIU_MMU_BASE    0x50000000
+#define I6C_DRAM_MIN        0x00100000
+#define I6C_DRAM_MAX        0x10000000
 #define I6C_IMI_BASE        0xA0000000
 #define I6C_IMI_SIZE        0x0003C000
 
@@ -78,6 +82,7 @@ struct SigmaStarI6CMachineState {
     SStarFspState fsp;
     SStarBdmaState bdma[I6C_NUM_BDMA];
     MemoryRegion imi;
+    MemoryRegion *dram_alias;
     MemoryRegion uart_usr[I6C_NUM_UARTS];
     SStarUrdmaState urdma[I6C_NUM_UARTS];
     struct arm_boot_info binfo;
