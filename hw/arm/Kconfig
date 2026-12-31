@@ -769,6 +769,7 @@ config SIGMASTAR_I6C
     select OR_IRQ
     select SERIAL_MM
     select SSTAR_AESDMA
+    select SSTAR_BACH
     select SSTAR_BDMA
     select SSTAR_CMDQ
     select SSTAR_EMAC
