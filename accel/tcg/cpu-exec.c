@@ -255,8 +255,7 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
         return NULL;
     }
 
-    jc->array[hash].pc = key;
-    qatomic_set(&jc->array[hash].tb, tb);
+    tb_jmp_cache_fill(jc, hash, key, tb);
 
 hit:
     /*
@@ -992,9 +991,6 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
 
             tb = tb_lookup(cpu, s);
             if (tb == NULL) {
-                CPUJumpCache *jc;
-                uint32_t h;
-
                 mmap_lock();
                 tb = tb_gen_code(cpu, s);
                 mmap_unlock();
@@ -1003,10 +999,9 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                  * We add the TB in the virtual pc hash table
                  * for the fast lookup
                  */
-                h = tb_jmp_cache_hash_func(s.pc);
-                jc = cpu->tb_jmp_cache;
-                jc->array[h].pc = tb_jmp_cache_key(cpu, s.pc);
-                qatomic_set(&jc->array[h].tb, tb);
+                tb_jmp_cache_fill(cpu->tb_jmp_cache,
+                                  tb_jmp_cache_hash_func(s.pc),
+                                  tb_jmp_cache_key(cpu, s.pc), tb);
             }
 
 #ifndef CONFIG_USER_ONLY

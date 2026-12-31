@@ -9,12 +9,18 @@
 #ifndef ACCEL_TCG_TB_JMP_CACHE_H
 #define ACCEL_TCG_TB_JMP_CACHE_H
 
+#include "qemu/bitmap.h"
 #include "qemu/rcu.h"
 #include "exec/cpu-common.h"
 
 /* A guest system with a camera's software goes through 9000 TBs in seconds */
 #define TB_JMP_CACHE_BITS 14
 #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
+
+/* A flush empties the groups of 64 slots in which one was filled */
+#define TB_JMP_GROUP_BITS 6
+#define TB_JMP_GROUP_SIZE (1 << TB_JMP_GROUP_BITS)
+#define TB_JMP_GROUPS (TB_JMP_CACHE_SIZE >> TB_JMP_GROUP_BITS)
 
 /*
  * Invalidated in parallel; all accesses to 'tb' must be atomic.
@@ -26,6 +32,14 @@
  */
 typedef struct CPUJumpCache {
     struct rcu_head rcu;
+#ifndef CONFIG_USER_ONLY
+    /*
+     * The groups filled since the last flush. Not atomic: the CPU itself
+     * fills and flushes. Another thread may flush only while this CPU does
+     * not run, as tlb_flush() asks, for example to release it from reset.
+     */
+    DECLARE_BITMAP(filled, TB_JMP_GROUPS);
+#endif
     struct {
         TranslationBlock *tb;
         vaddr pc;
@@ -41,5 +55,12 @@ static inline vaddr tb_jmp_cache_key(const CPUState *cpu, vaddr pc)
     }
     return pc;
 }
+
+/*
+ * Put @tb in slot @hash, for an entry whose pc is @key. Not inline: this is
+ * for a lookup that missed, and one that hits is faster without it.
+ */
+void tb_jmp_cache_fill(CPUJumpCache *jc, uint32_t hash, vaddr key,
+                       TranslationBlock *tb);
 
 #endif /* ACCEL_TCG_TB_JMP_CACHE_H */

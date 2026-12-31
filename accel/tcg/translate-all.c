@@ -675,6 +675,16 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
 
 #endif /* CONFIG_USER_ONLY */
 
+void tb_jmp_cache_fill(CPUJumpCache *jc, uint32_t hash, vaddr key,
+                       TranslationBlock *tb)
+{
+#ifndef CONFIG_USER_ONLY
+    set_bit(hash >> TB_JMP_GROUP_BITS, jc->filled);
+#endif
+    jc->array[hash].pc = key;
+    qatomic_set(&jc->array[hash].tb, tb);
+}
+
 /*
  * Called by generic code at e.g. cpu reset after cpu creation,
  * therefore we must be prepared to allocate the jump cache.
@@ -688,9 +698,25 @@ void tcg_flush_jmp_cache(CPUState *cpu)
         return;
     }
 
+#ifdef CONFIG_USER_ONLY
+    /* This can be another CPU's, and that one running */
     for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
         qatomic_set(&jc->array[i].tb, NULL);
     }
+#else
+    /*
+     * An ARM guest flushes at each write of its domain register, which Linux
+     * does at every entry to the kernel: few slots were filled since.
+     */
+    for (unsigned long g = find_first_bit(jc->filled, TB_JMP_GROUPS);
+         g < TB_JMP_GROUPS;
+         g = find_next_bit(jc->filled, TB_JMP_GROUPS, g + 1)) {
+        for (int i = 0; i < TB_JMP_GROUP_SIZE; i++) {
+            qatomic_set(&jc->array[(g << TB_JMP_GROUP_BITS) + i].tb, NULL);
+        }
+    }
+    bitmap_zero(jc->filled, TB_JMP_GROUPS);
+#endif
 }
 
 void tcg_set_jmp_cache_space(CPUState *cpu, uint32_t from, uint32_t to,
