@@ -42,7 +42,9 @@ bool sstar_ipu_net_matches(const SStarIpuNet *net,
                            const uint8_t *table, uint32_t table_len);
 
 /*
- * The check that failed and in which layer, or NULL
+ * The check that failed and in which layer, or NULL. An error of the
+ * stream is there from the start and stays; one of the weights and tables
+ * is found by sstar_ipu_net_run() and goes when they change.
  */
 const char *sstar_ipu_net_error(const SStarIpuNet *net, unsigned *layer);
 /* Whether there is an error that stays */
@@ -64,5 +66,21 @@ const SStarIpuRange *sstar_ipu_net_section0(const SStarIpuNet *net,
 
 /* The bytes the net reads of its picture, from the first on */
 uint32_t sstar_ipu_net_picture(const SStarIpuNet *net);
+
+/*
+ * Compute the outputs from @section0 (g_malloc'ed and taken over, @size
+ * bytes as above, 0 where it is in no range) and @picture. False on an
+ * error, or if @cancel was set meanwhile.
+ */
+bool sstar_ipu_net_run(SStarIpuNet *net, uint8_t *section0,
+                       const uint8_t *picture, const bool *cancel);
+
+/*
+ * Output @i of the last run: its bytes from the first on, and the @n
+ * ranges of them, in ascending order, that the network writes
+ */
+const uint8_t *sstar_ipu_net_output(const SStarIpuNet *net, unsigned i,
+                                    const SStarIpuRange **ranges,
+                                    unsigned *n);
 
 #endif /* HW_MISC_SSTAR_IPU_NET_H */
