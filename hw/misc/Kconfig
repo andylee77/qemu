@@ -235,6 +235,11 @@ config SSTAR_VIF
     bool
     depends on IMAGE_SENSOR
 
+config SSTAR_SCL
+    bool
+    depends on IMAGE_SENSOR
+    select SSTAR_MIU_MMU
+
 config UNIMP
     bool
 

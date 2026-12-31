@@ -779,6 +779,7 @@ config SIGMASTAR_I6C
     select SSTAR_MIU_MMU
     select SSTAR_RIU
     select SSTAR_RTCPWC
+    select SSTAR_SCL
     select SSTAR_TIMER
     select SSTAR_UHC
     select SSTAR_URDMA

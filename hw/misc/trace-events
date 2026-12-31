@@ -13,6 +13,11 @@ sstar_cmdq_event(int n) "source %d"
 # sstar-vif.c
 sstar_vif_frame(uint64_t frame, const char *what) "frame %" PRIu64 " %s"
 
+# sstar-scl.c
+sstar_scl_frame(int inst, uint64_t frame, const char *what) "instance %d frame %" PRIu64 " %s"
+sstar_scl_mem(const char *what) "instance 2 frame from memory %s"
+sstar_scl_output(int port, uint32_t w, uint32_t h, uint64_t addr) "port %d %ux%u at 0x%" PRIx64
+
 # sstar-miu-mmu.c
 sstar_miu_mmu_ctrl(uint16_t ctrl) "ctrl 0x%04x"
 sstar_miu_mmu_map(unsigned entry, unsigned page) "entry 0x%03x -> page 0x%03x"
