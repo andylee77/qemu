@@ -178,6 +178,7 @@ system_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa_ec.c'))
 
 # SigmaStar devices
 system_ss.add(when: 'CONFIG_SSTAR_RIU', if_true: files('sstar-riu.c'))
+system_ss.add(when: 'CONFIG_SSTAR_FSP', if_true: files('sstar-fsp.c'))
 
 # Ingenic devices
 system_ss.add(when: 'CONFIG_INGENIC_A1_CPM', if_true: files('ingenic-a1-cpm.c'))

@@ -219,6 +219,9 @@ config AUX
 config SSTAR_RIU
     bool
 
+config SSTAR_FSP
+    bool
+
 config UNIMP
     bool
 

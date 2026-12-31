@@ -15,6 +15,7 @@
 #include "hw/char/sstar-urdma.h"
 #include "hw/intc/arm_gicv3.h"
 #include "hw/intc/sstar-intc.h"
+#include "hw/misc/sstar-fsp.h"
 #include "hw/misc/sstar-riu.h"
 #include "hw/timer/sstar-timer.h"
 #include "qom/object.h"
@@ -72,10 +73,12 @@ struct SigmaStarI6CMachineState {
     SStarIntcState intc;
     SStarRiuState riu;
     SStarTimerState timer;
+    SStarFspState fsp;
     MemoryRegion imi;
     MemoryRegion uart_usr[I6C_NUM_UARTS];
     SStarUrdmaState urdma[I6C_NUM_UARTS];
     struct arm_boot_info binfo;
+    uint32_t flash_jedec;
 };
 
 #endif /* HW_ARM_SIGMASTAR_I6C_H */
