@@ -31,3 +31,7 @@ config AXIADO_SDHCI
 config INGENIC_MSC
     bool
     select SD
+
+config SSTAR_FCIE
+    bool
+    select SD
