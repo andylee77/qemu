@@ -4,6 +4,9 @@ config HEATHROW_PIC
 config INGENIC_INTC
     bool
 
+config SSTAR_INTC
+    bool
+
 config INGENIC_XBURST2_CCU
     bool
 

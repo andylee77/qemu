@@ -1,0 +1,56 @@
+/*
+ * SigmaStar RIU register bus: 16-bit registers in 4-byte slots
+ *
+ * Copyright (c) 2026 andylee77 <andylee77@users.noreply.github.com>
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#ifndef HW_MISC_SSTAR_RIU_H
+#define HW_MISC_SSTAR_RIU_H
+
+#include "exec/hwaddr.h"
+#include "qemu/bitops.h"
+
+/*
+ * Register r of a bank sits at byte r * 4. A 16-bit or 32-bit access at
+ * the slot takes the whole register (bits 31:16 read 0); a byte access
+ * at +0 or +1 takes its low or high byte. Bytes +2 and +3 read 0 and
+ * ignore writes.
+ */
+#define SSTAR_RIU_REG(addr)     ((addr) >> 2)
+
+static inline uint64_t sstar_riu_slot_read(uint16_t reg, hwaddr addr,
+                                           unsigned size)
+{
+    unsigned byte = addr & 3;
+
+    if (byte >= 2) {
+        return 0;
+    }
+    if (size == 1) {
+        return (reg >> (byte * 8)) & 0xff;
+    }
+    return reg;
+}
+
+/*
+ * The new value of a register after a write. A 32-bit write takes bits
+ * 15:0; its bits 31:16 (the vendor's bit-operation mask) are ignored, as
+ * bits 15:0 already hold the complete value.
+ */
+static inline uint16_t sstar_riu_slot_write(uint16_t reg, hwaddr addr,
+                                            unsigned size, uint64_t value)
+{
+    unsigned byte = addr & 3;
+
+    if (byte >= 2) {
+        return reg;
+    }
+    if (size == 1) {
+        return deposit32(reg, byte * 8, 8, value);
+    }
+    return value;
+}
+
+#endif /* HW_MISC_SSTAR_RIU_H */
