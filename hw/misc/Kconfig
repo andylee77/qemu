@@ -251,6 +251,11 @@ config SSTAR_VPU
     select SSTAR_MIU_MMU
     select SSTAR_SCL
 
+config SSTAR_JPE
+    bool
+    select INGENIC_AVPU_JPEG
+    select SSTAR_MIU_MMU
+
 config UNIMP
     bool
 
