@@ -77,7 +77,7 @@ aarch64, macOS and Windows (the SigmaStar machines for Linux only), runs
 the Ingenic and SigmaStar qtests on both Linux builds and the
 device-page checks on x86_64, and checks that the Linux binaries start
 on Debian 12 and 13 and Ubuntu 24.04 and 26.04. It runs on an
-`ingenic-*` tag, which also publishes the release, and on demand on any
+`thingino-*` tag, which also publishes the release, and on demand on any
 branch, a fork's included:
 
 ```sh

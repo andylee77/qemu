@@ -2,7 +2,7 @@ name: Build Ingenic QEMU
 
 on:
   push:
-    tags: [ 'ingenic-*' ]
+    tags: [ 'thingino-*' ]
   release:
     types: [ published ]
   workflow_dispatch:
@@ -570,7 +570,7 @@ jobs:
   release:
     name: Publish release on tag
     needs: [linux, linux-arm64, linux-clang, windows, distros]
-    if: startsWith(github.ref, 'refs/tags/ingenic-')
+    if: startsWith(github.ref, 'refs/tags/thingino-')
     runs-on: ubuntu-26.04
     permissions:
       contents: write
@@ -607,7 +607,7 @@ jobs:
   release-macos:
     name: Attach the macOS bundle
     needs: [macos, release]
-    if: startsWith(github.ref, 'refs/tags/ingenic-')
+    if: startsWith(github.ref, 'refs/tags/thingino-')
     runs-on: ubuntu-26.04
     permissions:
       contents: write
@@ -633,7 +633,7 @@ jobs:
   release-wasm:
     name: Attach the WebAssembly bundle
     needs: [wasm, release]
-    if: startsWith(github.ref, 'refs/tags/ingenic-')
+    if: startsWith(github.ref, 'refs/tags/thingino-')
     runs-on: ubuntu-26.04
     continue-on-error: true
     permissions:
