@@ -44,7 +44,8 @@ typedef struct ImageSensorSceneCache {
 
 /*
  * The parts whose tuning files give a model its raw response; the same
- * sensor's differs from part to part
+ * sensor's differs from part to part. They also tell apart a sensor's modes
+ * whose registers look alike under two SoCs' drivers (ImageSensorLineMode).
  */
 typedef enum ImageSensorRawPart {
     IMAGE_SENSOR_PART_NONE,
@@ -57,6 +58,7 @@ typedef enum ImageSensorRawPart {
     IMAGE_SENSOR_PART_T33,
     IMAGE_SENSOR_PART_T32PRO,
     IMAGE_SENSOR_PART_APICAL,       /* the T10, T20 and T30's files */
+    IMAGE_SENSOR_PART_I6C,          /* SigmaStar Infinity6C drivers */
 } ImageSensorRawPart;
 
 /*
