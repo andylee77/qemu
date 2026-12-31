@@ -36,3 +36,6 @@ config K230_GSDMA
 
 config INGENIC_PDMA
     bool
+
+config SSTAR_BDMA
+    bool
