@@ -14,6 +14,10 @@
  * Physical map:
  *   0x14000000  SPI NOR read window, 32 MiB
  *   0x16000000  GICv3: distributor, one redistributor at +0x40000
+ *   0x1F000000  RIU, 4 MiB: banks 0x0000-0x0FFF (PM), 0x1000-0x1FFF;
+ *               the UARTs are 16550s with their registers 8 bytes
+ *               apart: UART0 (the console) at 0x1F221000, UART1 at
+ *               0x1F221200 and the FUART at 0x1F220400
  *   0xA0000000  IMI SRAM, 240 KiB
  *
  * A -kernel boot enters the kernel in Secure SVC, as the vendor boot
@@ -26,6 +30,7 @@
 #include "qapi/error.h"
 #include "hw/arm/sigmastar-i6c.h"
 #include "hw/core/boards.h"
+#include "hw/char/serial-mm.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/misc/unimp.h"
 #include "qobject/qlist.h"
@@ -156,6 +161,93 @@ static void i6c_timer_init(SigmaStarI6CMachineState *s)
     }
 }
 
+/* The UARTs' MPLL clock, 172.8 MHz */
+#define I6C_UART_CLK_HZ     172800000
+
+/* In the order of the serial ports: ttyS0, ttyS1, ttyS2 */
+static const struct {
+    hwaddr base;
+    int line;                   /* main intc IRQ line */
+} i6c_uarts[I6C_NUM_UARTS] = {
+    { 0x1F221000, 34 },         /* UART0, the console */
+    { 0x1F221200, 28 },         /* UART1 */
+    { 0x1F220400, 47 },         /* FUART */
+};
+
+/*
+ * The registers after the 16550's, each in the low half of a 4-byte
+ * slot: USR in the scratch slot (offset 0x38): bit 0 busy, bit 1 TX FIFO
+ * not full, bit 2 TX FIFO empty; TFL (0x40) and RFL (0x48), the TX and
+ * RX FIFO levels. The vendor drivers poll USR before each byte and
+ * before a line-control change. Transmission here does not take line
+ * time, so the core is never busy.
+ */
+#define I6C_UART_USR        0x38
+#define I6C_UART_EXT_SIZE   0x14
+#define UART_EXT_USR        0x00
+#define UART_EXT_TFL        0x08
+#define UART_EXT_RFL        0x10
+#define USR_TFNF            BIT(1)
+#define USR_TFE             BIT(2)
+#define LSR_DR              0x01
+#define LSR_THRE            0x20
+#define FCR_FE              0x01
+
+static uint64_t i6c_uart_usr_read(void *opaque, hwaddr addr, unsigned size)
+{
+    SerialState *ser = &SERIAL_MM(opaque)->serial;
+    uint32_t v = 0;
+
+    switch (addr) {
+    case UART_EXT_USR:
+        if (!fifo8_is_full(&ser->xmit_fifo)) {
+            v |= USR_TFNF;
+        }
+        if (ser->lsr & LSR_THRE) {
+            v |= USR_TFE;
+        }
+        break;
+    case UART_EXT_TFL:
+        v = fifo8_num_used(&ser->xmit_fifo);
+        break;
+    case UART_EXT_RFL:
+        /* Without the FIFOs the level is the holding register's */
+        v = ser->fcr & FCR_FE ? fifo8_num_used(&ser->recv_fifo)
+                              : !!(ser->lsr & LSR_DR);
+        break;
+    }
+    return v;
+}
+
+static void i6c_uart_usr_write(void *opaque, hwaddr addr, uint64_t value,
+                               unsigned size)
+{
+}
+
+static const MemoryRegionOps i6c_uart_usr_ops = {
+    .read = i6c_uart_usr_read,
+    .write = i6c_uart_usr_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void i6c_uart_init(SigmaStarI6CMachineState *s)
+{
+    for (int i = 0; i < ARRAY_SIZE(i6c_uarts); i++) {
+        SerialMM *smm = serial_mm_init(get_system_memory(), i6c_uarts[i].base,
+                                       3, i6c_intc_line(s, false,
+                                                        i6c_uarts[i].line),
+                                       I6C_UART_CLK_HZ / 16, serial_hd(i),
+                                       DEVICE_LITTLE_ENDIAN);
+
+        memory_region_init_io(&s->uart_usr[i], OBJECT(smm), &i6c_uart_usr_ops,
+                              smm, "sigmastar.uart-ext", I6C_UART_EXT_SIZE);
+        memory_region_add_subregion_overlap(get_system_memory(),
+                                            i6c_uarts[i].base + I6C_UART_USR,
+                                            &s->uart_usr[i], 2);
+    }
+}
+
 static void i6c_init(MachineState *machine)
 {
     SigmaStarI6CMachineState *s = SIGMASTAR_I6C_MACHINE(machine);
@@ -186,6 +278,7 @@ static void i6c_init(MachineState *machine)
     /* Storage for every bank; blocks with a model of their own go on top */
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->riu), 0, I6C_RIU_BASE, -1);
     i6c_timer_init(s);
+    i6c_uart_init(s);
     create_unimplemented_device("sigmastar.nor-xiu", I6C_NOR_BASE,
                                 I6C_NOR_SIZE);
 
