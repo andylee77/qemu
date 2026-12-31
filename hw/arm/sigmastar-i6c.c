@@ -29,6 +29,8 @@
  *               input: VIF 0x1308-0x130A, ISP 0x1302-0x1304, SCL
  *               0x1210-0x1211
  *   0x1F343C00  the EMAC's 32-bit register view
+ *   0x1F34D000  the video encoder's 32-bit registers (H.264, H.265), its
+ *               RIU side at bank 0x162A
  *   0x1F400000  not known: reads 0, ignores writes
  *   0x20000000  DRAM (MIU0), the part's in-package size, repeated up to
  *   0x50000000  the rest of the decode, through the MIU MMU's table
@@ -546,6 +548,34 @@ static void i6c_video_init(SigmaStarI6CMachineState *s)
     }
 }
 
+/*
+ * The video encoder's host interface: 32-bit registers, not the RIU's,
+ * at 0x1F34D000 over the RIU window, on main intc IRQ 26, with its
+ * bridge at bank 0x162A. Its buffers are in the MIU MMU's view.
+ */
+#define I6C_VPU_BASE        0x1F34D000
+#define I6C_VPU_LINE        26
+#define I6C_VPU_BRIDGE_BANK 0x162A
+
+static void i6c_vpu_init(SigmaStarI6CMachineState *s)
+{
+    SysBusDevice *sbd;
+
+    object_initialize_child(OBJECT(s), "vpu", &s->vpu, TYPE_SSTAR_VPU);
+    sbd = SYS_BUS_DEVICE(&s->vpu);
+    object_property_set_link(OBJECT(sbd), "miu", OBJECT(i6c_miu(s)),
+                             &error_abort);
+    object_property_set_link(OBJECT(sbd), "scl", OBJECT(&s->scl),
+                             &error_abort);
+    sysbus_realize(sbd, &error_fatal);
+    memory_region_add_subregion_overlap(get_system_memory(), I6C_VPU_BASE,
+                                        sysbus_mmio_get_region(sbd, 0), 1);
+    memory_region_add_subregion_overlap(get_system_memory(),
+                                        I6C_RIU_REG(I6C_VPU_BRIDGE_BANK, 0),
+                                        sysbus_mmio_get_region(sbd, 1), 1);
+    sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, I6C_VPU_LINE));
+}
+
 /* The UARTs' MPLL clock, 172.8 MHz */
 #define I6C_UART_CLK_HZ     172800000
 
@@ -912,6 +942,7 @@ static void i6c_init(MachineState *machine)
     i6c_miu_mmu_init(s, machine);
     i6c_cmdq_init(s);
     i6c_video_init(s);
+    i6c_vpu_init(s);
     /*
      * Below the flash window the bus answers: the vendor U-Boot reads
      * address 0 (a NULL string) and goes on. What is there, the boot

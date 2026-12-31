@@ -785,6 +785,7 @@ config SIGMASTAR_I6C
     select SSTAR_UHC
     select SSTAR_URDMA
     select SSTAR_VIF
+    select SSTAR_VPU
     select UNIMP
 
 config AXIADO_SOC
