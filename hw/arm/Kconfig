@@ -765,6 +765,7 @@ config SIGMASTAR_I6C
     default y
     depends on TCG && AARCH64
     select ARM_GIC
+    select IMAGE_SENSOR
     select OR_IRQ
     select SERIAL_MM
     select SSTAR_AESDMA
@@ -773,6 +774,7 @@ config SIGMASTAR_I6C
     select SSTAR_FCIE
     select SSTAR_FSP
     select SSTAR_INTC
+    select SSTAR_MIIC
     select SSTAR_RIU
     select SSTAR_RTCPWC
     select SSTAR_TIMER

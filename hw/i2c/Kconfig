@@ -22,6 +22,10 @@ config DESIGNWARE_I2C
     bool
     select REGISTER
 
+config SSTAR_MIIC
+    bool
+    select I2C
+
 config INGENIC_I2C
     bool
     select I2C

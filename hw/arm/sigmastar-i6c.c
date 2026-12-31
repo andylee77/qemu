@@ -22,7 +22,8 @@
  *               the SD host (FCIE IP 1) at bank 0x1410, the EMAC
  *               at banks 0x1510 and 0x1518, the RTC at PM bank 0x0034,
  *               the crypto engine at bank 0x1122, the USB host
- *               (EHCI) at bank 0x1424 and its PHY at 0x1421
+ *               (EHCI) at bank 0x1424 and its PHY at 0x1421, the
+ *               I2C masters (MIIC) at banks 0x1114 to 0x1116
  *   0x1F343C00  the EMAC's 32-bit register view
  *   0x1F400000  not known: reads 0, ignores writes
  *   0x20000000  DRAM (MIU0), the part's in-package size, repeated up to
@@ -367,6 +368,36 @@ static void i6c_uhc_init(SigmaStarI6CMachineState *s)
                                         I6C_RIU_REG(I6C_UTMI_BANK, 0),
                                         sysbus_mmio_get_region(sbd, 1), 1);
     sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, I6C_UHC_LINE));
+}
+
+/*
+ * The three MIIC I2C masters: banks 0x1114 to 0x1116, sharing main intc
+ * IRQ 36. Their buses are i2c0 to i2c2; the board's image sensor goes on
+ * its bus with -device (the MCF46D's GC4653 on i2c1 at 0x29).
+ */
+#define I6C_MIIC_BANK       0x1114
+#define I6C_MIIC_LINE       36
+
+static void i6c_miic_init(SigmaStarI6CMachineState *s)
+{
+    DeviceState *or;
+
+    object_initialize_child(OBJECT(s), "miic-irq", &s->miic_irq, TYPE_OR_IRQ);
+    or = DEVICE(&s->miic_irq);
+    qdev_prop_set_uint16(or, "num-lines", I6C_NUM_MIIC);
+    qdev_realize(or, NULL, &error_fatal);
+    qdev_connect_gpio_out(or, 0, i6c_intc_line(s, false, I6C_MIIC_LINE));
+    for (int i = 0; i < I6C_NUM_MIIC; i++) {
+        g_autofree char *name = g_strdup_printf("i2c%d", i);
+        SysBusDevice *sbd;
+
+        object_initialize_child(OBJECT(s), name, &s->miic[i],
+                                TYPE_SSTAR_MIIC);
+        sbd = SYS_BUS_DEVICE(&s->miic[i]);
+        sysbus_realize(sbd, &error_fatal);
+        i6c_riu_map(sbd, I6C_MIIC_BANK + i, 0);
+        sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(or, i));
+    }
 }
 
 /* The UARTs' MPLL clock, 172.8 MHz */
@@ -731,6 +762,7 @@ static void i6c_init(MachineState *machine)
     i6c_rtcpwc_init(s);
     i6c_aesdma_init(s);
     i6c_uhc_init(s);
+    i6c_miic_init(s);
     /*
      * Below the flash window the bus answers: the vendor U-Boot reads
      * address 0 (a NULL string) and goes on. What is there, the boot
