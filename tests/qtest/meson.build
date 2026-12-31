@@ -356,8 +356,8 @@ qtests_aarch64 = \
      'sigmastar-i6c-crypto-test',
      'sigmastar-i6c-usb-test', 'sigmastar-i6c-i2c-test',
      'sigmastar-i6c-mmu-test', 'sigmastar-i6c-cmdq-test',
-     'sigmastar-i6c-video-test',
-     'sigmastar-i6c-stats-test',
+     'sigmastar-i6c-video-test', 'sigmastar-i6c-vpu-test',
+     'sigmastar-i6c-jpe-test', 'sigmastar-i6c-stats-test',
      'sigmastar-i6c-sensor-test',
      'sigmastar-i6c-gap-test',
      'sigmastar-i6c-boot-test'] : []) + \
@@ -532,6 +532,13 @@ qtests = {
   'vmgenid-test': files('boot-sector.c', 'acpi-utils.c'),
   'netdev-socket': files('netdev-socket.c', '../unit/socket-helpers.c'),
 }
+
+# The encoder's streams are decoded and compared where there is a decoder
+if libavcodec.found()
+  qtests += {'sigmastar-i6c-vpu-test':
+             [libavcodec, libavutil,
+              declare_dependency(compile_args: '-DHAVE_LIBAVCODEC')]}
+endif
 
 if vnc.found()
   gvnc = dependency('gvnc-1.0', method: 'pkg-config', required: false)
