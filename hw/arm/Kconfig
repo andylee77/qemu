@@ -782,6 +782,7 @@ config SIGMASTAR_I6C
     select SSTAR_TIMER
     select SSTAR_UHC
     select SSTAR_URDMA
+    select SSTAR_VIF
     select UNIMP
 
 config AXIADO_SOC
