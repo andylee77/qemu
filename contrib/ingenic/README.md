@@ -3,7 +3,9 @@
 Companion scripts for booting and driving the Ingenic T-series machine
 types (`ingenic-t10` through `ingenic-t33`) provided by this QEMU fork.
 Distributed alongside the `qemu-system-mipsel` binary in release tarballs;
-also usable in-tree from the build directory.
+also usable in-tree from the build directory. The Linux tarballs also carry
+`qemu-system-aarch64` with the SigmaStar Infinity6C machines (`ssc377d`
+and its siblings), described in [SigmaStar Infinity6C](#sigmastar-infinity6c).
 
 ## Release binaries
 
@@ -21,11 +23,13 @@ Per-machine memory maps and the state of every block (modelled,
 register-accurate, register-less window, stub), generated from the model
 by `devdoc.py`, are in [devices/](devices/index.md), with the boot paths
 and how the models were checked in [devices/README.md](devices/README.md).
-`devdoc.py --check` fails when the pages are stale; CI runs it.
+`devdoc.py --check` fails when the pages are stale; CI runs it. The
+SigmaStar machines' pages are in [devices/sigmastar/](devices/sigmastar/index.md),
+written and checked the same way by `sigmastar-devdoc.py`.
 
 ## Building and testing
 
-To build what the releases ship (the A1's video decoder model decodes
+To build what the Linux releases ship (the A1's video decoder model decodes
 with a static FFmpeg's H.264 and HEVC decoders; without it the decoder's
 jobs complete with a mid-grey picture):
 
@@ -33,22 +37,34 @@ jobs complete with a mid-grey picture):
 sh .github/scripts/build-ffmpeg.sh "$HOME/ffmpeg"
 mkdir build && cd build
 PKG_CONFIG_PATH="$HOME/ffmpeg/lib/pkgconfig" ../configure \
-    --target-list=mipsel-softmmu,riscv32-softmmu --enable-slirp \
+    --target-list=mipsel-softmmu,riscv32-softmmu,nds32-softmmu,aarch64-softmmu \
+    --with-devices-aarch64=sigmastar --enable-slirp \
     --enable-ingenic-vdec-avcodec
-ninja qemu-system-mipsel qemu-system-riscv32
+ninja qemu-system-mipsel qemu-system-riscv32 qemu-system-nds32 \
+    qemu-system-aarch64
 ```
+
+`--with-devices-aarch64=sigmastar` builds the SigmaStar machines alone
+into `qemu-system-aarch64` (`configs/devices/aarch64-softmmu/sigmastar.mak`)
+rather than every ARM board; leave `aarch64-softmmu` out for the Ingenic
+machines only.
 
 Before a change goes in:
 
 - `JOBS=4 sh .github/scripts/run-qtests.sh build qtest-logs` builds and
   runs every `tests/qtest/ingenic-*-test` against
-  `build/qemu-system-mipsel`, each under a 10 minute limit (`TIMEOUT`),
-  with each test's log in `qtest-logs/`. A test that fails among the
-  others runs once more alone and is reported as a flake if it passes
-  then. A new `ingenic-*-test.c` needs no edit to the script.
+  `build/qemu-system-mipsel` and every `tests/qtest/sigmastar-*-test`
+  against `build/qemu-system-aarch64`, each under a 10 minute limit
+  (`TIMEOUT`), with each test's log in `qtest-logs/`. A test that fails
+  among the others runs once more alone and is reported as a flake if it
+  passes then. A family whose binary is not built is skipped, and the
+  summary says so. A new `ingenic-*-test.c` or `sigmastar-*-test.c`
+  needs no edit to the script.
 - `python3 contrib/ingenic/devdoc.py --check --qemu
   build/qemu-system-mipsel` fails when the device pages are stale; without
-  `--check` it writes them.
+  `--check` it writes them. `python3 contrib/ingenic/sigmastar-devdoc.py
+  --check --qemu build/qemu-system-aarch64` does the same for the
+  SigmaStar pages.
 - `scripts/checkpatch.pl` is clean on each commit, one change a commit
   under a `subsystem: summary` subject, as QEMU's
   [style](../../docs/devel/style.rst) and
@@ -57,11 +73,12 @@ Before a change goes in:
   which the Windows build lacks: guard it with `CONFIG_LINUX`.
 
 CI (`.github/workflows/build-ingenic.yml`) builds for Linux x86_64 and
-aarch64, macOS and Windows, runs the qtests on both Linux builds and the
-device-page check on x86_64, and checks that the Linux binaries start on
-Debian 12 and 13 and Ubuntu 24.04 and 26.04. It runs on an `ingenic-*`
-tag, which also publishes the release, and on demand on any branch, a
-fork's included:
+aarch64, macOS and Windows (the SigmaStar machines for Linux only), runs
+the Ingenic and SigmaStar qtests on both Linux builds and the
+device-page checks on x86_64, and checks that the Linux binaries start
+on Debian 12 and 13 and Ubuntu 24.04 and 26.04. It runs on an
+`ingenic-*` tag, which also publishes the release, and on demand on any
+branch, a fork's included:
 
 ```sh
 gh workflow run build-ingenic.yml --ref my-branch
@@ -462,14 +479,16 @@ ramp, crossed by a white stripe every two seconds. Its options:
 
 - `model`: cv2003, cv2005, cv8001, gc1084, gc13b0, gc2023, gc2053,
   gc2063, gc2083, gc3003a, gc4023, gc4653, gc4663, gc5603, gc5613,
-  gc8613a, imx307, imx327, imx681, jxf22, jxf23, jxf28, jxf37, jxh42,
-  jxh62, jxh63p, jxk04, jxq03, jxq03p, mis2008, mis20c1, os02b10,
-  os02g10, os02n10, os03b10, os04d10, os05a10, os08a10, ov2710, ov2735b,
-  ov9712, ov9732, ov9750, ps5250, ps5260, sc1235, sc1a4t, sc2135,
-  sc2232, sc2232h, sc2235, sc223a, sc2300, sc2310, sc231hai, sc2331,
-  sc2332, sc2336, sc2336p, sc301iot, sc3235, sc3332, sc3335, sc3336,
-  sc3338, sc401ai, sc4236, sc431hai, sc4336, sc4336p, sc500ai, sc5235,
-  sc5336, sc8238, sc830ai or sc835hai
+  gc8613a, imx307, imx327, imx335, imx415, imx681, jxf22, jxf23, jxf28,
+  jxf37, jxh42, jxh62, jxh63p, jxk04, jxq03, jxq03p, mis2008, mis20c1,
+  os02b10, os02g10, os02n10, os03b10, os04d10, os05a10, os08a10,
+  ov2710, ov2735b, ov9712, ov9732, ov9750, ps5250, ps5260, sc1235,
+  sc1a4t, sc2135, sc2232, sc2232h, sc2235, sc223a, sc2300, sc2310,
+  sc231hai, sc2331, sc2332, sc2336, sc2336p, sc301iot, sc3235, sc3332,
+  sc3335, sc3336, sc3338, sc401ai, sc4236, sc431hai, sc4336, sc4336p,
+  sc438hai, sc500ai, sc5235, sc5336, sc8238, sc830ai or sc835hai (the
+  imx335, imx415 and sc438hai as the SigmaStar Infinity6C drivers run
+  them, see [SigmaStar Infinity6C](#sigmastar-infinity6c))
 - `bus`: the I2C bus the board's sensor sits on: `i2c0` on most
   cameras, `i2c1` on some T40 boards
 - `address`: another I2C address, for a board that straps the sensor
@@ -496,11 +515,12 @@ ramp, crossed by a white stripe every two seconds. Its options:
   encoder cannot code small
 - `light`: the scene's brightness in percent, 100 by default: a well-lit
   room. The cv2003, cv2005, gc2053, gc2063, gc2083, gc4023, gc4653,
-  gc4663, imx307, imx327, jxf22, jxf23, jxf37, jxh42, jxh62, jxh63p,
-  jxq03, jxq03p, mis20c1, os02b10, os02g10, os03b10, os08c10, ov2735b,
-  ps5250, ps5260, sc1235, sc1a4t, sc2235, sc223a, sc2300, sc2331,
-  sc2332, sc2336, sc2336p, sc301iot, sc3235, sc3332, sc3335, sc3336,
-  sc3338, sc401ai, sc4236, sc4336, sc4336p, sc5235 and sc5336 follow
+  gc4663, imx307, imx327, imx335, imx415, jxf22, jxf23, jxf37, jxh42,
+  jxh62, jxh63p, jxq03, jxq03p, mis20c1, os02b10, os02g10, os03b10,
+  os08c10, ov2735b, ps5250, ps5260, sc1235, sc1a4t, sc2235, sc223a,
+  sc2300, sc2331, sc2332, sc2336, sc2336p, sc301iot, sc3235, sc3332,
+  sc3335, sc3336, sc3338, sc401ai, sc4236, sc4336, sc4336p, sc438hai,
+  sc5235 and sc5336 follow
   their exposure registers, so the picture brightens and darkens with
   what AE sets, in linear light, and AE answers `light`; it can change
   while the guest runs (given `id=cam`,
@@ -3312,3 +3332,202 @@ the cause is not found.
 
 The Thingino project publishes firmware images for each supported camera
 model: <https://github.com/themactep/thingino-firmware>
+
+## SigmaStar Infinity6C
+
+`qemu-system-aarch64` has the SigmaStar Infinity6C machines, one per part:
+
+| Machine | Part | DRAM (in the package) | Package |
+|---|---|---|---|
+| `ssc377` | SSC377 | 64 MiB | QFN88 |
+| `ssc377d` | SSC377D | 128 MiB | QFN88 |
+| `ssc377de` | SSC377DE | 128 MiB | QFN128 |
+| `ssc377qe` | SSC377QE | 256 MiB | QFN128 |
+| `ssc378de` | SSC378DE | 128 MiB | QFN128 |
+| `ssc378qe` | SSC378QE | 256 MiB | QFN128 |
+
+Each is one Cortex-A35 (r1p0) that runs AArch32 only, as the part does,
+with no crypto extension and CRC32 present. Around it: a GICv3 behind
+SigmaStar's own interrupt controller, the RIU register window at
+0x1f000000, the PM timers and watchdog, three UARTs (UART0, the first
+`-serial`, is the console), the FSP with its flash (`-drive if=mtd`: a
+SPI NOR, or a SPI NAND when the image starts with a NAND SNI), the BDMA,
+the EMAC and its PHY (the first `-nic`), the SD host (`-drive if=sd`),
+the USB host, the RTC, the crypto engine (its RSA only in a build with
+GMP), three I2C masters, the MIU MMU, the command queues, the video input
+(VIF, ISP, scaler) fed by the image sensor model, the H.264, H.265 and
+JPEG encoders, and the audio codec's capture DMA. The IPU computes the
+networks that the vendor's compilers S1.0.1 and S1.0.9 made
+([The neural networks](#the-neural-networks)). `-m` takes a power of two
+from 1 to 256 MiB in place of the part's own size. The map and the state
+of each block are in
+[devices/sigmastar/](devices/sigmastar/index.md); the header of
+`hw/arm/sigmastar-i6c.c` has the map with the RIU banks.
+
+### Booting a Thingino image
+
+From a flash image, through the whole boot chain:
+
+```sh
+cp camera-flash.bin flash.bin       # a copy: QEMU writes to it
+qemu-system-aarch64 -M ssc377d -nographic \
+    -drive if=mtd,format=raw,file=flash.bin \
+    -nic user,hostfwd=tcp:127.0.0.1:8080-:80
+```
+
+With a flash drive and neither `-kernel` nor `-bios`, the machine does
+what the boot ROM does: it reads the boot straps (SPI NOR), copies the
+IPL from the flash into the IMI SRAM and starts it in Monitor mode. The
+IPL, IPL_CUST and U-Boot then run from the image as on the part, so the
+image has to hold them where a camera's flash does. Only a SPI NOR boots
+this way: with a SPI NAND the machine says that booting from it is not
+modelled, and the NAND serves a kernel started with `-kernel`. `-bios`
+loads a raw image into the IMI and starts it the same way; it does not go
+with `-kernel`.
+
+With `-kernel`, the kernel starts directly, in Secure SVC as the vendor
+boot chain leaves it, after the Secure set-up the IPL would make; the
+flash image then needs only the partitions the kernel mounts. A vendor
+kernel takes its built-in command line and device tree (QEMU passes
+ATAGs: no `-append` or `-dtb`). Thingino's `uImage` holds an XZ stream
+under the `lzma` type, which QEMU's uImage loader does not unpack, so
+wrap the kernel again uncompressed, with the same load address and
+entry:
+
+```sh
+dumpimage -l uImage                  # Load Address and Entry Point
+tail -c +65 uImage | xz -dq > Image
+mkimage -A arm -O linux -T kernel -C none -a <load> -e <entry> \
+    -n thingino -d Image uImage.raw
+qemu-system-aarch64 -M ssc377d -nographic -kernel uImage.raw \
+    -drive if=mtd,format=raw,file=flash.bin -nic user
+```
+
+A kernel of the mainline port boots with its device tree:
+`-kernel zImage -dtb sstar-infinity6c-ssc377d.dtb`.
+
+More of the board: `-drive if=sd,format=raw,file=sd.img` puts a card in
+the SD slot; `-device image-sensor,model=gc4653,bus=i2c1` puts a sensor on
+the second I2C master, for the video input to run (another `model=` for
+another camera), and with `info=on` the picture names the part, the mode
+and the exposure it was taken at (see
+[Text over the picture](#text-over-the-picture));
+`-global sstar-bach.mic=tone:1000` gives the microphone a test tone, as
+for the Ingenic codec (see [Audio](#audio)).
+
+The sensors of the Infinity6C cameras Thingino runs, by the camera's
+module, each with its board's machine; the frame rate follows the frame
+length the SigmaStar driver writes, at its line rate:
+
+| Camera | Machine | `model=` | Mode the driver runs |
+|---|---|---|---|
+| Uvision MCF46D | `ssc377d` | `gc4653` | 2560x1440, 2 lanes |
+| Uvision MCL12D2 | `ssc377d` | `imx335` | 2592x1944, 2 lanes, 123750 lines/s |
+| Uvision MCA85 | `ssc378de` | `gc8613a` (the GC8613 driver) | 3840x2160, 4 lanes, 67500 lines/s |
+| Uvision N803 | `ssc378qe` | `imx415` | 3840x2160, 4 lanes, 67500 lines/s |
+| TP-Link Tapo C120 | `ssc377` | `sc438hai` | 2688x1520, 2 lanes, 48000 lines/s |
+
+The gc8613a's SigmaStar mode (0x0114 = 0x03 at a line length of 800) is
+looked up for the Infinity6C alone, so the Ingenic drivers' 4-lane mode,
+which writes the same 0x0114, keeps its own rate.
+
+No overlay is drawn. A guest sets up its on-screen regions (raptor's
+timestamp, say) without an error, and the pictures come without them. The
+privacy cover is not drawn either: with it turned on, the guest reports
+privacy as on and the vendor module lists the cover region as attached,
+and both streams still show the whole picture. So a test of either has to
+look at a camera's picture, not at this machine's or at what the guest
+says.
+
+The guest's clock runs 0.4% fast (1.00405 measured over 100 s). QEMU's
+generic timer counts whole nanoseconds, so a tick of the 6 MHz counter is
+166 ns and not 166.67 (`gt_cntfrq_period_ns()` in `target/arm/cpu.c`). A
+stream of 25 frames a second measures 24.90 by the guest's own timestamps.
+
+The scaler writes no picture over 8192 pixels a side; its interrupts come
+all the same. An encoder channel cascaded from another codes the picture
+that one was given, as its command names it, and gets none if there is
+none. A saved machine goes on where it was: the encoders finish the
+picture in progress before the save, the video input, the command queues
+and the audio capture run on after the load, and every H.264 or H.265
+channel starts again with an IDR picture. A saved state that would take a
+device outside its buffers is refused.
+
+A stop (`stop`, a save, leaving QEMU) waits for the picture in progress
+too, and the monitor answers after that. It is short at a camera's sizes,
+but a picture too big for its buffer is coded again, up to four times, at
+a coarser quantizer. Noise all over, as H.264 into a buffer of 100 bytes,
+held a stop for 2 to 3 s at 3840x2160 and for about 20 s at 8192x8192.
+H.265 took a third of that on one host core (two threads), and less on more.
+
+### The neural networks
+
+The IPU reads a network from the command stream the vendor's driver
+points it at, and computes it on the host's CPU, beside the machine.
+Known are the operators a detector has: 3x3 and 1x1 convolutions,
+depthwise 3x3, the addition of a second input, max pool, resize to twice
+the size, concatenation and transpose, on an NV12 picture.
+
+Five detectors gave a camera's output bytes, on four pictures each,
+3,591,000 values. Three share one command stream of 87 layers and have
+other weights, 3,118,500 values. The fourth, 157,500 values, has depthwise
+convolutions and uses the engine's scratch memory. These are of the vendor's
+compiler S1.0.1; the fifth, 315,000 values, is of S1.0.9, which adds in
+three steps. One of the first three also ran on one picture with two
+records of its page table exchanged, 259,875 values: this shows that a
+record is taken at its command in the stream, and not when a page is first
+needed. No other network, no other version of the compiler and no other
+vendor's camera was compared.
+
+These outputs leave open how the last step of an addition rounds a half, as
+none comes up; whether the hardware looks at the number in a record's
+command, as they always were in order; and what ten other bits of that
+command say. The model refuses numbers out of order, and ignores the bits.
+
+A job that can not be computed, one of a third compiler version among
+them, ends like any other, with its done interrupt, and leaves its
+outputs as they were: a guest then reads whatever the memory held.
+`-d unimp` says so, once a network, with the reason, and
+`-trace 'sstar_ipu_*'` shows every job and the time it took. A stream
+that takes too long to read, or asks for too much memory or arithmetic,
+is refused too: the longest that passes takes a second or so. So is one in
+which a layer reads what no layer before it wrote, or not all of a tensor,
+and one with a packet that no known stream has, or with another value in a
+field that is the same in all of them, or that follows from others. A few
+such rules are not checked, and fields that vary there and are not
+understood are ignored; the head of `hw/misc/sstar-ipu-net.c` lists both.
+So a network altered by hand, which no compiler wrote, can run and give
+wrong values.
+
+A camera computes a layer tile by tile, the model computes it whole. So it
+checks that the tiles say the same as the whole: each has the input, the
+padding and the place in the engine's memory that belong to it. About half
+of the known layers write over some of their own input. The model reads all
+of the input first, which is the same as long as no tile needs what an
+earlier one of its layer wrote. A network in which one does is refused, and
+so is one with a copy that reads what its layer wrote; no known network has
+either.
+
+A job takes 43 ms of the guest's time; cameras took 23 to 44 ms, by model
+and unit. It takes longer if the host does: about 65 ms a picture for a
+detector of either on one performance core of an i9-14900K. The driver gives
+up after 3 s. `-global sstar-ipu.delay-us=N` sets the 43 ms. When a guest
+sees the end of a job depends on the host's load, so with `-icount` two runs
+may differ there, and record/replay may not follow a guest that uses the
+IPU. With `-icount shift=N,sleep=off` the virtual clock does not wait for the
+host, so the driver's 3 s are over before the network is computed, every
+time.
+
+### Its qtests
+
+`tests/qtest/sigmastar-i6c-*-test.c` check the machine's registers and
+engines with no firmware. `run-qtests.sh` runs them with the Ingenic ones
+(see [Building and testing](#building-and-testing)). In a build with
+libavcodec (`--enable-ingenic-vdec-avcodec`) the encoder's test also
+decodes its H.264 and H.265 pictures and compares them with their sources.
+One alone:
+
+```sh
+QTEST_QEMU_BINARY=build/qemu-system-aarch64 \
+    build/tests/qtest/sigmastar-i6c-regs-test --tap -k
+```

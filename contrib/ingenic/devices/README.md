@@ -68,3 +68,10 @@ from it.
 `qemu-system-mipsel`; `contrib/ingenic/devdoc.py --check` writes nothing
 and exits 1 if any page differs. The Linux x86_64 CI job runs it after
 the build.
+
+The SigmaStar Infinity6C machines' pages are in
+[sigmastar/](sigmastar/index.md), written from a built
+`qemu-system-aarch64` by `contrib/ingenic/sigmastar-devdoc.py`, which
+takes `--check` the same way; the same CI job runs it. Those machines
+have no census, so their blocks are modelled, the RIU's register
+storage, a stub or a helper region.
