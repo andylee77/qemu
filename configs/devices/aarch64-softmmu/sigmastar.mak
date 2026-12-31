@@ -63,6 +63,6 @@ CONFIG_SIGMASTAR_I6C=y
 # TCG binary, which then needs the GICv5 itself to link
 CONFIG_ARM_GICV5=y
 
-# accel/nitro, in every build on an aarch64 Linux host, calls the vsock
-# bus, which only the nitro machine selects
+# accel/nitro, in a default build on an aarch64 Linux host, calls the
+# vsock bus, which only the nitro machine selects
 CONFIG_NITRO_VSOCK_BUS=y
