@@ -380,6 +380,17 @@ static void mem_enable(QTestState *qts, int bank, uint16_t en)
     qtest_writew(qts, REG(bank, 0x20), en);
 }
 
+/* The plane at @addr is as it was filled, with 0xaa */
+static void mem_untouched(QTestState *qts, uint32_t addr)
+{
+    uint8_t plane[OUT_PITCH * OUT_H];
+
+    qtest_memread(qts, DRAM + addr, plane, sizeof(plane));
+    for (int i = 0; i < sizeof(plane); i++) {
+        g_assert_cmphex(plane[i], ==, 0xaa);
+    }
+}
+
 /* The ISP's idle flag for CMDQ is the state, not a latch */
 static void test_isp_idle(void)
 {
@@ -437,6 +448,27 @@ static void test_isp_dma(void)
     mem_enable(qts, DMA_BANK, 0);
     qtest_clock_step(qts, FRAME);
     g_assert_cmphex(qtest_readw(qts, ISP(CMDQ_FINAL1)), ==, 0);
+
+    /* Block 1 alone: no frame to memory and no done */
+    qtest_memset(qts, DRAM + MEM_Y, 0xaa, OUT_PITCH * OUT_H);
+    qtest_memset(qts, DRAM + MEM_C, 0xaa, OUT_PITCH * OUT_H);
+    qtest_writew(qts, REG(DMA_BANK, 0x20), 1);
+    qtest_clock_step(qts, FRAME);
+    g_assert_cmphex(qtest_readw(qts, ISP(CMDQ_FINAL1)), ==, 0);
+    mem_untouched(qts, MEM_Y);
+    mem_untouched(qts, MEM_C);
+
+    /* Block 0 alone: each line of the luma and the done, and no chroma */
+    qtest_writew(qts, REG(DMA_BANK, 0x20), 0);
+    qtest_writew(qts, REG(DMA_BANK, 0x00), 1);
+    qtest_clock_step(qts, FRAME);
+    g_assert_cmphex(qtest_readw(qts, ISP(CMDQ_FINAL1)), ==, DMA_DONE);
+    for (int y = 0; y < OUT_H; y++) {
+        qtest_memread(qts, DRAM + MEM_Y + y * OUT_PITCH, row, OUT_PITCH);
+        g_assert_true(row[0] != 0xaa || row[OUT_W - 1] != 0xaa);
+    }
+    mem_untouched(qts, MEM_C);
+    qtest_writew(qts, ISP(CMDQ_CLR1), DMA_DONE);
 
     /* Too wide: done, and nothing written */
     mem_block(qts, DMA_BANK, 0, MEM_Y, 0xfffe, OUT_H);
