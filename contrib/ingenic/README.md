@@ -11,9 +11,10 @@ and its siblings), described in [SigmaStar Infinity6C](#sigmastar-infinity6c).
 
 The Linux binaries need glib, pixman and libslirp
 (`libglib2.0-0 libpixman-1-0 libslirp0` on Debian and Ubuntu).
-The Windows build carries the DLLs it needs next to the `.exe`. There is no
-macOS build for now: see [Building on macOS](#building-on-macos). The Linux
-ones also carry `qemu-system-riscv32`, which runs the RISC-V
+The Windows build carries the DLLs it needs next to the `.exe`.
+Not every release has a macOS build: see
+[Building on macOS](#building-on-macos). The Linux and macOS ones also
+carry `qemu-system-riscv32`, which runs the RISC-V
 cores of the T31, T23, T32, T33, T40, T41 and A1 (see
 [Zeratul fast boot](#zeratul-fast-boot)); Windows cannot share its memory
 with them.

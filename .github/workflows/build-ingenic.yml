@@ -20,9 +20,7 @@ on:
 # A further job builds qemu-system-mipsel for WebAssembly (wasm64) in the
 # tree's Emscripten container; it gates nothing, and its own job attaches the
 # bundle to the release when it is built.
-# The macOS job is off: hosted macOS runners are often unavailable for
-# hours and the job gets cancelled. Drop its "if: false" to bring it back; release-macos
-# then attaches its bundle to the release, which doesn't wait for it.
+# macOS has a workflow of its own, started by hand: build-macos.yml.
 # ccache is enabled and persisted across runs via actions/cache@v5.
 
 env:
@@ -299,74 +297,6 @@ jobs:
           name: qtest-logs-clang
           path: qtest-logs/
 
-  macos:
-    name: macOS (universal-ish)
-    if: false
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Install build deps
-        run: |
-          brew update
-          brew install ninja pkg-config glib pixman libslirp dtc gmp ccache
-
-      - name: Restore ccache
-        uses: actions/cache@v5
-        with:
-          path: ~/Library/Caches/ccache
-          key: macos-mipsel-${{ github.sha }}
-          restore-keys: |
-            macos-mipsel-
-
-      - name: Configure ccache
-        run: |
-          ccache --max-size=${{ env.CCACHE_MAXSIZE }}
-          ccache -z
-
-      - name: Restore FFmpeg
-        id: ffmpeg
-        uses: actions/cache@v5
-        with:
-          path: ~/ffmpeg
-          key: ffmpeg-macos-${{ hashFiles('.github/scripts/build-ffmpeg.sh') }}
-
-      - name: Build FFmpeg (static, H.264 and HEVC decoders, for the A1 decoder model)
-        if: steps.ffmpeg.outputs.cache-hit != 'true'
-        run: sh .github/scripts/build-ffmpeg.sh "$HOME/ffmpeg"
-
-      - name: Configure
-        run: |
-          mkdir build
-          cd build
-          PKG_CONFIG_PATH="$HOME/ffmpeg/lib/pkgconfig" ../configure \
-            --target-list=${{ env.TARGETS }} \
-            --disable-docs --disable-werror \
-            --enable-ingenic-vdec-avcodec \
-            --enable-slirp \
-            --cc="ccache cc" --cxx="ccache c++"
-
-      - name: Build
-        run: ninja -C build qemu-system-mipsel qemu-system-riscv32 qemu-system-nds32
-
-      - name: ccache stats
-        run: ccache -s
-
-      - name: Stage artifacts
-        run: |
-          mkdir -p dist
-          cp build/qemu-system-mipsel build/qemu-system-riscv32 build/qemu-system-nds32 dist/
-          cp -r contrib/ingenic dist/
-          (cd dist && shasum -a 256 qemu-system-mipsel > qemu-system-mipsel.sha256 &&
-           shasum -a 256 qemu-system-riscv32 > qemu-system-riscv32.sha256 &&
-           shasum -a 256 qemu-system-nds32 > qemu-system-nds32.sha256)
-          ls -la dist/
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: qemu-system-mipsel-macos
-          path: dist/
-
   windows:
     name: Windows (mingw64 cross from Linux)
     # Cross-compile on Linux: ~3-5x faster than MSYS2 native build on
@@ -583,8 +513,6 @@ jobs:
         run: |
           cd artifacts
           for d in qemu-system-mipsel-*; do
-            # the macOS bundle is attached by release-macos
-            [ "$d" = qemu-system-mipsel-macos ] && continue
             # upload-artifact keeps no file modes: the binaries and the
             # scripts (by their #! line) get their exec bit back here
             chmod +x "$d"/qemu-system-* 2>/dev/null || true
@@ -603,32 +531,6 @@ jobs:
             *.tar.gz
           fail_on_unmatched_files: false
           generate_release_notes: true
-
-  release-macos:
-    name: Attach the macOS bundle
-    needs: [macos, release]
-    if: startsWith(github.ref, 'refs/tags/thingino-')
-    runs-on: ubuntu-26.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: qemu-system-mipsel-macos
-          path: qemu-system-mipsel-macos
-
-      - name: Repackage and attach
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          d=qemu-system-mipsel-macos
-          chmod +x "$d"/qemu-system-* 2>/dev/null || true
-          for f in "$d"/ingenic/*; do
-            [ -f "$f" ] && [ "$(head -c 2 "$f")" = '#!' ] && chmod +x "$f"
-          done
-          tar -czf "${d}.tar.gz" -C "$d" .
-          gh release upload "$GITHUB_REF_NAME" "${d}.tar.gz" --clobber \
-            --repo "$GITHUB_REPOSITORY"
 
   release-wasm:
     name: Attach the WebAssembly bundle

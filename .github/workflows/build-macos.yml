@@ -1,0 +1,91 @@
+name: Build macOS QEMU
+
+# Started by hand, apart from the other builds: hosted macOS runners are often
+# unavailable for hours, and a job that waits for one gets cancelled.
+#   gh workflow run build-macos.yml --ref thingino-X.Y.Z
+# attaches the bundle to that release; on a branch it only builds.
+on:
+  workflow_dispatch:
+
+env:
+  TARGETS: mipsel-softmmu,riscv32-softmmu,nds32-softmmu
+  CCACHE_MAXSIZE: "2G"
+
+jobs:
+  macos:
+    name: macOS
+    permissions:
+      contents: write
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install build deps
+        run: |
+          brew update
+          brew install ninja pkg-config glib pixman libslirp dtc gmp ccache
+
+      - name: Restore ccache
+        uses: actions/cache@v5
+        with:
+          path: ~/Library/Caches/ccache
+          key: macos-mipsel-${{ github.sha }}
+          restore-keys: |
+            macos-mipsel-
+
+      - name: Configure ccache
+        run: |
+          ccache --max-size=${{ env.CCACHE_MAXSIZE }}
+          ccache -z
+
+      - name: Restore FFmpeg
+        id: ffmpeg
+        uses: actions/cache@v5
+        with:
+          path: ~/ffmpeg
+          key: ffmpeg-macos-${{ hashFiles('.github/scripts/build-ffmpeg.sh') }}
+
+      - name: Build FFmpeg (static, H.264 and HEVC decoders, for the A1 decoder model)
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: sh .github/scripts/build-ffmpeg.sh "$HOME/ffmpeg"
+
+      - name: Configure
+        run: |
+          mkdir build
+          cd build
+          PKG_CONFIG_PATH="$HOME/ffmpeg/lib/pkgconfig" ../configure \
+            --target-list=${{ env.TARGETS }} \
+            --disable-docs --disable-werror \
+            --enable-ingenic-vdec-avcodec \
+            --enable-slirp \
+            --cc="ccache cc" --cxx="ccache c++"
+
+      - name: Build
+        run: ninja -C build qemu-system-mipsel qemu-system-riscv32 qemu-system-nds32
+
+      - name: ccache stats
+        run: ccache -s
+
+      - name: Stage artifacts
+        run: |
+          mkdir -p dist
+          cp build/qemu-system-mipsel build/qemu-system-riscv32 build/qemu-system-nds32 dist/
+          cp -r contrib/ingenic dist/
+          (cd dist && shasum -a 256 qemu-system-mipsel > qemu-system-mipsel.sha256 &&
+           shasum -a 256 qemu-system-riscv32 > qemu-system-riscv32.sha256 &&
+           shasum -a 256 qemu-system-nds32 > qemu-system-nds32.sha256)
+          ls -la dist/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: qemu-system-mipsel-macos
+          path: dist/
+
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/thingino-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          COPYFILE_DISABLE=1 tar -czf qemu-system-mipsel-macos.tar.gz -C dist .
+          gh release upload "$GITHUB_REF_NAME" qemu-system-mipsel-macos.tar.gz \
+            --clobber --repo "$GITHUB_REPOSITORY"
