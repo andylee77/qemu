@@ -36,7 +36,10 @@ typedef struct CPUJumpCache {
     /*
      * The groups filled since the last flush. Not atomic: the CPU itself
      * fills and flushes. Another thread may flush only while this CPU does
-     * not run, as tlb_flush() asks, for example to release it from reset.
+     * not run, for example with the machine stopped, as for a system reset,
+     * or in an exclusive section, as tb_flush__exclusive_or_serial(). The
+     * reset of a CPU that may run is queued on its own thread, as
+     * ingenic-xburst2-ccu does for a released core.
      */
     DECLARE_BITMAP(filled, TB_JMP_GROUPS);
 #endif
