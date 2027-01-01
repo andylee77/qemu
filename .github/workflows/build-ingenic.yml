@@ -7,7 +7,7 @@ on:
     types: [ published ]
   workflow_dispatch:
 
-# Build qemu-system-mipsel (Ingenic T-series) for Linux, Windows, macOS,
+# Build qemu-system-mipsel (Ingenic T-series) for Linux and Windows,
 # and qemu-system-riscv32 (the SoCs' RISC-V cores, which share memory with
 # it over a UNIX socket, and the ATBM6461) and qemu-system-nds32 (the
 # ATBM6441) for all but Windows. qemu-system-aarch64 (the SigmaStar
@@ -19,11 +19,10 @@ on:
 # the vector code, and the SigmaStar ones.
 # A further job builds qemu-system-mipsel for WebAssembly (wasm64) in the
 # tree's Emscripten container; it gates nothing, and its own job attaches the
-# bundle to the release when it is built, as for macOS.
-# The release is published without waiting for macOS: hosted macOS runners
-# can stay unavailable for hours, so the macOS bundle is attached to the
-# release by its own job once it is built ("Re-run failed jobs" on macOS
-# attaches it later without repacking the other bundles).
+# bundle to the release when it is built.
+# The macOS job is off: hosted macOS runners are often unavailable for
+# hours and the job gets cancelled. Drop its "if: false" to bring it back; release-macos
+# then attaches its bundle to the release, which doesn't wait for it.
 # ccache is enabled and persisted across runs via actions/cache@v5.
 
 env:
@@ -302,6 +301,7 @@ jobs:
 
   macos:
     name: macOS (universal-ish)
+    if: false
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v6

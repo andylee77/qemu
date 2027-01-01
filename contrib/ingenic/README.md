@@ -10,11 +10,10 @@ and its siblings), described in [SigmaStar Infinity6C](#sigmastar-infinity6c).
 ## Release binaries
 
 The Linux binaries need glib, pixman and libslirp
-(`libglib2.0-0 libpixman-1-0 libslirp0` on Debian and Ubuntu). The macOS
-binary uses Homebrew's libraries:
-`brew install glib pixman libslirp gmp gnutls jpeg-turbo libpng zstd libusb`.
-The Windows build carries the DLLs it needs next to the `.exe`. The Linux
-and macOS ones also carry `qemu-system-riscv32`, which runs the RISC-V
+(`libglib2.0-0 libpixman-1-0 libslirp0` on Debian and Ubuntu).
+The Windows build carries the DLLs it needs next to the `.exe`. There is no
+macOS build for now: see [Building on macOS](#building-on-macos). The Linux
+ones also carry `qemu-system-riscv32`, which runs the RISC-V
 cores of the T31, T23, T32, T33, T40, T41 and A1 (see
 [Zeratul fast boot](#zeratul-fast-boot)); Windows cannot share its memory
 with them.
@@ -49,7 +48,22 @@ into `qemu-system-aarch64` (`configs/devices/aarch64-softmmu/sigmastar.mak`)
 rather than every ARM board; leave `aarch64-softmmu` out for the Ingenic
 machines only.
 
-Before a change goes in:
+### Building on macOS
+
+With Homebrew, and without the SigmaStar machines:
+
+```sh
+brew install ninja pkg-config glib pixman libslirp dtc gmp
+sh .github/scripts/build-ffmpeg.sh "$HOME/ffmpeg"
+mkdir build && cd build
+PKG_CONFIG_PATH="$HOME/ffmpeg/lib/pkgconfig" ../configure \
+    --target-list=mipsel-softmmu,riscv32-softmmu,nds32-softmmu \
+    --disable-docs --disable-werror --enable-slirp \
+    --enable-ingenic-vdec-avcodec
+ninja qemu-system-mipsel qemu-system-riscv32 qemu-system-nds32
+```
+
+### Before a change goes in
 
 - `JOBS=4 sh .github/scripts/run-qtests.sh build qtest-logs` builds and
   runs every `tests/qtest/ingenic-*-test` against
@@ -73,7 +87,7 @@ Before a change goes in:
   which the Windows build lacks: guard it with `CONFIG_LINUX`.
 
 CI (`.github/workflows/build-ingenic.yml`) builds for Linux x86_64 and
-aarch64, macOS and Windows (the SigmaStar machines for Linux only), runs
+aarch64 and Windows (the SigmaStar machines for Linux only), runs
 the Ingenic and SigmaStar qtests on both Linux builds and the
 device-page checks on x86_64, and checks that the Linux binaries start
 on Debian 12 and 13 and Ubuntu 24.04 and 26.04. It runs on an
